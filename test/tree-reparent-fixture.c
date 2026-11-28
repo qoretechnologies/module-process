@@ -51,14 +51,16 @@ static atomic_int killed_parents;
 static atomic_int reparented;
 static atomic_int pidfd_stops;
 //! set once the PIDs have been used, so that the fixture acts once
-static atomic_int done_open;
 static atomic_int done_stop;
+#ifdef __linux__
+static atomic_int done_open;
 
 //! Returns 1 with TREE_REPARENT_MODE=pidfd (see above)
 static int pidfd_mode(void) {
     const char* mode = getenv("TREE_REPARENT_MODE");
     return mode && !strcmp(mode, "pidfd");
 }
+#endif
 
 static void after_stop(pid_t p, pid_t g);
 
