@@ -76,7 +76,8 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
         pidfd_stops = sum(f[4] for f in fields)
         status = (f"pidfd_open() failed: {opens}, P killed: {killed}, G reparented: {reparented}, "
                   f"stops through the descriptor: {pidfd_stops}")
-        expected = (0, 1) if fixture == "pidfd" else ((0 if darwin else 1), 0)
+        # valgrind does not implement pidfd_send_signal(), so G is stopped by its PID in the pidfd run (see the fixture)
+        expected = (0, 0 if args.valgrind else 1) if fixture == "pidfd" else ((0 if darwin else 1), 0)
         if (rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != 1
                 or (opens, pidfd_stops) != expected):
             print(f"{name}: exit code {rc}, report: {lines}, {status}", flush=True)

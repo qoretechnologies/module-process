@@ -12,7 +12,7 @@
 // On Linux, with TREE_REPARENT_MODE=pidfd, G keeps its process descriptor instead: P is killed and waited for when
 // terminateTree() stops G with pidfd_send_signal() through the descriptor that the first pidfd_open() for G returned
 // (also when pidfd_send_signal() fails, as under valgrind, which does not implement it; terminateTree() then stops G
-// by its PID).
+// by its PID after P has been killed, and the stop is not counted as one through the descriptor).
 //
 // The test removes LD_PRELOAD and DYLD_INSERT_LIBRARIES from the environment of the processes it starts, so that
 // they do not load the fixture (the fixture cannot remove them itself: valgrind loads it in its launcher, which then
@@ -167,7 +167,11 @@ long syscall(long number, ...) {
         pid_t p, g;
         if (read_pids(&p, &g)) {
             after_stop(p, g);
-            atomic_fetch_add(&pidfd_stops, 1);
+            // a stop that failed (ex: under valgrind) is not counted: terminateTree() then stops G by its PID, after P
+            // has been killed
+            if (!rc) {
+                atomic_fetch_add(&pidfd_stops, 1);
+            }
         }
         errno = saved;
     }
