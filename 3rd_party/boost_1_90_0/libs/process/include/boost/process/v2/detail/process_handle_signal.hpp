@@ -25,6 +25,20 @@
 #include <sys/event.h>
 #endif
 
+// Qore patch: the arguments of the signal set of a process handle for an executor or an execution context.  Where the
+// end of the child is watched with a kqueue, the signal set is kept only for its executor and holds no signal: a
+// signal set for SIGCHLD would install the signal handler of Boost.Asio when the first one is made and set SIGCHLD
+// back to SIG_DFL when the last one is destroyed, so that a process that runs one child after another would switch
+// the disposition of SIGCHLD while its children end.  macOS can deliver a SIGCHLD that was posted while the handler
+// was installed after SIG_DFL is back, and it then ends the process (qoretechnologies/qore#7970).  Elsewhere (Linux
+// without pidfd_open()) the end is watched with the signal set, and Linux checks the disposition when it delivers a
+// signal, so it discards such a SIGCHLD.
+#if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
+#define BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(exec) exec
+#else
+#define BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(exec) exec, SIGCHLD
+#endif
+
 #include <boost/process/v2/detail/last_error.hpp>
 #include <boost/process/v2/detail/throw_error.hpp>
 #include <boost/process/v2/exit_code.hpp>
@@ -92,7 +106,7 @@ struct basic_process_handle_signal
                                  std::is_convertible<ExecutionContext &,
                                          net::execution_context &>::value
                          >::type * = nullptr)
-            : pid_(-1), signal_set_(context, SIGCHLD)
+            : pid_(-1), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(context))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(context)
 #endif
@@ -100,7 +114,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(Executor executor)
-            : pid_(-1), signal_set_(executor, SIGCHLD)
+            : pid_(-1), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(executor))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(executor)
 #endif
@@ -108,7 +122,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(Executor executor, pid_type pid)
-            : pid_(pid), signal_set_(executor, SIGCHLD)
+            : pid_(pid), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(executor))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(executor)
 #endif
@@ -116,7 +130,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(basic_process_handle_signal && handle)
-    : pid_(handle.pid_), signal_set_(handle.signal_set_.get_executor(), SIGCHLD)
+    : pid_(handle.pid_), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(handle.signal_set_.get_executor()))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
     , exit_watch_(std::move(handle.exit_watch_))
 #endif
@@ -131,7 +145,7 @@ struct basic_process_handle_signal
 
         signal_set_.~basic_signal_set();
         using ss = net::basic_signal_set<Executor>;
-        new (&signal_set_) ss(handle.get_executor(), SIGCHLD);
+        new (&signal_set_) ss(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(handle.get_executor()));
 #else
         signal_set_.executor = handle.signal_set_.executor;
 #endif
@@ -145,7 +159,8 @@ struct basic_process_handle_signal
 
     template<typename Executor1>
     basic_process_handle_signal(basic_process_handle_signal<Executor1> && handle)
-    : pid_(handle.pid_), signal_set_(Executor1(handle.signal_set_.get_executor()), SIGCHLD)
+    : pid_(handle.pid_),
+      signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(Executor1(handle.signal_set_.get_executor())))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
     , exit_watch_(std::move(handle.exit_watch_))
 #endif
@@ -346,8 +361,12 @@ struct basic_process_handle_signal
     net::posix::basic_stream_descriptor<Executor> exit_watch_;
 
     //! Opens exit_watch_ for the child if it is not open
-    /** @return no error if the end of the child is watched, or if the child has already ended (ESRCH: it is a
-        zombie, or it has been reaped); otherwise the error
+    /** @return no error if the end of the child is watched, or if kevent() fails with ESRCH, when exit_watch_ is not
+        opened; otherwise the error
+
+        Qore patch: ESRCH does not mean that the child has ended: it is also given for a child that is exiting but is
+        not a zombie yet (on macOS, kevent() finds the process with proc_find(), which skips exiting processes), for
+        which waitpid() with WNOHANG still returns 0 (qoretechnologies/qore#7969); see async_wait_op_
     */
     error_code open_exit_watch_()
     {
@@ -372,7 +391,7 @@ struct basic_process_handle_signal
         {
             int err = errno;
             ::close(kq);
-            // the child has already ended: waitpid() finds it without waiting
+            // ESRCH: the child has ended or is exiting; async_wait_op_ collects it with waitpid()
             if (err != ESRCH)
                 BOOST_PROCESS_V2_ASSIGN_EC(ec, err, system_category());
             return ec;
@@ -409,8 +428,16 @@ struct basic_process_handle_signal
                         ec = get_last_error();
                     else if (wait_res == 0 && !handle.exit_watch_.is_open())
                     {
-                        // ESRCH from kevent(), and yet the child has not ended: it is not a child of this process
-                        BOOST_PROCESS_V2_ASSIGN_EC(ec, ECHILD, system_category());
+                        // Qore patch: ESRCH from kevent(), and yet waitpid() finds a child that is not waitable: it
+                        // is exiting, but it is not a zombie yet (see open_exit_watch_()).  It is a child of this
+                        // process: for any other process, waitpid() itself fails with ECHILD.  It becomes a zombie
+                        // once it has exited, so it is collected with a blocking wait, which returns then; ECHILD is
+                        // reported only if that wait gives it (the child was reaped elsewhere)
+                        // (qoretechnologies/qore#7969)
+                        while ((wait_res = ::waitpid(pid_, &exit_code, 0)) == -1 && errno == EINTR)
+                            ;
+                        if (wait_res == -1)
+                            ec = get_last_error();
                     }
                 }
             }
@@ -555,6 +582,8 @@ struct basic_process_handle_signal
 
 
 BOOST_PROCESS_V2_END_NAMESPACE
+
+#undef BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_
 
 
 #endif //BOOST_PROCESS_V2_DETAIL_PROCESS_HANDLE_SIGNAL_HPP

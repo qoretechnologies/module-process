@@ -80,14 +80,15 @@ static void process_objects_fork_child(void*) {
 }
 
 //! The fork handlers of the global signal state of Boost.Asio, through which the end of a child can be watched
-/** Where no process descriptor is available (macOS, the BSDs, Linux without pidfd_open()), Boost.Process waits for
-    the end of a child with an asio::signal_set for SIGCHLD.  All signal sets in the process share one state: a lock,
-    a pipe that the signal handler writes to, the list of the services of the io_contexts with signal sets, and the
-    count of the registrations of each signal.  In a child created with fork(), the lock can be held by a thread of
-    the parent that does not exist there, the pipe is shared with the parent (a child reading it would take the
-    parent's notifications, and the parent the child's), and the services belong to io_contexts that are abandoned in
-    the child (see ProcessPriv::inheritedByFork()).  The child handler gives the child a state of its own with no
-    signal sets; the next signal set opens a new pipe and installs the signal handler again.
+/** Where neither a process descriptor nor a kqueue is available (Linux without pidfd_open()), Boost.Process waits for
+    the end of a child with an asio::signal_set for SIGCHLD; on macOS and the BSDs, the end is watched with a kqueue,
+    and no signal set holds SIGCHLD (see process_handle_signal.hpp).  All signal sets in the process share one
+    state: a lock, a pipe that the signal handler writes to, the list of the services of the io_contexts with signal
+    sets, and the count of the registrations of each signal.  In a child created with fork(), the lock can be held by
+    a thread of the parent that does not exist there, the pipe is shared with the parent (a child reading it would
+    take the parent's notifications, and the parent the child's), and the services belong to io_contexts that are
+    abandoned in the child (see ProcessPriv::inheritedByFork()).  The child handler gives the child a state of its own
+    with no signal sets; the next signal set opens a new pipe and installs the signal handler again.
 
     The lock is only held briefly by Boost.Asio, which takes no lock of the library while it holds it, so it is a leaf
     (QFR_MODULE_LEAF) acquired before fork().
@@ -2957,12 +2958,19 @@ void ProcessPriv::terminate(int pid, ExceptionSink* xsink) {
             "non-positive PIDs have special meanings to kill()", pid);
         return;
     }
+    // ESRCH: no live process has the PID, or, on macOS, a process that is exiting but is not a zombie yet (kill()
+    // finds the process with proc_find(), which skips exiting processes); such a child of this process is collected
+    // by the wait below, and the PID is reported as invalid only if it is not one of a child
+    // (qoretechnologies/qore#7969)
+    bool not_found = false;
     if (kill(pid, SIGKILL)) {
         switch (errno) {
             case EPERM:
                 xsink->raiseException("PROCESS-TERMINATE-ERROR", "insufficient permissions to terminate PID %d", pid);
                 break;
             case ESRCH:
+                not_found = true;
+                break;
             default:
                 xsink->raiseErrnoException("PROCESS-INVALID-PID", errno, "no process with PID %d can be found", pid);
                 break;
@@ -2971,12 +2979,11 @@ void ProcessPriv::terminate(int pid, ExceptionSink* xsink) {
     // now we call waitpid in case the program killed was a child process
     // in case not, errors are ignored here
     int status;
-    while (true) {
-        int res = ::waitpid(pid, &status, 0);
-        if ((res == -1) && (errno == EINTR)) {
-            continue;
-        }
-        break;
+    int res;
+    while ((res = ::waitpid(pid, &status, 0)) == -1 && errno == EINTR) {
+    }
+    if (not_found && res != pid) {
+        xsink->raiseErrnoException("PROCESS-INVALID-PID", ESRCH, "no process with PID %d can be found", pid);
     }
 #else
     xsink->raiseException("PROCESS-TERMINATE-UNSUPPORTED-ERROR", "this call is not supported on this platform");
