@@ -27,6 +27,20 @@ if system not in ("Linux", "Darwin"):
     print(f"Skipped: terminateTree() does not collect descendants on {system}", flush=True)
     sys.exit(0)
 darwin = system == "Darwin"
+
+
+def show_failure(name, output, report, pids):
+    """Prints the output of a failed run, the fixture's report and the PIDs that the test wrote."""
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    print(f"----- {name}: output of the test", flush=True)
+    print(output or "(none)", flush=True)
+    for label, path in (("fixture report", report), ("PIDs (P G R)", pids)):
+        print(f"----- {name}: {label} ({path.name})", flush=True)
+        print(path.read_text() if path.exists() else "(missing)", flush=True)
+    print(f"----- {name}: end", flush=True)
+
+
 with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as temporary:
     library = Path(temporary) / ("fixture.dylib" if darwin else "fixture.so")
     build = ["cc", "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror", str(source / "tree-reparent-fixture.c"),
@@ -59,9 +73,14 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
             environment["QORE_PCRE2_NO_JIT"] = "1"
         print("Checking exec mode", name, flush=True)
         try:
-            rc = subprocess.run(command, env=environment, timeout=args.timeout).returncode
-        except subprocess.TimeoutExpired:
+            # the output is shown in full with a failure only, with the fixture's report and the PIDs of the test
+            result = subprocess.run(command, env=environment, timeout=args.timeout, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace")
+            rc = result.returncode
+            output = result.stdout
+        except subprocess.TimeoutExpired as ex:
             print(f"{name}: hung (no result after {args.timeout}s)", flush=True)
+            show_failure(name, ex.stdout, report, pids)
             failed.append(name)
             # G runs in a session of its own and is not ended with the test process
             try:
@@ -86,6 +105,7 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
         if (rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != (2 if case == "adopted" else 1)
                 or (opens, pidfd_stops) != expected):
             print(f"{name}: exit code {rc}, report: {lines}, {status}", flush=True)
+            show_failure(name, output, report, pids)
             failed.append(name)
         else:
             print(f"{name}: OK ({status})", flush=True)
