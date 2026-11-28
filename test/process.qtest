@@ -1235,7 +1235,7 @@ public class Main inherits QUnit::Test {
         }
 
         # terminate() on a process attached by its PID that is not a child of this process: its end status is not
-        # known, and the exit code is 128 + SIGKILL, as a shell reports it
+        # known, and it is reported as for a child that SIGKILL ended; previously the exit code was 128 + SIGKILL
         {
             int pid = startReparentedReader(fifo);
             Process p(pid);
@@ -1243,7 +1243,7 @@ public class Main inherits QUnit::Test {
             assertEq(-1, p.exitCode(), "the exit code of a running process attached by its PID");
             assertEq(NOTHING, p.termSignal(), "no signal for a running process attached by its PID");
             p.terminate();
-            assertEq(128 + SIGKILL, p.exitCode(), "the exit code after terminate() on a process that is not a child");
+            assertEq(SIGKILL, p.exitCode(), "the exit code after terminate() on a process that is not a child");
             assertEq(SIGKILL, p.termSignal(), "the signal after terminate() on a process that is not a child");
             assertTrue(p.signalled(), "a process attached by its PID was signalled by terminate()");
             assertTrue(p.wait(), "a wait on a terminated process attached by its PID");

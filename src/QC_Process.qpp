@@ -669,8 +669,8 @@ if (*int sig = p.termSignal()) {
     - a detached child of the current process: the number of \c SIGKILL once its end has been seen
     - a child of the current process attached by its PID: the number of \c SIGKILL, unless the child had already
       exited, when its exit status is returned
-    - a process attached by its PID that is not a child of the current process: 128 + \c SIGKILL (137), as a shell
-      reports it, although its real end status is not known; if the object has been detached, -1
+    - a process attached by its PID that is not a child of the current process: the number of \c SIGKILL, the
+      signal that was sent, although its real end status is not known; if the object has been detached, -1
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
 
@@ -700,8 +700,8 @@ printf("signal %d\n", p.termSignal());
     without a signal, if it runs or its end has not been seen yet, or if its end status is not known (when
     @ref Qore::Process::Process::exitCode() "exitCode()" returns -1).  After
     @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID that is not a child of the
-    current process, it returns \c SIGKILL, the signal that was sent (and @ref Qore::Process::Process::exitCode()
-    "exitCode()" returns 128 + \c SIGKILL), unless the object has been detached, when the end status stays unknown
+    current process, it returns \c SIGKILL, the signal that was sent, unless the object has been detached, when the
+    end status stays unknown
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
 

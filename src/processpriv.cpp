@@ -1914,9 +1914,9 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
             std::lock_guard<std::mutex> lock(mtx_process_status);
             if (exit_code == -1) {
                 // the process was killed with SIGKILL, but its wait status is not known: it is not a child of this
-                // process (it was attached by its PID), or it has already been collected; the exit code is set to
-                // indicate the termination as a shell does
-                exit_code = 128 + SIGKILL;
+                // process (it was attached by its PID), or it has already been collected; it is reported as for a
+                // child that SIGKILL ended: the signal number
+                exit_code = SIGKILL;
                 term_signal = SIGKILL;
             }
             return true;
