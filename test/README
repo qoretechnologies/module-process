@@ -41,11 +41,17 @@ Boost update:
 
     python3 -B -W error test/run-stale-signal-write.py --module build/process-api-$(qore --latest-module-api).qmod
 
-The test interposer (stale-signal-fixture.c, preloaded) counts the SIGCHLD handlers installed; for each one it
-learns the descriptor that the handler writes to and, each time the handler is removed, writes the signal number to
-it after each later pipe(), as a handler preempted before its write() would, and counts the times that the
-descriptor was closed or another file then.  The runner fails if a handler is installed on a kqueue platform or if a
-late write finds its descriptor closed or reused.  On Linux with pidfd_open() no handler is installed and the runner
-skips; on Linux without it, Boost.Asio's handler is used, and the late writes it replays fail the runner.
+The test interposer (stale-signal-fixture.c, preloaded) counts the calls of pipe() and the SIGCHLD handlers
+installed with sigaction() or signal(); for each handler it learns the descriptor that the handler writes to and,
+each time the handler is removed, writes the signal number to it after each later pipe(), as a handler preempted
+before its write() would, and counts the times that the descriptor was closed or another file then.  The runner
+fails if the qore process it started saw no pipe() call (the interposer is not active), installed a handler, or made
+a late write that found its descriptor closed or reused.  On other platforms the runner skips: on Linux the end of a
+child is watched with a process descriptor (pidfd_open(), chosen at compile time), and no handler is installed.  The
+Boost.Asio race remains only in a Linux build without SYS_pidfd_open or with BOOST_PROCESS_V2_DISABLE_PIDFD_OPEN,
+which is not shipped; it is not fixed, as the fix of Boost.Asio was dropped (see qoretechnologies/qore#7971).
+
+The runners run-sigchld-lost.py, run-exit-watch-esrch.py and run-stale-signal-write.py are run manually on macOS and
+the BSDs; they are not part of CI, which runs only the *.qtest files on Linux.
 
 The other *.q files are supporting helpers for I/O and environment handling.
