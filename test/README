@@ -19,7 +19,9 @@ as when another thread of the process takes it, in every execution mode:
     python3 -B -W error test/run-sigchld-lost.py --module build/process-api-$(qore --latest-module-api).qmod --valgrind
 
 The test interposer (sigchld-lost-fixture.c, preloaded) drops every SIGCHLD before it reaches the
-handler that was installed.
+handler that was installed.  On macOS and the BSDs, where the end of a child is watched with a kqueue,
+the runner also checks that no SIGCHLD handler is installed at all, so that the disposition of SIGCHLD
+never switches back to SIG_DFL while children end (qoretechnologies/qore#7970).
 
 On macOS and the BSDs, check that the end status of a child is collected when its end cannot be watched
 because it is exiting, but not a zombie yet (kevent() fails with ESRCH, and waitpid() with WNOHANG

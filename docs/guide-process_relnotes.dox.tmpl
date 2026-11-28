@@ -45,7 +45,13 @@
       @ref Qore::Process::Process::running() "running()" and @ref Qore::Process::Process::terminate() "terminate()"
       return once the child has ended; previously they could wait for ever for a child that had already ended (and was
       left as a zombie) when its \c SIGCHLD was taken by another thread of the process, which happens when several
-      children end at the same time.
+      children end at the same time.  No \c SIGCHLD handler is installed there any more, so a program that runs
+      processes one after another can no longer be ended by \c SIGCHLD on macOS, as it could when the handler was
+      removed while its children ended
+      (<a href="https://github.com/qoretechnologies/qore/issues/7970">issue 7970</a>).
+    - On macOS, the static <tt>Process::terminate(int pid)</tt> collects a child of the current process that is
+      exiting and raises no exception; previously it raised \c PROCESS-INVALID-PID for it, as \c kill() does not find
+      an exiting process (<a href="https://github.com/qoretechnologies/qore/issues/7969">issue 7969</a>).
     - A read of the child's output with a timeout (@ref Qore::Process::Process::readStdout() "readStdout()",
       @ref Qore::Process::Process::readStderr() "readStderr()" and their binary variants) returns as soon as the
       output has ended (the child closed it or exited, or the output is redirected to a file); previously it waited

@@ -25,6 +25,20 @@
 #include <sys/event.h>
 #endif
 
+// Qore patch: the arguments of the signal set of a process handle for an executor or an execution context.  Where the
+// end of the child is watched with a kqueue, the signal set is kept only for its executor and holds no signal: a
+// signal set for SIGCHLD would install the signal handler of Boost.Asio when the first one is made and set SIGCHLD
+// back to SIG_DFL when the last one is destroyed, so that a process that runs one child after another would switch
+// the disposition of SIGCHLD while its children end.  macOS can deliver a SIGCHLD that was posted while the handler
+// was installed after SIG_DFL is back, and it then ends the process (qoretechnologies/qore#7970).  Elsewhere (Linux
+// without pidfd_open()) the end is watched with the signal set, and Linux checks the disposition when it delivers a
+// signal, so it discards such a SIGCHLD.
+#if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
+#define BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(exec) exec
+#else
+#define BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(exec) exec, SIGCHLD
+#endif
+
 #include <boost/process/v2/detail/last_error.hpp>
 #include <boost/process/v2/detail/throw_error.hpp>
 #include <boost/process/v2/exit_code.hpp>
@@ -92,7 +106,7 @@ struct basic_process_handle_signal
                                  std::is_convertible<ExecutionContext &,
                                          net::execution_context &>::value
                          >::type * = nullptr)
-            : pid_(-1), signal_set_(context, SIGCHLD)
+            : pid_(-1), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(context))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(context)
 #endif
@@ -100,7 +114,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(Executor executor)
-            : pid_(-1), signal_set_(executor, SIGCHLD)
+            : pid_(-1), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(executor))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(executor)
 #endif
@@ -108,7 +122,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(Executor executor, pid_type pid)
-            : pid_(pid), signal_set_(executor, SIGCHLD)
+            : pid_(pid), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(executor))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
             , exit_watch_(executor)
 #endif
@@ -116,7 +130,7 @@ struct basic_process_handle_signal
     }
 
     basic_process_handle_signal(basic_process_handle_signal && handle)
-    : pid_(handle.pid_), signal_set_(handle.signal_set_.get_executor(), SIGCHLD)
+    : pid_(handle.pid_), signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(handle.signal_set_.get_executor()))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
     , exit_watch_(std::move(handle.exit_watch_))
 #endif
@@ -131,7 +145,7 @@ struct basic_process_handle_signal
 
         signal_set_.~basic_signal_set();
         using ss = net::basic_signal_set<Executor>;
-        new (&signal_set_) ss(handle.get_executor(), SIGCHLD);
+        new (&signal_set_) ss(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(handle.get_executor()));
 #else
         signal_set_.executor = handle.signal_set_.executor;
 #endif
@@ -145,7 +159,8 @@ struct basic_process_handle_signal
 
     template<typename Executor1>
     basic_process_handle_signal(basic_process_handle_signal<Executor1> && handle)
-    : pid_(handle.pid_), signal_set_(Executor1(handle.signal_set_.get_executor()), SIGCHLD)
+    : pid_(handle.pid_),
+      signal_set_(BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_(Executor1(handle.signal_set_.get_executor())))
 #if defined(BOOST_PROCESS_V2_EXIT_KQUEUE)
     , exit_watch_(std::move(handle.exit_watch_))
 #endif
@@ -567,6 +582,8 @@ struct basic_process_handle_signal
 
 
 BOOST_PROCESS_V2_END_NAMESPACE
+
+#undef BOOST_PROCESS_V2_EXIT_SIGNAL_SET_ARGS_
 
 
 #endif //BOOST_PROCESS_V2_DETAIL_PROCESS_HANDLE_SIGNAL_HPP

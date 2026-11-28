@@ -80,14 +80,15 @@ static void process_objects_fork_child(void*) {
 }
 
 //! The fork handlers of the global signal state of Boost.Asio, through which the end of a child can be watched
-/** Where no process descriptor is available (macOS, the BSDs, Linux without pidfd_open()), Boost.Process waits for
-    the end of a child with an asio::signal_set for SIGCHLD.  All signal sets in the process share one state: a lock,
-    a pipe that the signal handler writes to, the list of the services of the io_contexts with signal sets, and the
-    count of the registrations of each signal.  In a child created with fork(), the lock can be held by a thread of
-    the parent that does not exist there, the pipe is shared with the parent (a child reading it would take the
-    parent's notifications, and the parent the child's), and the services belong to io_contexts that are abandoned in
-    the child (see ProcessPriv::inheritedByFork()).  The child handler gives the child a state of its own with no
-    signal sets; the next signal set opens a new pipe and installs the signal handler again.
+/** Where neither a process descriptor nor a kqueue is available (Linux without pidfd_open()), Boost.Process waits for
+    the end of a child with an asio::signal_set for SIGCHLD; on macOS and the BSDs, the end is watched with a kqueue,
+    and no signal set holds SIGCHLD (see process_handle_signal.hpp).  All signal sets in the process share one
+    state: a lock, a pipe that the signal handler writes to, the list of the services of the io_contexts with signal
+    sets, and the count of the registrations of each signal.  In a child created with fork(), the lock can be held by
+    a thread of the parent that does not exist there, the pipe is shared with the parent (a child reading it would
+    take the parent's notifications, and the parent the child's), and the services belong to io_contexts that are
+    abandoned in the child (see ProcessPriv::inheritedByFork()).  The child handler gives the child a state of its own
+    with no signal sets; the next signal set opens a new pipe and installs the signal handler again.
 
     The lock is only held briefly by Boost.Asio, which takes no lock of the library while it holds it, so it is a leaf
     (QFR_MODULE_LEAF) acquired before fork().
