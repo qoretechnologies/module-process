@@ -97,7 +97,10 @@ class TreeReparentTest inherits QUnit::Test {
             pstr = (out =~ x/P ([0-9]+)\n/)[0];
             gstr = (out =~ x/G ([0-9]+)\n/)[0];
         }
-        assertNeq(NOTHING, pstr, sprintf("the PID of P has been printed: %y", out));
+        # the error output of the process (ex: python3's, if the process cannot be made a subreaper) is shown with a
+        # failure; the process has ended then (its output was read to the end)
+        assertNeq(NOTHING, pstr, sprintf("the PID of P has been printed: %y (error output: %y)", out,
+            exists pstr ? NOTHING : p.readStderr(4096, 0)));
         assertNeq(NOTHING, gstr, sprintf("the PID of G has been printed: %y", out));
         if (!exists pstr || !exists gstr) {
             return;

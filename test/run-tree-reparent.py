@@ -7,6 +7,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -37,10 +38,11 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
     failed = []
     # on Linux, G is stopped by its PID (pidfd_open() fails for it) in one run, and through its process descriptor in
     # another (see the fixture); each case of the test runs in a process of its own, as the fixture acts once: G is
-    # given a parent outside the tree ("reparented"), or, on Linux, to the process, a subreaper ("adopted")
+    # given a parent outside the tree ("reparented"), or, on Linux, to the process, a subreaper ("adopted"), which the
+    # test makes with python3 (it skips the case without it)
     runs = [(mode, fixture, case) for mode in args.exec_modes or ("ast", "ir", "jit", "tiered")
             for fixture in (("pid",) if darwin else ("pid", "pidfd"))
-            for case in (("reparented",) if darwin else ("reparented", "adopted"))]
+            for case in (("reparented",) if darwin or not shutil.which("python3") else ("reparented", "adopted"))]
     for mode, fixture, case in runs:
         name = f"{mode} ({fixture}, {case})"
         report = Path(temporary) / f"report-{mode}-{fixture}-{case}.txt"

@@ -5,9 +5,10 @@
 // The file named by TREE_REPARENT_PIDS holds the PIDs of an intermediate process P, of its child G and of the process
 // whose tree is ended, R ("P G R"), which the test writes before it calls terminateTree().  When terminateTree() stops
 // G with kill(G, SIGSTOP), the fixture sends the signal, then kills P and waits for its end (with a process descriptor
-// on Linux, a kqueue on macOS), so that G has another parent when terminateTree() ends it.  On Linux, where terminateTree() signals a descendant
-// through a process descriptor, pidfd_open() fails with ENOSYS for G the first time it is called for it, so that G is
-// stopped by its PID; a later call (ex: Process(int pid), with which the test ends G) is not changed.
+// on Linux, a kqueue on macOS), so that G has another parent when terminateTree() ends it.  On Linux, where
+// terminateTree() signals a descendant through a process descriptor, pidfd_open() fails with ENOSYS for G the first
+// time it is called for it, so that G is stopped by its PID; a later call (ex: Process(int pid), with which the test
+// ends G) is not changed.
 //
 // On Linux, with TREE_REPARENT_MODE=pidfd, G keeps its process descriptor instead: P is killed and waited for when
 // terminateTree() stops G with pidfd_send_signal() through the descriptor that the first pidfd_open() for G returned
@@ -19,8 +20,7 @@
 // starts the test process with that environment).  At exit, a line with the PID, the number of pidfd_open() calls
 // that failed, the number of times that P was killed and waited for, whether G then had another parent (1; 2 if that
 // parent is R, a subreaper; 0 if not) and the number of stops of G through its descriptor that killed P is written to
-// the file named by
-// TREE_REPARENT_FIXTURE_REPORT, so that the runner can check that the fixture was active.
+// the file named by TREE_REPARENT_FIXTURE_REPORT, so that the runner can check that the fixture was active.
 #if defined(__linux__)
 #define _GNU_SOURCE
 #endif
