@@ -786,10 +786,19 @@ private:
     DLLLOCAL void releaseProcess();
 
     //! Sends a signal to the process unless it has been reaped; mtx_process_status must be held
-    /** @return 0 if the signal was sent, 1 if the process has been reaped (no signal is sent), or -1 with \c errno set
+    /** @param via_fd if not null, set to true if the result came from the process descriptor (pidfd_send_signal()),
+        false if it came from kill() or no signal was sent
+
+        @return 0 if the signal was sent, 1 if the process has been reaped (no signal is sent), or -1 with \c errno set
         if the signal could not be sent
+
+        ESRCH means that the process has been reaped only when it comes from the process descriptor: kill() fails
+        with ESRCH for a process that has ended but has not been reaped yet on some platforms (macOS, while the
+        process exits), so a child for which kill() fails with ESRCH is collected with a wait, and only ECHILD from
+        that wait marks it reaped.  For a process attached by its PID that is not a child of this process, that wait
+        fails with ECHILD at once.
     */
-    DLLLOCAL int signalLocked(int pid, int sig);
+    DLLLOCAL int signalLocked(int pid, int sig, bool* via_fd);
 
     //! Sends a signal to the process unless it has been reaped, as with signalLocked(), taking mtx_process_status
     DLLLOCAL int signalChild(int pid, int sig);

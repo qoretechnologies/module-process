@@ -183,6 +183,7 @@ public class Main inherits QUnit::Test {
         addTestCase("the end of a process is reported by its I/O thread", \endReportTest());
         addTestCase("termSignal() and signalled() tell a signal from an exit status", \termSignalTest());
         addTestCase("a process that has been reaped is not signaled", \reapedNoSignalTest());
+        addTestCase("a reused PID of a reaped process is not signaled", \reusedPidTest());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -1234,6 +1235,37 @@ public class Main inherits QUnit::Test {
             assertEq(NOTHING, p.termSignal(), "the signal is unchanged after terminate()");
             assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGTERM);
         }
+    }
+
+    # the PID of a reaped child is given to a new process in a new user and PID namespace, where the test process
+    # can choose the next PID (ns_last_pid); terminate(), terminateTree() and sendSignal() on the object of the
+    # reaped child leave the new process running.  Previously terminate() killed it
+    reusedPidTest() {
+        if (Qore::PlatformOS != "Linux") {
+            testSkip("PID namespaces are only available on Linux");
+        }
+        if (!Process::commandExists("unshare")) {
+            testSkip("unshare is not available");
+        }
+        if (!HAVE_PROCESS_GETEXECUTABLEPATH) {
+            testSkip("the path of the Qore binary cannot be found");
+        }
+        hash<ProcessResult> r = Process::run("unshare", ("-Urp", "--fork", Process::getExecutablePath(),
+            m_prefix + "test_pid_reuse.q"), NOTHING, 120s);
+        string out = trim(r.stdout);
+        if (!r.ok) {
+            assertTrue(r.ok, "the namespace test ended in time");
+            return;
+        }
+        # unshare fails when user namespaces cannot be created (ex: in a container that does not allow them)
+        if (r.exit_code && out == "") {
+            testSkip(sprintf("a user and PID namespace cannot be created: %s", trim(r.stderr)));
+        }
+        if (out =~ /^SKIP: /) {
+            testSkip(out);
+        }
+        assertEq("OK", out, "terminate(), terminateTree() and sendSignal() do not signal a reused PID: "
+            + trim(r.stderr));
     }
 
     detachedProcessTrackingTest() {

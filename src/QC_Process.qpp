@@ -837,7 +837,7 @@ nothing Process::detach() {
     reused by another process.  On Linux 5.3 or later, the process is signaled through a process descriptor
     (\c pidfd_open()) opened when it is started or attached, so that the signal reaches only that process even if it
     has been reaped elsewhere, which the method then also finds; on other platforms, or if the descriptor cannot be
-    opened, it is signaled by its PID while the object has not found it reaped, and a reap elsewhere that the object
+    opened or used (ex: a seccomp filter refuses \c pidfd_send_signal()), it is signaled by its PID while the object has not found it reaped, and a reap elsewhere that the object
     has not found yet (ex: by the static <tt>Process::terminate(int pid)</tt> in another thread) cannot be told from
     a running process.
 
@@ -869,7 +869,7 @@ if (!p.wait(5s)) {
     elsewhere, no signal is sent and \c PROCESS-SIGNAL-ERROR is raised, as for a process that does not exist; the
     end status is unchanged.  The PID of a reaped process may have been reused by another process.  On Linux 5.3 or
     later, the process is signaled through a process descriptor (\c pidfd_open()), so that the signal reaches only
-    that process; on other platforms, or if the descriptor cannot be opened, it is signaled by its PID while the
+    that process; on other platforms, or if the descriptor cannot be opened or used, it is signaled by its PID while the
     object has not found it reaped, as described for @ref Qore::Process::Process::terminate() "terminate()".
 
     @return @ref Qore::True "True" if the signal was sent successfully
