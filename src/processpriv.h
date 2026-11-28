@@ -779,6 +779,12 @@ private:
     //! Marks the process as reaped and closes @ref signal_fd; mtx_process_status must be held
     DLLLOCAL void setReaped();
 
+    //! Marks the process as reaped, taking mtx_process_status
+    DLLLOCAL void markReaped();
+
+    //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
+    DLLLOCAL void releaseProcess();
+
     //! Sends a signal to the process unless it has been reaped; mtx_process_status must be held
     /** @return 0 if the signal was sent, 1 if the process has been reaped (no signal is sent), or -1 with \c errno set
         if the signal could not be sent
@@ -794,9 +800,11 @@ private:
     DLLLOCAL void setEndStatus(int status);
 
     //! Sets exit_code and term_signal from the status that the process object collected, if it has collected one
-    /** mtx_process_status must be held.  The process object collects the end under the lock in running() and
-        terminate(); wait() collects it without the lock (its wait blocks until the process ends), only when the I/O
-        thread no longer waits for the child, and reads the status under the lock after its own wait has returned.
+    /** mtx_process_status must be held.  The process object collects the end under the lock in terminate() and in
+        running() for a process that no I/O thread waits for.  When the I/O thread has stopped waiting for a child
+        without reporting its end, wait() and running() collect it without the lock (the wait of wait() blocks until
+        the process ends) and read the status under the lock afterwards; a terminate() in another thread at the same
+        time can then collect it too, and only one of the waits gets the status.
     */
     DLLLOCAL void setCollectedEndStatus();
 

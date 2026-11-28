@@ -829,15 +829,17 @@ nothing Process::detach() {
     and immediately exit. It is implemented with SIGKILL on posix
     and TerminateProcess on windows.
 
-    Once the end of the process has been collected (it has been reaped: by
+    Once the object has collected the end of the process (it has been reaped: by
     @ref Qore::Process::Process::wait() "wait()", @ref Qore::Process::Process::running() "running()", a previous
-    call, the background thread of the object, or elsewhere), the method returns without sending a signal and without
-    an exception, and @ref Qore::Process::Process::exitCode() "exitCode()" and
+    call or the background thread of the object), or has found that it was collected elsewhere, the method returns
+    without sending a signal and without an exception, and @ref Qore::Process::Process::exitCode() "exitCode()" and
     @ref Qore::Process::Process::termSignal() "termSignal()" are unchanged: the PID of a reaped process may have been
-    reused by another process.  On Linux, the process is signaled through a process descriptor (\c pidfd_open())
-    opened when it is started or attached, so that the signal reaches only that process even if it has just been
-    reaped in another thread; on other platforms, it is signaled by its PID, which is only done while it has not been
-    reaped.
+    reused by another process.  On Linux 5.3 or later, the process is signaled through a process descriptor
+    (\c pidfd_open()) opened when it is started or attached, so that the signal reaches only that process even if it
+    has been reaped elsewhere, which the method then also finds; on other platforms, or if the descriptor cannot be
+    opened, it is signaled by its PID while the object has not found it reaped, and a reap elsewhere that the object
+    has not found yet (ex: by the static <tt>Process::terminate(int pid)</tt> in another thread) cannot be told from
+    a running process.
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-TERMINATE-ERROR in case of an error sending the signal
@@ -863,11 +865,12 @@ if (!p.wait(5s)) {
 
     @param signal the signal number to send (e.g., SIGTERM, SIGINT, SIGHUP)
 
-    Once the end of the process has been collected (it has been reaped), no signal is sent and
-    \c PROCESS-SIGNAL-ERROR is raised, as for a process that does not exist; the end status is unchanged.  The PID of
-    a reaped process may have been reused by another process.  On Linux, the process is signaled through a process
-    descriptor (\c pidfd_open()), so that the signal reaches only that process; on other platforms, it is signaled by
-    its PID, which is only done while it has not been reaped.
+    Once the object has collected the end of the process (it has been reaped), or has found that it was collected
+    elsewhere, no signal is sent and \c PROCESS-SIGNAL-ERROR is raised, as for a process that does not exist; the
+    end status is unchanged.  The PID of a reaped process may have been reused by another process.  On Linux 5.3 or
+    later, the process is signaled through a process descriptor (\c pidfd_open()), so that the signal reaches only
+    that process; on other platforms, or if the descriptor cannot be opened, it is signaled by its PID while the
+    object has not found it reaped, as described for @ref Qore::Process::Process::terminate() "terminate()".
 
     @return @ref Qore::True "True" if the signal was sent successfully
 
