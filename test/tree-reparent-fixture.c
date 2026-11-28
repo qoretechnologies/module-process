@@ -2,10 +2,10 @@
 // Test interposer for Linux and macOS: a descendant that Process::terminateTree() has stopped is given another
 // parent before it is ended (qoretechnologies/qore#7987).
 //
-// The file named by TREE_REPARENT_PIDS holds the PIDs of an intermediate process P and of its child G ("P G"), which
-// the test writes before it calls terminateTree().  When terminateTree() stops G with kill(G, SIGSTOP), the fixture
-// sends the signal, then kills P and waits for its end (with a process descriptor on Linux, a kqueue on macOS), so
-// that G has another parent when terminateTree() ends it.  On Linux, where terminateTree() signals a descendant
+// The file named by TREE_REPARENT_PIDS holds the PIDs of an intermediate process P, of its child G and of the process
+// whose tree is ended, R ("P G R"), which the test writes before it calls terminateTree().  When terminateTree() stops
+// G with kill(G, SIGSTOP), the fixture sends the signal, then kills P and waits for its end (with a process descriptor
+// on Linux, a kqueue on macOS), so that G has another parent when terminateTree() ends it.  On Linux, where terminateTree() signals a descendant
 // through a process descriptor, pidfd_open() fails with ENOSYS for G the first time it is called for it, so that G is
 // stopped by its PID; a later call (ex: Process(int pid), with which the test ends G) is not changed.
 //
@@ -17,8 +17,9 @@
 // The test removes LD_PRELOAD and DYLD_INSERT_LIBRARIES from the environment of the processes it starts, so that
 // they do not load the fixture (the fixture cannot remove them itself: valgrind loads it in its launcher, which then
 // starts the test process with that environment).  At exit, a line with the PID, the number of pidfd_open() calls
-// that failed, the number of times that P was killed and waited for, whether G then had another parent (1 or 0) and
-// the number of stops of G through its descriptor that killed P is written to the file named by
+// that failed, the number of times that P was killed and waited for, whether G then had another parent (1; 2 if that
+// parent is R, a subreaper; 0 if not) and the number of stops of G through its descriptor that killed P is written to
+// the file named by
 // TREE_REPARENT_FIXTURE_REPORT, so that the runner can check that the fixture was active.
 #if defined(__linux__)
 #define _GNU_SOURCE
@@ -61,8 +62,8 @@ static int pidfd_mode(void) {
 
 static void after_stop(pid_t p, pid_t g);
 
-//! Reads the PIDs of P and G; returns 0 if they are not known yet
-static int read_pids(pid_t* p, pid_t* g) {
+//! Reads the PIDs of P, G and R; returns 0 if they are not known yet
+static int read_pids3(pid_t* p, pid_t* g, pid_t* r) {
     const char* path = getenv("TREE_REPARENT_PIDS");
     if (!path || !*path) {
         return 0;
@@ -78,13 +79,20 @@ static int read_pids(pid_t* p, pid_t* g) {
         return 0;
     }
     buf[n] = '\0';
-    int pp, gg;
-    if (sscanf(buf, "%d %d", &pp, &gg) != 2 || pp <= 1 || gg <= 1) {
+    int pp, gg, rr;
+    if (sscanf(buf, "%d %d %d", &pp, &gg, &rr) != 3 || pp <= 1 || gg <= 1 || rr <= 1) {
         return 0;
     }
     *p = (pid_t)pp;
     *g = (pid_t)gg;
+    *r = (pid_t)rr;
     return 1;
+}
+
+//! Reads the PIDs of P and G; returns 0 if they are not known yet
+static int read_pids(pid_t* p, pid_t* g) {
+    pid_t r;
+    return read_pids3(p, g, &r);
 }
 
 #ifdef __linux__
@@ -265,8 +273,9 @@ static int fixture_kill(pid_t pid, int sig)
 static void after_stop(pid_t p, pid_t g) {
     kill_and_wait(p);
     pid_t ppid = parent_of(g);
+    pid_t pp, gg, r;
     if (ppid != -1 && ppid != p) {
-        atomic_store(&reparented, 1);
+        atomic_store(&reparented, read_pids3(&pp, &gg, &r) && ppid == r ? 2 : 1);
     }
 }
 

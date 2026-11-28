@@ -3,8 +3,11 @@
 # Process::terminateTree() leaves no descendant stopped (qoretechnologies/qore#7987).  The process has a child P, and
 # P a child G in a session of its own.  Run by run-tree-reparent.py on Linux and macOS with tree-reparent-fixture.c
 # preloaded, P is killed after terminateTree() has stopped G and before it ends G, so that G has another parent then:
-# G is no longer part of the tree and is continued, not left stopped.  Without the fixture, G is killed with the
-# tree.
+# G is no longer part of the tree and is continued, not left stopped.  In the second case (Linux), the process is a
+# subreaper (PR_SET_CHILD_SUBREAPER, set by python3 before it executes the shell), so the kernel gives G to the
+# process when P ends: G is still part of the tree and is killed.  The runner runs one case at a time
+# (TREE_REPARENT_CASE), as the fixture acts once in a process.  Without the fixture, G is killed with the tree in both
+# cases.
 
 %modern
 
@@ -26,20 +29,50 @@ class TreeReparentTest inherits QUnit::Test {
         #! the script of the process: P is a shell that waits for G; the process prints the PID of P
         const Script = "/bin/sh -c '\"$0\" -e \"$1\" & wait' \"$TREE_REPARENT_QORE\" \"$TREE_REPARENT_G\" & "
             "echo \"P $!\"; wait";
+
+        #! the code that makes the process a subreaper (PR_SET_CHILD_SUBREAPER = 36, which is kept across execve())
+        #! before it executes the shell with the script
+        const SubreaperCode = "import ctypes, os, sys\n"
+            "if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):\n"
+            "    sys.exit('prctl: ' + os.strerror(ctypes.get_errno()))\n"
+            "os.execv('/bin/sh', ['/bin/sh', '-c', sys.argv[1]])\n";
     }
 
     constructor() : QUnit::Test("TreeReparent", "1.0") {
         addTestCase("reparented descendant", \reparentedTest());
+        addTestCase("descendant adopted by a member", \adoptedTest());
         set_return_value(main());
     }
 
+    #! G is given a parent outside the tree, and is continued
     reparentedTest() {
+        runTree("reparented", False);
+    }
+
+    #! G is given to the process itself, a subreaper, and is killed
+    adoptedTest() {
+        if (Qore::PlatformOS != "Linux") {
+            testSkip("PR_SET_CHILD_SUBREAPER is Linux-only");
+        }
+        if (!Process::searchPath("python3")) {
+            testSkip("python3 is needed to make the process a subreaper");
+        }
+        runTree("adopted", True);
+    }
+
+    #! runs a case: the process is a subreaper if @p subreaper is True
+    runTree(string name, bool subreaper) {
         if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
             testSkip("descendants are only collected on Linux and macOS");
         }
         *string pids_file = ENV.TREE_REPARENT_PIDS;
+        if (pids_file && ENV.TREE_REPARENT_CASE != name) {
+            testSkip(sprintf("the runner runs case %y in this process", ENV.TREE_REPARENT_CASE));
+        }
+        string command = subreaper ? "python3" : "/bin/sh";
+        list<string> args = subreaper ? ("-c", SubreaperCode, Script) : ("-c", Script);
         # the processes started here do not load the fixture (see the fixture)
-        Process p("/bin/sh", ("-c", Script), {
+        Process p(command, args, {
             "env": (ENV - ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES")) + {
                 "TREE_REPARENT_QORE": QORE_ARGV[0],
                 "TREE_REPARENT_G": GCode,
@@ -84,7 +117,8 @@ class TreeReparentTest inherits QUnit::Test {
         if (pids_file) {
             File f();
             f.open2(pids_file, O_CREAT | O_TRUNC | O_WRONLY);
-            f.write(sprintf("%d %d\n", ppid, gpid));
+            # the process is the third PID: the fixture reports whether G was given to it (see the fixture)
+            f.write(sprintf("%d %d %d\n", ppid, gpid, p.id()));
             f.close();
         }
 
@@ -94,12 +128,13 @@ class TreeReparentTest inherits QUnit::Test {
         *hash<auto> info = TreeReparentTest::getInfo(gpid);
         string state = info.state ?? "";
         assertTrue(state !~ /^T/, sprintf("G (PID %d) has not been left stopped (state: %y)", gpid, state));
-        if (pids_file) {
+        if (pids_file && !subreaper) {
             # P ended after G was stopped: G was given another parent, and was continued
             assertTrue(state != "" && state !~ /^Z/, sprintf("G (PID %d) runs (state: %y)", gpid, state));
             assertNeq(ppid, info.ppid, "G has another parent");
         } else {
-            # G was killed with the tree; its new parent may not have reaped it yet
+            # G was killed with the tree (also when P ended after G was stopped and G was given to the process, a
+            # subreaper and a member of the tree); its new parent may not have reaped it yet
             assertTrue(state == "" || state =~ /^Z/, sprintf("G (PID %d) has ended (state: %y)", gpid, state));
         }
     }

@@ -36,20 +36,22 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
     subprocess.run(build, check=True)
     failed = []
     # on Linux, G is stopped by its PID (pidfd_open() fails for it) in one run, and through its process descriptor in
-    # another (see the fixture)
-    runs = [(mode, fixture) for mode in args.exec_modes or ("ast", "ir", "jit", "tiered")
-            for fixture in (("pid",) if darwin else ("pid", "pidfd"))]
-    for mode, fixture in runs:
-        name = f"{mode} ({fixture})"
-        report = Path(temporary) / f"report-{mode}-{fixture}.txt"
-        pids = Path(temporary) / f"pids-{mode}-{fixture}.txt"
+    # another (see the fixture); each case of the test runs in a process of its own, as the fixture acts once: G is
+    # given a parent outside the tree ("reparented"), or, on Linux, to the process, a subreaper ("adopted")
+    runs = [(mode, fixture, case) for mode in args.exec_modes or ("ast", "ir", "jit", "tiered")
+            for fixture in (("pid",) if darwin else ("pid", "pidfd"))
+            for case in (("reparented",) if darwin else ("reparented", "adopted"))]
+    for mode, fixture, case in runs:
+        name = f"{mode} ({fixture}, {case})"
+        report = Path(temporary) / f"report-{mode}-{fixture}-{case}.txt"
+        pids = Path(temporary) / f"pids-{mode}-{fixture}-{case}.txt"
         command = [args.qore, "-b", "--enable-debug", f"--exec-mode={mode}", "-l", str(args.module.resolve()),
                    str(source / "tree-reparent.qtest"), "-v"]
         if args.valgrind:
             command = ["valgrind", "--leak-check=full", "--child-silent-after-fork=yes",
                        "--errors-for-leak-kinds=definite,indirect,possible", "--error-exitcode=97", *command]
         environment = {**os.environ, "TREE_REPARENT_FIXTURE_REPORT": str(report), "TREE_REPARENT_PIDS": str(pids),
-                       "TREE_REPARENT_MODE": fixture,
+                       "TREE_REPARENT_MODE": fixture, "TREE_REPARENT_CASE": case,
                        ("DYLD_INSERT_LIBRARIES" if darwin else "LD_PRELOAD"): str(library)}
         if args.valgrind:
             environment["QORE_PCRE2_NO_JIT"] = "1"
@@ -67,7 +69,8 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
             continue
         # the fixture must have been active in the test process (it reports at exit, a line for each process that
         # loaded it, which is the test process only): P was killed after G was stopped, and G then had another
-        # parent; on Linux, G was stopped by its PID (pidfd_open() failed for it), or through its descriptor
+        # parent (the process, in the "adopted" case); on Linux, G was stopped by its PID (pidfd_open() failed for
+        # it), or through its descriptor
         lines = [line.split() for line in report.read_text().splitlines()] if report.exists() else []
         fields = [list(map(int, line)) for line in lines if len(line) == 5]
         opens = sum(f[1] for f in fields)
@@ -78,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
                   f"stops through the descriptor: {pidfd_stops}")
         # valgrind does not implement pidfd_send_signal(), so G is stopped by its PID in the pidfd run (see the fixture)
         expected = (0, 0 if args.valgrind else 1) if fixture == "pidfd" else ((0 if darwin else 1), 0)
-        if (rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != 1
+        if (rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != (2 if case == "adopted" else 1)
                 or (opens, pidfd_stops) != expected):
             print(f"{name}: exit code {rc}, report: {lines}, {status}", flush=True)
             failed.append(name)
