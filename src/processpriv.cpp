@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <sched.h>
 #include <poll.h>
 #if defined(__APPLE__) && defined(__MACH__)
