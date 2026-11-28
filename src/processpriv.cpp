@@ -1909,8 +1909,17 @@ int ProcessPriv::signalLocked(int pid, int sig) {
     assert(pid > 0);
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     if (signal_fd != -1) {
-        // the descriptor refers to the process itself: once it has ended, the signal fails with ESRCH
-        return ::syscall(SYS_pidfd_send_signal, signal_fd, sig, nullptr, 0) == -1 ? -1 : 0;
+        // the descriptor refers to the process itself: once it has been reaped, the signal fails with ESRCH
+        if (!::syscall(SYS_pidfd_send_signal, signal_fd, sig, nullptr, 0)) {
+            return 0;
+        }
+        if (errno != ENOSYS) {
+            return -1;
+        }
+        // pidfd_send_signal() is not available although pidfd_open() is (ex: a seccomp filter, or valgrind, which
+        // does not implement it): the process is signaled by its PID from now on
+        ::close(signal_fd);
+        signal_fd = -1;
     }
 #endif
     // the process is a child that has not been reaped, so its PID cannot have been reused, unless it is being reaped
