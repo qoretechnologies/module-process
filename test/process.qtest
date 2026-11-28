@@ -924,12 +924,28 @@ public class Main inherits QUnit::Test {
         # placeholder status of the process object.  lostEndStatusTest() has the case where Process::terminate(int)
         # alone can collect it
         assertTrue(p.wait());
+        # each getter gives its value or raises, and both do the same
+        *string code_err;
+        *string sig_err;
+        *int code;
+        *int sig;
         try {
-            int code = p.exitCode();
-            assertEq(SIGKILL, code, "the exit code of a child collected by the I/O thread");
-            assertEq(SIGKILL, p.termSignal(), "the signal of a child collected by the I/O thread");
+            code = p.exitCode();
         } catch (hash<ExceptionInfo> ex) {
-            assertEq("PROCESS-STATUS-ERROR", ex.err, "the end status of a child collected elsewhere is lost");
+            code_err = ex.err;
+        }
+        try {
+            sig = p.termSignal();
+        } catch (hash<ExceptionInfo> ex) {
+            sig_err = ex.err;
+        }
+        if (code_err) {
+            assertEq("PROCESS-STATUS-ERROR", code_err, "the end status of a child collected elsewhere is lost");
+            assertEq("PROCESS-STATUS-ERROR", sig_err, "termSignal() raises as exitCode() does");
+        } else {
+            assertEq(NOTHING, sig_err, "termSignal() does not raise when exitCode() does not");
+            assertEq(SIGKILL, code, "the exit code of a child collected by the I/O thread");
+            assertEq(SIGKILL, sig, "the signal of a child collected by the I/O thread");
         }
 
         # negative test for Process::terminate() with an invalid PID

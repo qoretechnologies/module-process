@@ -1196,7 +1196,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     }
 
     // the child cannot have been reaped yet: it is reaped by the asynchronous wait, which runs in the I/O thread
-    openSignalFd(m_process->id());
+    child_pid = m_process->id();
+    openSignalFd(child_pid);
 
     m_process->async_wait(
         [this](boost::system::error_code ec, int e) {
@@ -1330,13 +1331,25 @@ void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
     int status = 0;
     bool collected = false;
     if (ec && ec != boost::asio::error::operation_aborted && ec != std::errc::no_child_process) {
-        int pid = m_process->id();
-        // a released handle has no PID, and waitpid(-1) would wait for any child
+        // the PID saved when the child was started: the handle of the process object can be released by detach() in
+        // another thread
+        int pid = child_pid;
         if (pid > 0) {
-            int res;
-            while ((res = ::waitpid(pid, &status, 0)) == -1 && errno == EINTR) {
+            // the error may come while the child still runs (ex: an error registering the wait); it is collected only
+            // if it has ended, which is checked without collecting it, so that this thread never blocks on a running
+            // child
+            siginfo_t info;
+            memset(&info, 0, sizeof info);
+            int rc;
+            while ((rc = ::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT)) == -1
+                && errno == EINTR) {
             }
-            collected = res == pid;
+            if (!rc && info.si_pid == pid) {
+                int res;
+                while ((res = ::waitpid(pid, &status, 0)) == -1 && errno == EINTR) {
+                }
+                collected = res == pid;
+            }
         }
     }
 
@@ -1395,20 +1408,28 @@ bool ProcessPriv::waitForEndReport(std::unique_lock<std::mutex>& lock) {
     return running_flag;
 }
 
-bool ProcessPriv::endStatusLost(ExceptionSink* xsink) const {
+bool ProcessPriv::endStatusLost(boost::system::error_code& err) const {
     // a process attached by its PID that is not a child of this process has no end status to collect: -1 is its
     // documented value
     if (exit_code != -1 || !reaped || from_pid) {
         return false;
     }
-    int pid = detached_pid ? detached_pid : m_process->id();
     // without the error of the asynchronous wait, the end was found collected elsewhere (ECHILD) or the process gone
     // (ESRCH from a process descriptor) on another path
-    boost::system::error_code err = end_error ? end_error
-        : boost::system::error_code(ECHILD, boost::system::system_category());
-    xsink->raiseException("PROCESS-STATUS-ERROR", "the process with PID %d has ended, but its end status could not "
-        "be collected: %s (%d)", pid, err.message().c_str(), err.value());
+    err = end_error ? end_error : boost::system::error_code(ECHILD, boost::system::system_category());
     return true;
+}
+
+void ProcessPriv::raiseEndStatusLost(const boost::system::error_code& err, ExceptionSink* xsink) const {
+    // only a child started by this object loses its end status: its PID was saved when it was started
+    int pid = child_pid;
+    try {
+        xsink->raiseException("PROCESS-STATUS-ERROR", "the process with PID %d has ended, but its end status could "
+            "not be collected: %s (%d)", pid, err.message().c_str(), err.value());
+    } catch (const std::exception&) {
+        xsink->raiseException("PROCESS-STATUS-ERROR", "the process with PID %d has ended, but its end status could "
+            "not be collected: error %d", pid, err.value());
+    }
 }
 
 int ProcessPriv::exitCode(ExceptionSink* xsink) {
@@ -1416,11 +1437,16 @@ int ProcessPriv::exitCode(ExceptionSink* xsink) {
         return -1;
     }
 
-    std::lock_guard<std::mutex> lock(mtx_process_status);
-    if (endStatusLost(xsink)) {
-        return -1;
+    boost::system::error_code err;
+    {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        if (!endStatusLost(err)) {
+            return exit_code;
+        }
     }
-    return exit_code;
+    // raised without the lock
+    raiseEndStatusLost(err, xsink);
+    return -1;
 }
 
 int ProcessPriv::termSignal(ExceptionSink* xsink) {
@@ -1428,11 +1454,16 @@ int ProcessPriv::termSignal(ExceptionSink* xsink) {
         return -1;
     }
 
-    std::lock_guard<std::mutex> lock(mtx_process_status);
-    if (endStatusLost(xsink)) {
-        return -1;
+    boost::system::error_code err;
+    {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        if (!endStatusLost(err)) {
+            return term_signal;
+        }
     }
-    return term_signal;
+    // raised without the lock
+    raiseEndStatusLost(err, xsink);
+    return -1;
 }
 
 void ProcessPriv::setEndStatus(int status) {

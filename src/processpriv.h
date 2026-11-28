@@ -763,12 +763,21 @@ private:
     //! mtx_process_status
     boost::system::error_code end_error;
 
-    //! Raises PROCESS-STATUS-ERROR if a child started by this object has ended without its end status being collected
+    //! The PID of a child started by this object, saved when it is started; 0 for a process attached by its PID
+    int child_pid = 0;
+
+    //! Tells whether a child started by this object has ended without its end status being collected
     /** mtx_process_status must be held
 
-        @return true if the exception was raised
+        @param err set to the error that kept the end status from being collected
+
+        @return true if the end status was lost
     */
-    DLLLOCAL bool endStatusLost(ExceptionSink* xsink) const;
+    DLLLOCAL bool endStatusLost(boost::system::error_code& err) const;
+
+    //! Raises PROCESS-STATUS-ERROR for the error that kept the end status from being collected; called without the
+    //! lock
+    DLLLOCAL void raiseEndStatusLost(const boost::system::error_code& err, ExceptionSink* xsink) const;
 
     //! True once the end of the process has been collected (it has been reaped), by any path; lock: mtx_process_status
     /** Also set when the process is known to have been collected elsewhere (a wait fails with \c ECHILD for a child
