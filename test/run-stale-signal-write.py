@@ -6,6 +6,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,18 +55,26 @@ with tempfile.TemporaryDirectory(prefix="qore-process-stale-signal-") as tempora
         environment = {**os.environ, "STALE_SIGNAL_FIXTURE_REPORT": str(report),
                        ("DYLD_INSERT_LIBRARIES" if darwin else "LD_PRELOAD"): str(library)}
         print("Checking exec mode", mode, flush=True)
-        with subprocess.Popen(command, env=environment) as proc:
+        # qore runs in a session of its own, so that a hung run is ended with all the children it started
+        with subprocess.Popen(command, env=environment, start_new_session=True) as proc:
             try:
                 rc = proc.wait(timeout=args.timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
+                if not isinstance(sys.exc_info()[1], subprocess.TimeoutExpired):
+                    raise
                 print(f"{mode}: hung (no result after {args.timeout}s)", flush=True)
                 failed.append(mode)
                 continue
         # one line per process: pid, handlers installed, handler removals, late writes made, descriptor closed,
         # descriptor another file, pipe() calls; only the line of the qore process started here counts
-        rows = [[int(n) for n in line.split()] for line in report.read_text().splitlines()] if report.exists() else []
+        # a line that is not 7 numbers (a truncated write) is not a report
+        rows = [[int(n) for n in line.split()] for line in report.read_text().splitlines()
+                if len(line.split()) == 7 and all(n.isdigit() for n in line.split())] if report.exists() else []
         row = next((r for r in rows if r[0] == proc.pid), None)
         if row is None:
             print(f"{mode}: FAILED: exit code {rc}, the fixture wrote no report for PID {proc.pid}", flush=True)
