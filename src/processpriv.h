@@ -759,11 +759,44 @@ private:
     */
     int term_signal = -1;
 
+    //! True once the end of the process has been collected (it has been reaped), by any path; lock: mtx_process_status
+    /** Also set when the process is known to have been collected elsewhere (a wait fails with \c ECHILD for a child
+        started by this object), or, for a process attached by its PID that is not a child, when it has been killed
+        with terminate().  Once it is set, the process is never signaled: its PID may have been reused.
+    */
+    bool reaped = false;
+
+    //! A process descriptor (pidfd) of the process, through which it is signaled; lock: mtx_process_status
+    /** Opened on Linux when the process is started (before anything can reap it) or attached by its PID, and closed
+        when it is reaped; a signal sent through it can only reach that process, even if its PID has been reused.  -1
+        on other platforms, where the process is signaled by its PID while it has not been reaped.
+    */
+    int signal_fd = -1;
+
+    //! Opens @ref signal_fd for the given process if the platform supports it
+    DLLLOCAL void openSignalFd(int pid);
+
+    //! Marks the process as reaped and closes @ref signal_fd; mtx_process_status must be held
+    DLLLOCAL void setReaped();
+
+    //! Sends a signal to the process unless it has been reaped; mtx_process_status must be held
+    /** @return 0 if the signal was sent, 1 if the process has been reaped (no signal is sent), or -1 with \c errno set
+        if the signal could not be sent
+    */
+    DLLLOCAL int signalLocked(int pid, int sig);
+
+    //! Sends a signal to the process unless it has been reaped, as with signalLocked(), taking mtx_process_status
+    DLLLOCAL int signalChild(int pid, int sig);
+
     //! Sets exit_code and term_signal from a wait status (as given by waitpid()); mtx_process_status must be held
+    /** The process is marked as reaped
+    */
     DLLLOCAL void setEndStatus(int status);
 
     //! Sets exit_code and term_signal from the status that the process object collected, if it has collected one
-    /** mtx_process_status must be held, and no other thread may use the process object
+    /** mtx_process_status must be held.  The process object collects the end under the lock in running() and
+        terminate(); wait() collects it without the lock (its wait blocks until the process ends), only when the I/O
+        thread no longer waits for the child, and reads the status under the lock after its own wait has returned.
     */
     DLLLOCAL void setCollectedEndStatus();
 

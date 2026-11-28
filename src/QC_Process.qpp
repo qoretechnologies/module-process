@@ -670,7 +670,10 @@ if (*int sig = p.termSignal()) {
     - a child of the current process attached by its PID: the number of \c SIGKILL, unless the child had already
       exited, when its exit status is returned
     - a process attached by its PID that is not a child of the current process: the number of \c SIGKILL, the
-      signal that was sent, although its real end status is not known; if the object has been detached, -1
+      signal that this call sent, although its real end status is not known; if the object has been detached, -1
+    - a process whose end had already been collected, or whose end status was collected elsewhere (ex: by the static
+      <tt>Process::terminate(int pid)</tt>): unchanged, as terminate() sends no signal then; -1 if the status is not
+      known
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
 
@@ -826,7 +829,18 @@ nothing Process::detach() {
     and immediately exit. It is implemented with SIGKILL on posix
     and TerminateProcess on windows.
 
+    Once the end of the process has been collected (it has been reaped: by
+    @ref Qore::Process::Process::wait() "wait()", @ref Qore::Process::Process::running() "running()", a previous
+    call, the background thread of the object, or elsewhere), the method returns without sending a signal and without
+    an exception, and @ref Qore::Process::Process::exitCode() "exitCode()" and
+    @ref Qore::Process::Process::termSignal() "termSignal()" are unchanged: the PID of a reaped process may have been
+    reused by another process.  On Linux, the process is signaled through a process descriptor (\c pidfd_open())
+    opened when it is started or attached, so that the signal reaches only that process even if it has just been
+    reaped in another thread; on other platforms, it is signaled by its PID, which is only done while it has not been
+    reaped.
+
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-TERMINATE-ERROR in case of an error sending the signal
  */
 nothing Process::terminate() {
     priv->terminate(xsink);
@@ -849,10 +863,16 @@ if (!p.wait(5s)) {
 
     @param signal the signal number to send (e.g., SIGTERM, SIGINT, SIGHUP)
 
+    Once the end of the process has been collected (it has been reaped), no signal is sent and
+    \c PROCESS-SIGNAL-ERROR is raised, as for a process that does not exist; the end status is unchanged.  The PID of
+    a reaped process may have been reused by another process.  On Linux, the process is signaled through a process
+    descriptor (\c pidfd_open()), so that the signal reaches only that process; on other platforms, it is signaled by
+    its PID, which is only done while it has not been reaped.
+
     @return @ref Qore::True "True" if the signal was sent successfully
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
-    @throw PROCESS-SIGNAL-ERROR in case of an error sending the signal
+    @throw PROCESS-SIGNAL-ERROR in case of an error sending the signal, or if the process has ended and been reaped
     @throw PROCESS-SIGNAL-UNSUPPORTED-ERROR if signals are not supported on this platform
 
     @note This method is only available on POSIX systems
@@ -1267,6 +1287,12 @@ static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
     @note this method will also clean up any child processes if necessary (i.e. on Unix-like platforms) in case the
     process killed is a child of the current process
 
+    @note the process is signaled by the PID given: nothing guarantees that it is still the process the caller means,
+    since a PID is reused once its process has ended and been reaped.  A child of a
+    @ref Qore::Process::Process "Process" object that is reaped here is not signaled again by the methods of that
+    object (on Linux, which signal it through a process descriptor), and its
+    @ref Qore::Process::Process::exitCode() "exitCode()" is -1 if the object did not collect its end
+
     @see
     - @ref HAVE_PROCESS_TERMINATE
     - @ref Process::terminate()
@@ -1523,6 +1549,10 @@ static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     descendants have ended.  On Linux, a descendant is signaled through a process descriptor (\c pidfd_open()), so
     that a PID that is reused by an unrelated process is never signaled.  On other platforms, only the process and
     its process group are killed.
+
+    Once the end of the process has been collected (it has been reaped), the method returns
+    @ref Qore::True "True" without sending a signal: its PID, and the processes found under it, may belong to other
+    processes.
 
     @par Example:
     @code{.py}

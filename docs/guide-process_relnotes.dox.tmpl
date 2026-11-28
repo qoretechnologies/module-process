@@ -25,6 +25,12 @@
       it reported -1.  After @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID
       that is not a child of the current process, \c exitCode() returns the number of \c SIGKILL, as for a child;
       previously it returned 128 + \c SIGKILL.
+    - Once the end of a process has been collected, @ref Qore::Process::Process::terminate() "terminate()" and
+      @ref Qore::Process::Process::terminateTree() "terminateTree()" return without sending a signal, and
+      @ref Qore::Process::Process::sendSignal() "sendSignal()" raises \c PROCESS-SIGNAL-ERROR without sending one;
+      the end status is unchanged.  On Linux, a process is signaled through a process descriptor.  Previously its
+      PID was signaled, which could have been reused by another process
+      (<a href="https://github.com/qoretechnologies/qore/issues/7942">issue 7942</a>).
     - Liveness checks take a process of another user, which the caller may not signal, for a running one (as
       @ref Qore::Process::Process::checkPid() "checkPid()", @ref Qore::Process::Process::waitForTermination()
       "waitForTermination()" and a process attached by its PID do); previously they took it for an ended one

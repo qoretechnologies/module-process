@@ -182,6 +182,7 @@ public class Main inherits QUnit::Test {
             \environmentChangeTest());
         addTestCase("the end of a process is reported by its I/O thread", \endReportTest());
         addTestCase("termSignal() and signalled() tell a signal from an exit status", \termSignalTest());
+        addTestCase("a process that has been reaped is not signaled", \reapedNoSignalTest());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -916,8 +917,10 @@ public class Main inherits QUnit::Test {
             assertFalse(Process::checkPid(pid));
         }
         # the end status of the child is collected either by Process::terminate(int), when it is not known here, or
-        # by the I/O thread of the object; previously the exit code after a wait was 383 in the first case, evaluated
-        # from the placeholder status of the process object
+        # by the I/O thread of the object, which waits for the child at the same time, so which one collects it cannot
+        # be chosen here; previously the exit code after a wait was 383 in the first case, evaluated from the
+        # placeholder status of the process object.  reapedNoSignalTest() has the case where Process::terminate(int)
+        # alone can collect it
         assertTrue(p.wait());
         if (p.exitCode() == -1) {
             assertEq(NOTHING, p.termSignal(), "the signal of a child collected elsewhere is not known");
@@ -1157,6 +1160,79 @@ public class Main inherits QUnit::Test {
             assertTrue(p.wait());
             assertEq(SIGTERM, p.termSignal(), "the signal sent with sendSignal()");
             assertTrue(p.signalled(), "a process ended by sendSignal() was signalled");
+        }
+    }
+
+    # once the end of a process has been collected, its PID may be reused by another process: terminate(),
+    # terminateTree() and sendSignal() send no signal, and the end status is unchanged.  Previously the PID was
+    # signaled: terminate() and sendSignal() then failed with ESRCH ("does not exist"), or signaled the process that
+    # had taken the PID.  A PID cannot be made to be reused here; the messages and the results show that no signal is
+    # sent: a signal to the PID of a reaped process fails with ESRCH, which terminate() reports as an error
+    reapedNoSignalTest() {
+        # reaped by wait()
+        {
+            Process p("sh", ("-c", "exit 3"));
+            assertTrue(p.wait());
+            assertNothing(p.terminate(), "terminate() on a reaped process");
+            assertEq(3, p.exitCode(), "the exit code after terminate() on a reaped process");
+            assertEq(NOTHING, p.termSignal(), "no signal after terminate() on a reaped process");
+            assertTrue(p.terminateTree(), "terminateTree() on a reaped process");
+            assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGTERM);
+            assertEq(3, p.exitCode(), "the exit code after sendSignal() on a reaped process");
+            assertEq(NOTHING, p.termSignal(), "no signal after sendSignal() on a reaped process");
+        }
+        # ended by a signal and reaped by running()
+        {
+            Process p("sh", ("-c", "kill -TERM $$"));
+            assertTrue(p.wait());
+            assertFalse(p.running());
+            p.terminate();
+            assertEq(SIGTERM, p.termSignal(), "the signal is unchanged after terminate() on a reaped process");
+            assertEq(SIGTERM, p.exitCode(), "the exit code is unchanged after terminate() on a reaped process");
+            assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGKILL);
+            assertEq(SIGTERM, p.termSignal(), "the signal is unchanged after sendSignal() on a reaped process");
+        }
+        # killed with terminate(), which reaps it; a second terminate() sends no signal
+        {
+            Process p("cat");
+            p.terminate();
+            assertEq(SIGKILL, p.termSignal());
+            p.terminate();
+            assertEq(SIGKILL, p.termSignal(), "the signal after a second terminate()");
+            assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGTERM);
+        }
+        # a detached child reaped by wait()
+        {
+            Process p("sh", ("-c", "exit 5"));
+            p.detach();
+            assertTrue(p.wait());
+            assertEq(5, p.exitCode());
+            assertNothing(p.terminate(), "terminate() on a reaped detached process");
+            assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGTERM);
+            assertEq(5, p.exitCode(), "the exit code of a reaped detached process is unchanged");
+        }
+        # a child attached by its PID, reaped by the static Process::terminate(int), which alone waits for it (the
+        # object that started it no longer exists): its end status is not known
+        {
+            int pid;
+            {
+                Process q(getTestValue("testSleep"), 100, {"path": (m_prefix,)});
+                pid = q.id();
+                q.detach();
+            }
+            Process p(pid);
+            assertTrue(p.running(), "the child attached by its PID runs");
+            Process::terminate(pid);
+            assertFalse(p.running(), "the child reaped by Process::terminate(int) has ended");
+            assertTrue(p.wait());
+            assertEq(-1, p.exitCode(), "the exit code of a child reaped elsewhere is not known");
+            assertEq(NOTHING, p.termSignal(), "the signal of a child reaped elsewhere is not known");
+            # its PID no longer exists, so the signal of terminate() fails with ESRCH: the process has ended, and it is
+            # not signaled again
+            assertNothing(p.terminate(), "terminate() on a child reaped elsewhere");
+            assertEq(-1, p.exitCode(), "the exit code is unchanged after terminate()");
+            assertEq(NOTHING, p.termSignal(), "the signal is unchanged after terminate()");
+            assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGTERM);
         }
     }
 
