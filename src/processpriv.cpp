@@ -1365,6 +1365,15 @@ void ProcessPriv::setEndStatus(int status) {
     term_signal = WIFSIGNALED(status) ? WTERMSIG(status) : -1;
 }
 
+void ProcessPriv::setCollectedEndStatus() {
+    int status = m_process->native_exit_code();
+    // the process object holds a placeholder while it has not collected the end of the process, as when it was
+    // collected elsewhere (ex: with the static Process::terminate(int)); evaluating it gave a meaningless exit code
+    if (!bp::process_is_running(status)) {
+        setEndStatus(status);
+    }
+}
+
 int ProcessPriv::id(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return -1;
@@ -1479,6 +1488,10 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
         //printd(5, "ProcessPriv::running() ECHILD; checking manually\n");
         return checkPid(m_process->id(), xsink);
     }
+    // a process attached by its PID that is a child of this process has been collected by the process object
+    if (!rc && !ec) {
+        setCollectedEndStatus();
+    }
     //printd(5, "ProcessPriv::running() returning %s\n", rc ? "true" : "false");
     return rc;
 }
@@ -1559,7 +1572,7 @@ void ProcessPriv::getExitCode(ExceptionSink* xsink) {
 
     assert(m_process);
     try {
-        setEndStatus(m_process->native_exit_code());
+        setCollectedEndStatus();
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-EXITCODE-ERROR", "%s", ex.what());
     }
@@ -1911,6 +1924,12 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: (%d: %s) %s",
             ec.value(), ec.category().name(), ec.message().c_str());
         return false;
+    }
+    // the process object has collected the end of the killed child (ex: a child attached by its PID, which no I/O
+    // thread waits for)
+    std::lock_guard<std::mutex> lock(mtx_process_status);
+    if (exit_code == -1) {
+        setCollectedEndStatus();
     }
     return true;
 }

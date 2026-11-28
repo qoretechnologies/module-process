@@ -19,6 +19,10 @@
       @ref Qore::Process::Process::signalled() "Process::signalled()" tells whether a signal ended it;
       @ref Qore::Process::Process::exitCode() "exitCode()" gives the signal number for such a process, which did not
       tell it apart from an exit with the same status, and its documentation now describes each value it returns
+    - @ref Qore::Process::Process::exitCode() "exitCode()" returns -1 for a child whose end was collected elsewhere
+      (ex: with the static <tt>Process::terminate(int pid)</tt>); previously it returned 383 after a wait.  A child of
+      the current process attached by its PID reports its exit code once it has ended or been terminated; previously
+      it reported -1.
     - Liveness checks take a process of another user, which the caller may not signal, for a running one (as
       @ref Qore::Process::Process::checkPid() "checkPid()", @ref Qore::Process::Process::waitForTermination()
       "waitForTermination()" and a process attached by its PID do); previously they took it for an ended one

@@ -812,6 +812,9 @@ public class Main inherits QUnit::Test {
             Process p(pid);
             assertTrue(p.running(), "Detached process is still running");
             p.terminate();
+            # the process is a child of this process, so its end status is known; previously it was lost (-1)
+            assertEq(SIGKILL, p.exitCode(), "the exit code of a child attached by its PID after terminate()");
+            assertEq(SIGKILL, p.termSignal(), "the signal of a child attached by its PID after terminate()");
             assertFalse(p.running(), "Detached process is not running");
             p.wait();
             assertFalse(p.running(), "Detached process is not running");
@@ -912,6 +915,11 @@ public class Main inherits QUnit::Test {
         if (HAVE_PROCESS_CHECKPID) {
             assertFalse(Process::checkPid(pid));
         }
+        # the end status of the child was collected by Process::terminate(int), so it is not known; previously the
+        # exit code after a wait was 383, evaluated from the placeholder status of the process object
+        assertTrue(p.wait());
+        assertEq(-1, p.exitCode(), "the exit code of a child collected elsewhere is not known");
+        assertEq(NOTHING, p.termSignal(), "the signal of a child collected elsewhere is not known");
 
         # negative test for Process::terminate() with an invalid PID
         assertThrows("PROCESS-INVALID-PID", \Process::terminate(), 9999999);
@@ -1201,6 +1209,24 @@ public class Main inherits QUnit::Test {
             assertEq(-1, p.exitCode(), "the exit code of a process that is not a child is not known");
             assertEq(NOTHING, p.termSignal(), "the signal of a process that is not a child is not known");
             assertFalse(p.signalled(), "a process that is not a child is not known to be signalled");
+        }
+
+        # a child of this process attached by its PID that exits: its end status is collected by running(); previously
+        # it was lost (-1)
+        {
+            int pid;
+            {
+                Process q("sh", ("-c", sprintf("cat %s >/dev/null; exit 4", fifo)));
+                pid = q.id();
+                q.detach();
+            }
+            Process p(pid);
+            assertTrue(p.running(), "a child attached by its PID runs");
+            releaseFifoReader(fifo);
+            assertTrue(p.wait(), "a wait on a child attached by its PID that ends");
+            assertFalse(p.running(), "the child attached by its PID has ended");
+            assertEq(4, p.exitCode(), "the exit code of a child attached by its PID");
+            assertEq(NOTHING, p.termSignal(), "no signal ended a child attached by its PID that exited");
         }
 
         # terminate() on a process attached by its PID that is not a child of this process: its end status is not
