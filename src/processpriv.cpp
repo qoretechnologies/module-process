@@ -437,6 +437,7 @@ ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
         //printd(5, "ProcessPriv::ProcessPriv(pid: %d)\n", pid);
         // the descriptor is opened before the process is attached, so it can only refer to the process given
         openEndFd(pid);
+        openSignalFd(pid);
         m_process = new bp::process(m_asio_ctx.get_executor(), (boost::process::v2::pid_type)pid);
         from_pid = true;
         // the output of a process that was not started here is not read
@@ -649,11 +650,39 @@ ProcessPriv::~ProcessPriv() {
         m_asio_ctx_run_future.wait();
     }
     // in case the object is obliterated (exception in constructor), the destructor is not run
-    delete m_process;
+    releaseProcess();
     if (end_fd != -1) {
         ::close(end_fd);
     }
+    if (signal_fd != -1) {
+        ::close(signal_fd);
+    }
     assert(!bg_xsink);
+}
+
+void ProcessPriv::releaseProcess() {
+    if (!m_process) {
+        return;
+    }
+    // the process object kills a child that it takes for running when it is deleted, which it checks by its PID: once
+    // the child has been reaped, the PID may belong to another child of this process, so the object is detached first
+    bool is_reaped;
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        is_reaped = reaped;
+    } catch (const std::exception&) {
+        // called from the destructor: the process is taken for reaped, so that no PID is signaled
+        is_reaped = true;
+    }
+    if (is_reaped && !detached_pid) {
+        try {
+            m_process->detach();
+        } catch (const std::exception&) {
+            // the object has no handle any more
+        }
+    }
+    delete m_process;
+    m_process = nullptr;
 }
 
 int ProcessPriv::destructor(ExceptionSink* xsink) {
@@ -661,10 +690,7 @@ int ProcessPriv::destructor(ExceptionSink* xsink) {
     finalizeStreams(xsink);
 
     // delete child process
-    if (m_process) {
-        delete m_process;
-        m_process = nullptr;
-    }
+    releaseProcess();
 
     return *xsink ? -1 : 0;
 }
@@ -1169,6 +1195,9 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         );
     }
 
+    // the child cannot have been reaped yet: it is reaped by the asynchronous wait, which runs in the I/O thread
+    openSignalFd(m_process->id());
+
     m_process->async_wait(
         [this](boost::system::error_code ec, int e) {
             this->setExitCode(ec, e);
@@ -1301,10 +1330,16 @@ void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
     assert(running_flag);
     running_flag = false;
     if (!ec) {
-        // Note: boost::process v2 already evaluates the exit code before passing it to the handler
-        // (see process.hpp async_wait_op_::operator() which calls evaluate_exit_code())
-        // so we should NOT call evaluate_exit_code() again here
-        exit_code = e;
+        // boost::process v2 passes the evaluated exit code (the exit status, or the number of the signal that ended
+        // the process) to the handler, which does not tell a signal from an exit status; the wait status that it was
+        // evaluated from is kept in the process object, whose asynchronous wait (in this thread) has just written it
+        int status = m_process->native_exit_code();
+        assert(bp::evaluate_exit_code(status) == e);
+        setEndStatus(status);
+    } else if (ec == std::errc::no_child_process) {
+        // the child was reaped elsewhere (ex: with the static Process::terminate(int)): its end status is not known,
+        // and its PID may have been reused
+        setReaped();
     }
     // Cancel pending stdout/stderr reads now that the child has exited. If the child
     // forked grandchildren that inherited the stdio pipes (e.g. "cmd & wait"), those
@@ -1349,6 +1384,30 @@ int ProcessPriv::exitCode(ExceptionSink* xsink) {
     return exit_code;
 }
 
+int ProcessPriv::termSignal(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_process_status);
+    return term_signal;
+}
+
+void ProcessPriv::setEndStatus(int status) {
+    exit_code = bp::evaluate_exit_code(status);
+    term_signal = WIFSIGNALED(status) ? WTERMSIG(status) : -1;
+    setReaped();
+}
+
+void ProcessPriv::setCollectedEndStatus() {
+    int status = m_process->native_exit_code();
+    // the process object holds a placeholder while it has not collected the end of the process, as when it was
+    // collected elsewhere (ex: with the static Process::terminate(int)); evaluating it gave a meaningless exit code
+    if (!bp::process_is_running(status)) {
+        setEndStatus(status);
+    }
+}
+
 int ProcessPriv::id(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return -1;
@@ -1378,7 +1437,8 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     }
 
     std::unique_lock<std::mutex> lock(mtx_process_status);
-    if (exit_code != -1) {
+    // a process that has been reaped is not checked by its PID, which may have been reused
+    if (exit_code != -1 || reaped) {
         return false;
     }
 
@@ -1396,6 +1456,11 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
                 // ECHILD: the process is not a child of this process (it was attached by its PID), or it has
                 // already been reaped
                 if (errno == ECHILD) {
+                    // a child started by this object has been reaped elsewhere, and its PID may have been reused
+                    if (!from_pid) {
+                        setReaped();
+                        return false;
+                    }
                     return checkPid(detached_pid, xsink);
                 }
                 xsink->raiseException("PROCESS-RUNNING-ERROR", "Cannot check detached process with PID %d: %s",
@@ -1412,7 +1477,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
         }
         //printd(5, "ProcessPriv::running() detached PID %d is not running; exit code: %d\n", detached_pid, code);
         // evaluated as for a process that is not detached: the exit status, or the signal that ended it
-        exit_code = bp::evaluate_exit_code(code);
+        setEndStatus(code);
 
         return false;
     }
@@ -1432,6 +1497,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
             }
             // ECHILD: the child has already been reaped (ex: with Process::terminate(int))
             if (errno == ECHILD) {
+                setReaped();
                 return false;
             }
             xsink->raiseErrnoException("PROCESS-RUNNING-ERROR", errno, "cannot check process with PID %d", pid);
@@ -1443,12 +1509,19 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
             return true;
         }
         try {
-            if (waitForEndReport(lock)) {
+            // a child found reaped elsewhere (as by terminate() in another thread while the lock was released) is not
+            // waited for by its PID, which may have been reused
+            if (waitForEndReport(lock) && !reaped) {
                 // the I/O thread no longer waits for the child: it is reaped below
                 lock.unlock();
                 boost::system::error_code ec;
                 m_process->wait(ec);
-                getExitCode(xsink);
+                if (ec == std::errc::no_child_process) {
+                    // reaped elsewhere: its end status is not known
+                    markReaped();
+                } else {
+                    getExitCode(xsink);
+                }
             }
         } catch (const std::exception& ex) {
             xsink->raiseException("PROCESS-RUNNING-ERROR", "cannot check process with PID %d: %s", pid, ex.what());
@@ -1460,8 +1533,17 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     bool rc = m_process->running(ec);
     // ECHILD is raised with processes created from a PID, so we check it manually
     if (!rc && (ec == std::errc::no_child_process)) {
+        // a child started by this object has been reaped elsewhere, and its PID may have been reused
+        if (!from_pid) {
+            setReaped();
+            return false;
+        }
         //printd(5, "ProcessPriv::running() ECHILD; checking manually\n");
         return checkPid(m_process->id(), xsink);
+    }
+    // a process attached by its PID that is a child of this process has been collected by the process object
+    if (!rc && !ec) {
+        setCollectedEndStatus();
     }
     //printd(5, "ProcessPriv::running() returning %s\n", rc ? "true" : "false");
     return rc;
@@ -1543,7 +1625,7 @@ void ProcessPriv::getExitCode(ExceptionSink* xsink) {
 
     assert(m_process);
     try {
-        exit_code = m_process->exit_code();
+        setCollectedEndStatus();
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-EXITCODE-ERROR", "%s", ex.what());
     }
@@ -1587,13 +1669,17 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
             bool reap;
             {
                 std::unique_lock<std::mutex> lock(mtx_process_status);
-                reap = waitForEndReport(lock);
+                // a child found reaped elsewhere is not waited for by its PID, which may have been reused
+                reap = waitForEndReport(lock) && !reaped;
             }
             // the I/O thread no longer waits for the child, so it is reaped here
             if (reap) {
                 boost::system::error_code ec;
                 m_process->wait(ec);
-                if (ec && ec != std::errc::no_child_process) {
+                if (ec == std::errc::no_child_process) {
+                    // reaped elsewhere: its end status is not known, and its PID may have been reused
+                    markReaped();
+                } else if (ec) {
                     xsink->raiseException("PROCESS-WAIT-ERROR", "cannot wait on process: %s", ec.message().c_str());
                     return false;
                 }
@@ -1647,17 +1733,17 @@ bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
 
     try {
         std::unique_lock<std::mutex> lock(mtx_process_status);
-        if (running_flag) {
+        if (running_flag && !reaped) {
             // wait for the process to finish
             ++process_status_waiting;
-            // use a predicate to handle spurious wakeups
+            // use a predicate to handle spurious wakeups; a child found reaped elsewhere has ended too
             cond_process_status.wait_for(lock, std::chrono::milliseconds(t),
                 [this] {
-                    return !running_flag;
+                    return !running_flag || reaped;
                 });
             --process_status_waiting;
 
-            if (running_flag) {
+            if (running_flag && !reaped) {
                 return false;
             }
         }
@@ -1787,6 +1873,81 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
     return true;
 }
 
+void ProcessPriv::openSignalFd(int pid) {
+#if defined(__linux__) && defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+    assert(signal_fd == -1);
+    // pidfd_open() sets close-on-exec; on a kernel without it (before Linux 5.3), the process is signaled by its PID
+    signal_fd = static_cast<int>(::syscall(SYS_pidfd_open, static_cast<pid_t>(pid), 0));
+#endif
+}
+
+void ProcessPriv::markReaped() {
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        setReaped();
+    } catch (const std::exception&) {
+        // the mutex cannot be locked: the state is left as it is
+    }
+}
+
+void ProcessPriv::setReaped() {
+    reaped = true;
+    if (process_status_waiting) {
+        cond_process_status.notify_all();
+    }
+    if (signal_fd != -1) {
+        ::close(signal_fd);
+        signal_fd = -1;
+    }
+}
+
+int ProcessPriv::signalLocked(int pid, int sig, bool* via_fd) {
+    if (via_fd) {
+        *via_fd = false;
+    }
+    // the PID of a process that has been reaped may have been reused by another process
+    if (reaped) {
+        return 1;
+    }
+    assert(pid > 0);
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+    if (signal_fd != -1) {
+        // the descriptor refers to the process itself: once it has been reaped, the signal fails with ESRCH
+        if (!::syscall(SYS_pidfd_send_signal, signal_fd, sig, nullptr, 0)) {
+            if (via_fd) {
+                *via_fd = true;
+            }
+            return 0;
+        }
+        if (errno == ENOSYS) {
+            // pidfd_send_signal() is not available although pidfd_open() is (ex: valgrind, which does not implement
+            // it): the process is signaled by its PID from now on
+            ::close(signal_fd);
+            signal_fd = -1;
+        } else if (errno != EPERM) {
+            if (via_fd) {
+                *via_fd = true;
+            }
+            return -1;
+        }
+        // EPERM: a seccomp filter (ex: an older container runtime) refuses the system call, or the process may not be
+        // signaled by the caller, which kill() then reports as well
+    }
+#endif
+    // the process is a child that has not been reaped, so its PID cannot have been reused, unless it is being reaped
+    // in another thread that has not yet reported its end, or it was attached by its PID and is not a child
+    return ::kill(pid, sig) == -1 ? -1 : 0;
+}
+
+int ProcessPriv::signalChild(int pid, int sig) {
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        return signalLocked(pid, sig, nullptr);
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
+
 bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
@@ -1803,8 +1964,32 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
             pid);
         return false;
     }
-    if (kill(pid, sig) == -1) {
-        switch (errno) {
+    int rc;
+    int err = 0;
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        bool via_fd;
+        rc = signalLocked(pid, sig, &via_fd);
+        if (rc < 0) {
+            err = errno;
+            // ESRCH through a process descriptor: the process has been reaped (see signalLocked()), and it is not
+            // signaled again; while the I/O thread waits for the child, it reports the end itself, which may not
+            // have been reported yet (the I/O thread may have reaped the child and not yet taken the lock)
+            if (err == ESRCH && via_fd && !(io_running && running_flag)) {
+                setReaped();
+            }
+        }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-SIGNAL-ERROR", "cannot send signal %d to PID %d: %s", sig, pid, ex.what());
+        return false;
+    }
+    if (rc > 0) {
+        xsink->raiseException("PROCESS-SIGNAL-ERROR", "the process with PID %d has ended and its end status has been "
+            "collected; no signal is sent, since its PID may have been reused", pid);
+        return false;
+    }
+    if (rc < 0) {
+        switch (err) {
             case EPERM:
                 xsink->raiseException("PROCESS-SIGNAL-ERROR", "insufficient permissions to send signal %d to PID %d",
                     sig, pid);
@@ -1813,7 +1998,7 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
                 xsink->raiseException("PROCESS-SIGNAL-ERROR", "process with PID %d does not exist", pid);
                 break;
             default:
-                xsink->raiseErrnoException("PROCESS-SIGNAL-ERROR", errno, "cannot send signal %d to PID %d", sig, pid);
+                xsink->raiseErrnoException("PROCESS-SIGNAL-ERROR", err, "cannot send signal %d to PID %d", sig, pid);
                 break;
         }
         return false;
@@ -1830,70 +2015,124 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
         return false;
     }
 
-    if (detached_pid) {
-        // CRITICAL: Validate PID before calling kill()
-        if (detached_pid <= 0) {
-            xsink->raiseException("PROCESS-TERMINATE-ERROR", "cannot terminate invalid process (pid=%d)", detached_pid);
-            return false;
-        }
-        if (kill(detached_pid, SIGKILL) == -1) {
-            xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s",
-                strerror(errno));
-            return false;
-        }
-        return true;
-    }
-
-    // CRITICAL: Validate PID before calling boost::process terminate
-    // boost::process::terminate() directly calls kill(pid, SIGKILL) without validation
-    // If pid is -1 (invalid/moved-from process), this would kill ALL user processes!
-    int pid = m_process->id();
+    // CRITICAL: Validate PID before calling kill()
+    // If pid is -1 (invalid/moved-from process), kill(-1, sig) would kill ALL user processes!
+    int pid = detached_pid ? detached_pid : m_process->id();
     if (pid <= 0) {
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "cannot terminate invalid process (pid=%d)", pid);
         return false;
     }
 
-    // while the I/O thread waits for the child, the child is killed here and reaped there
+    // the process is signaled and reaped under the lock, so that it is never signaled once it has been reaped, and
+    // its end is not collected here while running() collects it; exceptions are raised after the lock is released.
+    // ESRCH proves that the process has been reaped only when it comes from a process descriptor (see
+    // signalLocked()); from kill(), the process has ended, but a child may not have been reaped yet (on macOS, kill()
+    // fails with ESRCH while the process exits, before it is a zombie), so it is collected, and only ECHILD from that
+    // wait marks it reaped
+    int err = 0;
+    boost::system::error_code ec;
     try {
         std::unique_lock<std::mutex> lock(mtx_process_status);
-        if (io_running && running_flag) {
-            if (::kill(pid, SIGKILL) == -1 && errno != ESRCH) {
-                int err = errno;
-                lock.unlock();
-                xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", strerror(err));
-                return false;
-            }
+        // a process that has been reaped has already ended; it is not signaled, since its PID may have been reused
+        if (reaped) {
+            return true;
+        }
+        bool via_fd;
+        int rc = signalLocked(pid, SIGKILL, &via_fd);
+        assert(rc <= 0);
+        if (rc < 0) {
+            err = errno;
+        }
+        bool fd_reaped = err == ESRCH && via_fd;
+        if (err && err != ESRCH) {
+            // handled below
+        } else if (!detached_pid && io_running && running_flag) {
+            // while the I/O thread waits for the child, the child is reaped there; if it has already been reaped
+            // elsewhere, the I/O thread reports that too
             if (!waitForEndReport(lock)) {
                 return true;
             }
-            // the I/O thread no longer waits for the child: it is reaped below
+            // the I/O thread no longer waits for the child
+            if (fd_reaped) {
+                // it has been reaped elsewhere: its end status is not known
+                setReaped();
+                return true;
+            }
+            // it is reaped below
+        } else if (fd_reaped) {
+            // the process has already been reaped elsewhere: its end status is not known, and it is not signaled
+            // again
+            setReaped();
+            return true;
+        } else if (detached_pid) {
+            if (!err) {
+                // the end of a detached process is collected by running() and wait()
+                return true;
+            }
+            // ESRCH from kill(): the process has ended; it is collected here if it is a child of this process (see
+            // below for the limit of this wait)
+            int status = 0;
+            int res;
+            while ((res = ::waitpid(detached_pid, &status, 0)) == -1 && errno == EINTR) {
+            }
+            if (res == detached_pid) {
+                setEndStatus(status);
+                return true;
+            }
+            if (res == -1 && errno == ECHILD) {
+                // not a child of this process, or reaped elsewhere: its end status is not known
+                setReaped();
+                return true;
+            }
+            // waitpid() returns the PID given or fails: any other failure is an error
+            err = res == -1 ? errno : EINVAL;
+        }
+
+        if (!detached_pid && (!err || err == ESRCH)) {
+            // the killed process is reaped, if it is a child of this process.  The wait can block while the killed
+            // process cannot end (ex: in an uninterruptible wait), and other threads that check the status of the
+            // process wait for it then; the lock is held so that the end is not collected by two threads at once.
+            // ESRCH from kill() means that no live process has the PID (or, on macOS, one that is still exiting,
+            // which the wait then collects): a live process that had taken it would have received the signal.  The
+            // wait, here and for a detached process above, can therefore only block, or collect another child, if
+            // the PID is freed and taken by a new child of this process between the kill() and the wait; this is the
+            // limit that applies to signals by PID on platforms without a process descriptor
+            m_process->wait(ec);
+
+            //printd(5, "ProcessPriv::terminate() ec: %d (%s): %s\n", ec.value(), ec.category().name(),
+            //    ec.message().c_str());
+
+            if (!ec) {
+                if (exit_code == -1) {
+                    setCollectedEndStatus();
+                }
+                return true;
+            }
+            if (ec.value() == ECHILD) {
+                // the process is not a child of this process (it was attached by its PID), or it has been reaped
+                // elsewhere; it is not signaled again
+                if (exit_code == -1 && from_pid && !err) {
+                    // the process attached by its PID was killed with SIGKILL by this call, but its wait status is
+                    // not known; it is reported as for a child that SIGKILL ended: the signal number
+                    exit_code = SIGKILL;
+                    term_signal = SIGKILL;
+                }
+                // a child started by this object that was reaped elsewhere: its end status is not known
+                setReaped();
+                return true;
+            }
         }
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
         return false;
     }
-
-    boost::system::error_code ec;
-    m_process->terminate(ec);
-
-    //printd(5, "ProcessPriv::terminate() ec: %d (%s): %s\n", ec.value(), ec.category().name(),
-    //    ec.message().c_str());
-
     if (ec) {
-        // ECHILD is raised with the wait() call after the process has been terminated
-        if (ec.value() == ECHILD) {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
-            if (exit_code == -1) {
-                // Process was killed by signal, set exit code to indicate termination
-                exit_code = 128 + SIGKILL;
-            }
-            return true;
-        }
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: (%d: %s) %s",
             ec.value(), ec.category().name(), ec.message().c_str());
-        return false;
+    } else {
+        xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", strerror(err));
     }
-    return true;
+    return false;
 }
 
 QoreStringNode* ProcessPriv::readStderr(size_t n, ExceptionSink* xsink) {
@@ -3344,6 +3583,18 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
         return false;
     }
 
+    // a process that has been reaped has already ended; neither it nor the processes found under its PID, which may
+    // have been reused, are signaled
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        if (reaped) {
+            return true;
+        }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
+        return false;
+    }
+
 #ifdef HAVE_PROCESS_TREE_SCAN
     // the process is stopped first, so that it starts no more processes while its descendants are collected; each
     // descendant is stopped when it is found, and the tree is scanned again until no new descendant is found
@@ -3355,9 +3606,11 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
             }
         }
     });
-    ::kill(pid, SIGSTOP);
+    // if the process cannot be stopped, it has ended (and its PID may have been reused), or it may not be signaled
+    // (terminate() then fails below): its descendants are not collected under its PID
+    bool stopped = !signalChild(pid, SIGSTOP);
     tree.push_back({static_cast<pid_t>(pid), 0, -1});
-    while (true) {
+    while (stopped) {
         int added = process_tree_add_children(tree, xsink);
         if (added < 0) {
             // the stopped processes are not left stopped
@@ -3366,7 +3619,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
                     process_tree_signal(m, SIGCONT);
                 }
             }
-            ::kill(pid, SIGCONT);
+            signalChild(pid, SIGCONT);
             return false;
         }
         if (!added) {
@@ -3383,8 +3636,20 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
 
     // the process started here is its own process group leader (see the on_exec_setup handler); the members of the
     // group that are no longer descendants (ex: a process whose parent ended) are killed with it
-    if (!from_pid && getpgid(pid) == pid && pid != getpgrp()) {
-        ::kill(-pid, SIGKILL);
+    // while the process has not been reaped, its PID, which is the ID of the group, is not reused; the I/O thread
+    // reaps the child without the lock, so the group may end between the check and the signal, but a PID is not
+    // reused while a group with its ID exists, so another process can only be signaled if the group has ended and
+    // the PID been reused in that time
+    if (!from_pid) {
+        try {
+            std::lock_guard<std::mutex> lock(mtx_process_status);
+            if (!reaped && getpgid(pid) == pid && pid != getpgrp()) {
+                ::kill(-pid, SIGKILL);
+            }
+        } catch (const std::exception& ex) {
+            xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
+            return false;
+        }
     }
 
     // the process itself is terminated as with terminate(), which waits for it

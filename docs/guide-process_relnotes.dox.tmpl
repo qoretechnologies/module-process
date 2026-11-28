@@ -15,6 +15,22 @@
       @ref Qore::Process::Process::getParentPid() "Process::getParentPid()" and
       @ref Qore::Process::Process::getName() "Process::getName()" return single fields, without starting another
       process (Linux and macOS).
+    - @ref Qore::Process::Process::termSignal() "Process::termSignal()" returns the signal that ended a process, and
+      @ref Qore::Process::Process::signalled() "Process::signalled()" tells whether a signal ended it;
+      @ref Qore::Process::Process::exitCode() "exitCode()" gives the signal number for such a process, which did not
+      tell it apart from an exit with the same status, and its documentation now describes each value it returns
+    - @ref Qore::Process::Process::exitCode() "exitCode()" returns -1 for a child whose end was collected elsewhere
+      (ex: by the static <tt>Process::terminate(int pid)</tt>); previously it could return 383 after a wait.  A child of
+      the current process attached by its PID reports its exit code once it has ended or been terminated; previously
+      it reported -1.  After @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID
+      that is not a child of the current process, \c exitCode() returns the number of \c SIGKILL, as for a child;
+      previously it returned 128 + \c SIGKILL.
+    - Once the end of a process has been collected, @ref Qore::Process::Process::terminate() "terminate()" and
+      @ref Qore::Process::Process::terminateTree() "terminateTree()" return without sending a signal, and
+      @ref Qore::Process::Process::sendSignal() "sendSignal()" raises \c PROCESS-SIGNAL-ERROR without sending one;
+      the end status is unchanged.  On Linux, a process is signaled through a process descriptor.  Previously its
+      PID was signaled, which could have been reused by another process
+      (<a href="https://github.com/qoretechnologies/qore/issues/7942">issue 7942</a>).
     - Liveness checks take a process of another user, which the caller may not signal, for a running one (as
       @ref Qore::Process::Process::checkPid() "checkPid()", @ref Qore::Process::Process::waitForTermination()
       "waitForTermination()" and a process attached by its PID do); previously they took it for an ended one
