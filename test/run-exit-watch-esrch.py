@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
-"""Check that the end status of a child is collected when its end cannot be watched because it is exiting
-(see exit-watch-esrch-fixture.c; macOS and the BSDs, where the end of a child is watched with a kqueue)."""
+"""Check that the end status of a child is collected when its end cannot be watched because it is exiting, and, on
+macOS, that Process::terminateTree() waits for a descendant whose end cannot be watched (see
+exit-watch-esrch-fixture.c; macOS and the BSDs, where the end of a process is watched with a kqueue)."""
 import argparse
 import os
 from pathlib import Path
@@ -36,6 +37,9 @@ with tempfile.TemporaryDirectory(prefix="qore-process-exit-watch-") as temporary
                    str(source / "exit-watch-esrch.qtest"), "-v"]
         environment = {**os.environ, "EXIT_WATCH_ESRCH_FIXTURE_REPORT": str(report),
                        ("DYLD_INSERT_LIBRARIES" if darwin else "LD_PRELOAD"): str(library)}
+        if darwin:
+            # the SIGKILL of a descendant is held back until its waiter reads its state (qoretechnologies/qore#7981)
+            environment["EXIT_WATCH_ESRCH_DEFER_KILL"] = "1"
         print("Checking exec mode", mode, flush=True)
         try:
             rc = subprocess.run(command, env=environment, timeout=args.timeout).returncode
@@ -43,13 +47,20 @@ with tempfile.TemporaryDirectory(prefix="qore-process-exit-watch-") as temporary
             print(f"{mode}: hung (no result after {args.timeout}s)", flush=True)
             failed.append(mode)
             continue
-        # the fixture must have been active (it reports at exit), and the waits must have found the children as
-        # exiting: a watch that failed with ESRCH, then a waitpid() with WNOHANG that returned 0
-        fields = report.read_text().split() if report.exists() else []
-        esrch = sum(int(n) for n in fields[1::3])
-        zero = sum(int(n) for n in fields[2::3])
-        status = f"watches failed with ESRCH: {esrch}, waits that returned 0: {zero}"
-        if rc or not fields or not esrch or not zero:
+        # the fixture must have been active (it reports at exit, a line for each process that loaded it), and the
+        # waits must have found the children as exiting: a watch that failed with ESRCH, then a waitpid() with
+        # WNOHANG that returned 0; on macOS, terminateTree() must also have read the state of each descendant whose
+        # SIGKILL was held back, which sends it
+        lines = [line.split() for line in report.read_text().splitlines()] if report.exists() else []
+        fields = [list(map(int, line)) for line in lines if len(line) == 5]
+        esrch = sum(f[1] for f in fields)
+        zero = sum(f[2] for f in fields)
+        held = sum(f[3] for f in fields)
+        sent = sum(f[4] for f in fields)
+        status = (f"watches failed with ESRCH: {esrch}, waits that returned 0: {zero}, "
+                  f"descendant kills held back: {held}, sent when read: {sent}")
+        tree_ok = not darwin or (held and sent == held)
+        if rc or not fields or len(fields) != len(lines) or not esrch or not zero or not tree_ok:
             print(f"{mode}: exit code {rc}, report: {bool(fields)}, {status}", flush=True)
             failed.append(mode)
         else:
