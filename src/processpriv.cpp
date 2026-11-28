@@ -3392,12 +3392,28 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
 #if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
 #define HAVE_PROCESS_TREE_SCAN 1
 
+//! The start time of a process, which tells it from a process that has reused its PID
+struct process_tree_start {
+    //! on Linux, the start time in clock ticks after the boot (/proc/<pid>/stat); on macOS, the seconds
+    uint64_t sec;
+    //! on macOS, the microseconds; 0 on Linux
+    uint64_t usec;
+
+    bool operator==(const process_tree_start& other) const {
+        return sec == other.sec && usec == other.usec;
+    }
+};
+
 //! A process of the tree that terminateTree() ends, with the parent it was found under
 struct process_tree_member {
     pid_t pid;
     pid_t ppid;
     //! a descriptor for the process (a pidfd on Linux), or -1
     int fd;
+    //! the start time of the process when it was found (not set for the process itself, the first member)
+    process_tree_start start;
+    //! true if the process was continued instead of killed, as its parent changed (see process_tree_end())
+    bool continued;
 };
 
 //! Reads the parent of every process in the system
@@ -3492,8 +3508,8 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
     return 0;
 }
 
-//! Returns true if the process still has the given parent; false if it ended or its PID belongs to another process
-static bool process_tree_has_parent(pid_t pid, pid_t ppid) {
+//! Reads the parent and the start time of a process; returns false if no process has the PID
+static bool process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start) {
 #ifdef __linux__
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
@@ -3508,46 +3524,119 @@ static bool process_tree_has_parent(pid_t pid, pid_t ppid) {
         return false;
     }
     buf[n] = '\0';
+    // the command name can contain any character; the fields after it follow the last ')': the state (field 3), the
+    // parent (field 4), ... the start time (field 22)
     const char* p = strrchr(buf, ')');
     if (!p) {
         return false;
     }
     ++p;
-    while (*p == ' ') {
-        ++p;
+    long long fields[20];
+    for (unsigned i = 0; i < 20; ++i) {
+        while (*p == ' ') {
+            ++p;
+        }
+        if (!*p) {
+            return false;
+        }
+        if (!i) {
+            // the state is a letter
+            fields[i] = 0;
+            while (*p && *p != ' ') {
+                ++p;
+            }
+            continue;
+        }
+        // some fields are negative (ex: the process group of the controlling terminal)
+        char* endptr;
+        fields[i] = strtoll(p, &endptr, 10);
+        if (endptr == p) {
+            return false;
+        }
+        p = endptr;
     }
-    while (*p && *p != ' ') {
-        ++p;
-    }
-    char* endptr;
-    long current = strtol(p, &endptr, 10);
-    return endptr != p && current == ppid;
+    ppid = static_cast<pid_t>(fields[1]);
+    start = {static_cast<uint64_t>(fields[19]), 0};
+    return true;
 #else
-    struct proc_bsdinfo info;
-    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)
-        && static_cast<pid_t>(info.pbi_ppid) == ppid;
+    // sysctl() also finds a process that is exiting, which proc_pidinfo() skips
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1 || !len) {
+        return false;
+    }
+    ppid = static_cast<pid_t>(kp.kp_eproc.e_ppid);
+    start = {static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec),
+        static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec)};
+    return true;
 #endif
 }
 
-//! Sends a signal to a member of the tree
+//! Sends a signal to a member of the tree (not the first), through its process descriptor if it has one
+/** Without a process descriptor, the PID is checked against the start time of the member, so that a process that
+    has reused the PID of a member that ended is not signaled.
+*/
 static void process_tree_signal(const process_tree_member& m, int sig) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
-    if (m.fd != -1) {
-        ::syscall(SYS_pidfd_send_signal, m.fd, sig, nullptr, 0);
+    // ENOSYS: pidfd_send_signal() is not available although pidfd_open() is (ex: valgrind); EPERM: a seccomp filter
+    // refuses it (see ProcessPriv::signalLocked()); the process is then signaled by its PID
+    if (m.fd != -1 && (!::syscall(SYS_pidfd_send_signal, m.fd, sig, nullptr, 0)
+        || (errno != ENOSYS && errno != EPERM))) {
         return;
     }
 #endif
-    // without a process descriptor, the PID is checked against its parent before it is signaled
-    if (process_tree_has_parent(m.pid, m.ppid)) {
+    pid_t ppid;
+    process_tree_start start;
+    if (process_tree_read_proc(m.pid, ppid, start) && start == m.start) {
         ::kill(m.pid, sig);
     }
 }
 
+//! Ends a stopped member of the tree (not the first; qoretechnologies/qore#7987)
+/** The member is killed if it still has the parent that it was found under.  If its parent has changed (the parent
+    ended after the member was stopped), the member is no longer part of the tree, and it is continued instead, so
+    that it is not left stopped.  A process that has reused the PID of a member that ended was not stopped here, and
+    is neither killed nor continued: a process descriptor refers to the member only, and without one, the PID is
+    checked against the start time of the member.
+
+    @return true if the member was continued, false if it was killed or has ended
+*/
+static bool process_tree_end(const process_tree_member& m) {
+    pid_t ppid;
+    process_tree_start start;
+    // the parent read by the PID is the member's only if the start time is the member's too
+    bool found = process_tree_read_proc(m.pid, ppid, start) && start == m.start;
+    bool cont = found && ppid != m.ppid;
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+    if (m.fd != -1) {
+        if (!::syscall(SYS_pidfd_send_signal, m.fd, cont ? SIGCONT : SIGKILL, nullptr, 0)) {
+            return cont;
+        }
+        if (errno != ENOSYS && errno != EPERM) {
+            // the member has ended
+            return false;
+        }
+        // the process is signaled by its PID (see process_tree_signal())
+    }
+#endif
+    if (!found) {
+        // the member has ended, and its PID may have been reused
+        return false;
+    }
+    ::kill(m.pid, cont ? SIGCONT : SIGKILL);
+    return cont;
+}
+
 //! Adds the processes whose parent is a member of the tree to it, stopped; returns the number of members added
 /** A process is stopped as soon as it is found, so that the tree can neither grow nor lose a process while it is
-    collected: a stopped process cannot start processes or end.  On Linux, the process is opened with pidfd_open()
-    before it is checked against its parent and stopped through the descriptor, so that a PID that was reused for an
-    unrelated process after the scan is never signaled.
+    collected: a stopped process cannot start processes or end.  Before it is stopped, the process is checked against
+    the parent it was found under, and its start time is read.  On Linux, the process is opened with pidfd_open()
+    before that and stopped through the descriptor, so that a PID that was reused for an unrelated process after the
+    scan is never signaled.
+
+    A member is added to the tree before it is stopped, so that it is continued if an exception is thrown afterwards
+    (see ProcessPriv::terminateTree()); a member is always added after its parent.
 
     @return the number of members added, or -1 if an exception was raised
 */
@@ -3568,22 +3657,33 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             if (entry.second != parent || entry.first <= 1 || members.count(entry.first)) {
                 continue;
             }
-            process_tree_member m = {entry.first, parent, -1};
+            process_tree_member m = {entry.first, parent, -1, {0, 0}, false};
 #if defined(__linux__) && defined(SYS_pidfd_open)
             m.fd = static_cast<int>(::syscall(SYS_pidfd_open, m.pid, 0));
             if (m.fd == -1 && errno == ESRCH) {
                 // the process ended
                 continue;
             }
-            // the descriptor refers to the process found only if it still has the parent it was found under
-            if (m.fd != -1 && !process_tree_has_parent(m.pid, m.ppid)) {
-                ::close(m.fd);
+#endif
+            // the process (and the descriptor) is the one found only if it still has the parent it was found under:
+            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile
+            pid_t ppid;
+            if (!process_tree_read_proc(m.pid, ppid, m.start) || ppid != m.ppid) {
+                if (m.fd != -1) {
+                    ::close(m.fd);
+                }
                 continue;
             }
-#endif
-            process_tree_signal(m, SIGSTOP);
             members.insert(m.pid);
-            tree.push_back(m);
+            try {
+                tree.push_back(m);
+            } catch (...) {
+                if (m.fd != -1) {
+                    ::close(m.fd);
+                }
+                throw;
+            }
+            process_tree_signal(tree.back(), SIGSTOP);
             ++added;
         }
     }
@@ -3682,8 +3782,9 @@ public:
     */
     int watch(const std::vector<process_tree_member>& tree, ExceptionSink* xsink) {
 #ifdef HAVE_PROCESS_TREE_KQUEUE
-        // no allocation is made after this one, so that no descendant is left out of the wait
+        // no allocation is made after these ones, so that no descendant is left out of the wait
         try {
+            registered.reserve(tree.size());
             unwatched.reserve(tree.size());
         } catch (const std::exception& ex) {
             xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
@@ -3707,7 +3808,7 @@ public:
             while ((rc = kevent(kq, &kev, 1, nullptr, 0, nullptr)) == -1 && errno == EINTR) {
             }
             if (!rc) {
-                ++waiting;
+                registered.push_back(m.pid);
                 continue;
             }
             if (errno != ESRCH) {
@@ -3737,14 +3838,16 @@ public:
         return 0;
     }
 
-    //! Waits until the descendants in the tree (all members but the first) have ended
-    /** @return 0 for OK, -1 if the wait was cancelled or an exception was raised
+    //! Waits until the descendants in the tree (all members but the first) that were killed have ended
+    /** The members that were continued instead (see process_tree_end()) are not waited for.
+
+        @return 0 for OK, -1 if the wait was cancelled or an exception was raised
     */
     int wait(const std::vector<process_tree_member>& tree, ExceptionSink* xsink) {
 #if defined(__linux__) && defined(_QORE_HAS_CANCELLABLE_POLL)
         for (size_t i = 1; i < tree.size(); ++i) {
             const process_tree_member& m = tree[i];
-            if (m.fd == -1) {
+            if (m.fd == -1 || m.continued) {
                 continue;
             }
             // a process descriptor becomes readable when the process ends; a cancellation ends the wait at once
@@ -3761,14 +3864,18 @@ public:
             }
         }
 #elif defined(HAVE_PROCESS_TREE_KQUEUE)
-        (void)tree;
+        for (size_t i = 1; i < tree.size(); ++i) {
+            if (tree[i].continued) {
+                forget(tree[i].pid);
+            }
+        }
         // the descendants that could not be registered are checked again at short intervals, which grow from
         // PROCESS_TREE_RECHECK_FIRST_MS to PROCESS_TREE_RECHECK_MAX_MS with each interval that passes without an
         // event: no event reports their end (see watch()), and an exiting process ends within the time that the
         // kernel takes to tear it down; the wait for them is not limited otherwise, as the wait for the end of the
         // registered ones is not, and a cancellation ends it at once
         int interval_ms = PROCESS_TREE_RECHECK_FIRST_MS;
-        while (waiting || !unwatched.empty()) {
+        while (!registered.empty() || !unwatched.empty()) {
             for (size_t i = 0; i < unwatched.size();) {
                 process_tree_state state = process_tree_read_state(unwatched[i].pid, unwatched[i].start);
                 if (state == PTS_ERROR) {
@@ -3783,7 +3890,7 @@ public:
                     ++i;
                 }
             }
-            if (!waiting && unwatched.empty()) {
+            if (registered.empty() && unwatched.empty()) {
                 break;
             }
             int timeout_ms = unwatched.empty() ? -1 : interval_ms;
@@ -3808,7 +3915,8 @@ public:
             struct timespec zero = {0, 0};
             int n = kevent(kq, nullptr, 0, &ev, 1, &zero);
             if (n > 0) {
-                --waiting;
+                // an event for a process that is no longer waited for (see forget()) is ignored
+                remove(registered, static_cast<pid_t>(ev.ident));
             }
         }
 #else
@@ -3820,10 +3928,40 @@ public:
 
 private:
 #ifdef HAVE_PROCESS_TREE_KQUEUE
+    //! Removes a PID from a list; returns true if it was found
+    static bool remove(std::vector<pid_t>& pids, pid_t pid) {
+        for (size_t i = 0; i < pids.size(); ++i) {
+            if (pids[i] == pid) {
+                pids[i] = pids.back();
+                pids.pop_back();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    //! Stops watching a descendant that was continued instead of killed
+    void forget(pid_t pid) {
+        for (size_t i = 0; i < unwatched.size(); ++i) {
+            if (unwatched[i].pid == pid) {
+                unwatched[i] = unwatched.back();
+                unwatched.pop_back();
+                return;
+            }
+        }
+        if (remove(registered, pid)) {
+            // if the registration cannot be deleted, the event that it reports is ignored
+            struct kevent kev;
+            EV_SET(&kev, pid, EVFILT_PROC, EV_DELETE, 0, 0, nullptr);
+            while (kevent(kq, &kev, 1, nullptr, 0, nullptr) == -1 && errno == EINTR) {
+            }
+        }
+    }
+
     //! the kqueue with which the end of the descendants is watched, or -1 if there are none
     int kq = -1;
-    //! the number of descendants registered with the kqueue whose end has not been reported yet
-    size_t waiting = 0;
+    //! the descendants registered with the kqueue whose end has not been reported yet
+    std::vector<pid_t> registered;
     //! the descendants that run and could not be registered
     std::vector<process_tree_unwatched> unwatched;
 #endif
@@ -3861,51 +3999,56 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // the process is stopped first, so that it starts no more processes while its descendants are collected; each
     // descendant is stopped when it is found, and the tree is scanned again until no new descendant is found
     std::vector<process_tree_member> tree;
-    ON_BLOCK_EXIT([&tree] () {
+    // if the process cannot be stopped, it has ended (and its PID may have been reused), or it may not be signaled
+    // (terminate() then fails below): its descendants are not collected under its PID
+    bool stopped = false;
+    // until the descendants have been ended, the stopped processes are continued when this function returns, also
+    // when an exception is raised or thrown, so that none is left stopped
+    bool resume = true;
+    ON_BLOCK_EXIT([this, pid, &tree, &stopped, &resume] () {
+        if (resume) {
+            for (size_t i = 1; i < tree.size(); ++i) {
+                process_tree_signal(tree[i], SIGCONT);
+            }
+            if (stopped) {
+                signalChild(pid, SIGCONT);
+            }
+        }
         for (const process_tree_member& m : tree) {
             if (m.fd != -1) {
                 ::close(m.fd);
             }
         }
     });
-    // if the process cannot be stopped, it has ended (and its PID may have been reused), or it may not be signaled
-    // (terminate() then fails below): its descendants are not collected under its PID
-    bool stopped = !signalChild(pid, SIGSTOP);
-    tree.push_back({static_cast<pid_t>(pid), 0, -1});
-    while (stopped) {
-        int added = process_tree_add_children(tree, xsink);
-        if (added < 0) {
-            // the stopped processes are not left stopped
-            for (const process_tree_member& m : tree) {
-                if (m.pid != pid) {
-                    process_tree_signal(m, SIGCONT);
-                }
+    process_tree_exit_watch exit_watch;
+    try {
+        tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false});
+        stopped = !signalChild(pid, SIGSTOP);
+        while (stopped) {
+            int added = process_tree_add_children(tree, xsink);
+            if (added < 0) {
+                return false;
             }
-            signalChild(pid, SIGCONT);
+            if (!added) {
+                break;
+            }
+        }
+        // the end of the descendants is watched while they are stopped, before they are killed: on macOS, a process
+        // that has been killed may no longer be registered for its end while it exits (see process_tree_exit_watch)
+        if (exit_watch.watch(tree, xsink)) {
             return false;
         }
-        if (!added) {
-            break;
-        }
-    }
-    // the end of the descendants is watched while they are stopped, before they are killed: on macOS, a process
-    // that has been killed may no longer be registered for its end while it exits (see process_tree_exit_watch)
-    process_tree_exit_watch exit_watch;
-    if (exit_watch.watch(tree, xsink)) {
-        for (const process_tree_member& m : tree) {
-            if (m.pid != pid) {
-                process_tree_signal(m, SIGCONT);
-            }
-        }
-        signalChild(pid, SIGCONT);
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
         return false;
     }
-    // the descendants are killed; a stopped process is killed as well
-    for (const process_tree_member& m : tree) {
-        if (m.pid != pid) {
-            process_tree_signal(m, SIGKILL);
-        }
+    // the descendants are killed, or continued if their parent has changed (see process_tree_end()); they are ended
+    // from the last to the first, so that each is ended before its parent (which was added to the tree before it):
+    // a member whose parent had been killed already could have been given another parent when it is reached
+    for (size_t i = tree.size() - 1; i > 0; --i) {
+        tree[i].continued = process_tree_end(tree[i]);
     }
+    resume = false;
 #endif
 
     // the process started here is its own process group leader (see the on_exec_setup handler); the members of the

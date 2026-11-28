@@ -1,0 +1,110 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::terminateTree() leaves no descendant stopped (qoretechnologies/qore#7987).  The process has a child P, and
+# P a child G in a session of its own.  Run by run-tree-reparent.py on Linux and macOS with tree-reparent-fixture.c
+# preloaded, P is killed after terminateTree() has stopped G and before it ends G, so that G has another parent then:
+# G is no longer part of the tree and is continued, not left stopped.  Without the fixture, G is killed with the
+# tree.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class TreeReparentTest
+
+class TreeReparentTest inherits QUnit::Test {
+    public {
+        #! a bound for the output of the processes, which they write at once
+        const Bound = 60s;
+
+        #! the code of G: it starts a session of its own, so that it is neither in the process group of the process,
+        #! which terminateTree() kills, nor stopped in a process group that the end of P orphans (which would make the
+        #! kernel send it SIGHUP and SIGCONT), then prints its PID and waits to be ended
+        const GCode = "setsid(); printf(\"G %d\\n\", getpid()); flush(); exec(\"sleep 1000\");";
+
+        #! the script of the process: P is a shell that waits for G; the process prints the PID of P
+        const Script = "/bin/sh -c '\"$0\" -e \"$1\" & wait' \"$TREE_REPARENT_QORE\" \"$TREE_REPARENT_G\" & "
+            "echo \"P $!\"; wait";
+    }
+
+    constructor() : QUnit::Test("TreeReparent", "1.0") {
+        addTestCase("reparented descendant", \reparentedTest());
+        set_return_value(main());
+    }
+
+    reparentedTest() {
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            testSkip("descendants are only collected on Linux and macOS");
+        }
+        *string pids_file = ENV.TREE_REPARENT_PIDS;
+        Process p("/bin/sh", ("-c", Script), {
+            "env": ENV + {"TREE_REPARENT_QORE": QORE_ARGV[0], "TREE_REPARENT_G": GCode},
+        });
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+            }
+        }
+        # the output of the two processes, which the process reads until it has the two PIDs
+        string out = "";
+        *string pstr;
+        *string gstr;
+        while (!exists pstr || !exists gstr) {
+            *string data = p.readStdout(256, Bound);
+            if (!exists data) {
+                break;
+            }
+            out += data;
+            pstr = (out =~ x/P ([0-9]+)\n/)[0];
+            gstr = (out =~ x/G ([0-9]+)\n/)[0];
+        }
+        assertNeq(NOTHING, pstr, sprintf("the PID of P has been printed: %y", out));
+        assertNeq(NOTHING, gstr, sprintf("the PID of G has been printed: %y", out));
+        if (!exists pstr || !exists gstr) {
+            return;
+        }
+        int ppid = pstr.toInt();
+        int gpid = gstr.toInt();
+        on_exit {
+            # G, if it still exists, is ended (and waited for); it was continued as expected, or it was left stopped
+            *hash<auto> info = TreeReparentTest::getInfo(gpid);
+            if (info && info.state !~ /^Z/) {
+                Process g(gpid);
+                g.terminate();
+            }
+        }
+        assertEq(ppid, Process::getParentPid(gpid), "G is a child of P");
+        assertEq((ppid,), Process::getChildPids(p.id()), "P is the child of the process");
+        if (pids_file) {
+            File f();
+            f.open2(pids_file, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(sprintf("%d %d\n", ppid, gpid));
+            f.close();
+        }
+
+        assertTrue(p.terminateTree());
+        assertFalse(p.running(), "the process has ended");
+
+        *hash<auto> info = TreeReparentTest::getInfo(gpid);
+        string state = info.state ?? "";
+        assertTrue(state !~ /^T/, sprintf("G (PID %d) has not been left stopped (state: %y)", gpid, state));
+        if (pids_file) {
+            # P ended after G was stopped: G was given another parent, and was continued
+            assertTrue(state != "" && state !~ /^Z/, sprintf("G (PID %d) runs (state: %y)", gpid, state));
+            assertNeq(ppid, info.ppid, "G has another parent");
+        } else {
+            # G was killed with the tree; its new parent may not have reaped it yet
+            assertTrue(state == "" || state =~ /^Z/, sprintf("G (PID %d) has ended (state: %y)", gpid, state));
+        }
+    }
+
+    #! returns the information of the process, or nothing if it does not exist
+    static *hash<auto> getInfo(int pid) {
+        try {
+            return Process::getInfo(pid);
+        } catch (hash<ExceptionInfo> ex) {
+            return;
+        }
+    }
+}
