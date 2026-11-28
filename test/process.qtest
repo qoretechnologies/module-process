@@ -1266,9 +1266,18 @@ public class Main inherits QUnit::Test {
         # does not start, or the script cannot be parsed) is a failure
         if (out !~ /^START/) {
             string err = trim(r.stderr);
-            if (r.exit_code
-                && err =~ /Operation not permitted|EPERM|unrecognized option|invalid option|Invalid argument|[Uu]sage/) {
-                testSkip(sprintf("unshare cannot create a user and PID namespace here: %s", err));
+            # unshare and the Qore process share the standard error output, so only unshare's own messages count:
+            # util-linux prints "<argv[0]>: <message>" (the path that it was started with), BusyBox its usage text
+            if (r.exit_code) {
+                foreach string line in (err.split("\n")) {
+                    if (line =~ /^(\S*\/)?unshare: unshare failed: (Operation not permitted|Invalid argument)$/
+                        || line =~ /^(\S*\/)?unshare: unshare failed: No space left on device$/
+                        || line =~ /^(\S*\/)?unshare: write failed .*: Operation not permitted$/
+                        || line =~ /^(\S*\/)?unshare: (unrecognized|invalid) option/
+                        || line =~ /^Usage:/) {
+                        testSkip(sprintf("unshare cannot create a user and PID namespace here: %s", err));
+                    }
+                }
             }
             assertEq("START", out, sprintf("the namespace test started (exit code %d): %s", r.exit_code, err));
             return;

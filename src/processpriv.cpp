@@ -2092,10 +2092,11 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
             // the killed process is reaped, if it is a child of this process.  The wait can block while the killed
             // process cannot end (ex: in an uninterruptible wait), and other threads that check the status of the
             // process wait for it then; the lock is held so that the end is not collected by two threads at once.
-            // After ESRCH from kill(), no process had the PID: a process that had taken it would have received the
-            // signal.  The wait, here and for a detached process above, can therefore only block, or collect another
-            // child, if the PID is freed and taken by a new child of this process between the kill() and the wait;
-            // this is the limit that applies to signals by PID on platforms without a process descriptor
+            // ESRCH from kill() means that no live process has the PID (or, on macOS, one that is still exiting,
+            // which the wait then collects): a live process that had taken it would have received the signal.  The
+            // wait, here and for a detached process above, can therefore only block, or collect another child, if
+            // the PID is freed and taken by a new child of this process between the kill() and the wait; this is the
+            // limit that applies to signals by PID on platforms without a process descriptor
             m_process->wait(ec);
 
             //printd(5, "ProcessPriv::terminate() ec: %d (%s): %s\n", ec.value(), ec.category().name(),
