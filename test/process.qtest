@@ -1239,7 +1239,10 @@ public class Main inherits QUnit::Test {
 
     # the PID of a reaped child is given to a new process in a new user and PID namespace, where the test process
     # can choose the next PID (ns_last_pid); terminate(), terminateTree() and sendSignal() on the object of the
-    # reaped child leave the new process running.  Previously terminate() killed it
+    # reaped child leave the new process running.  It checks the reaped state that the object keeps (the object has
+    # collected the end with wait(), so no signal is sent at all): it fails on the code before that state (terminate()
+    # killed the new process) and passes on every head since it was added; it does not exercise the handling of
+    # ESRCH or EPERM from a signal
     reusedPidTest() {
         if (Qore::PlatformOS != "Linux") {
             testSkip("PID namespaces are only available on Linux");
@@ -1258,13 +1261,16 @@ public class Main inherits QUnit::Test {
             assertTrue(r.ok, "the namespace test ended in time");
             return;
         }
-        # the script prints START first; unshare fails without it when it cannot create a user and PID namespace (ex:
-        # in a container that does not allow them) or does not take the options; any other failure is a failure
+        # the script prints START first; the test is skipped only when unshare cannot create a user and PID namespace
+        # (ex: in a container that does not allow them) or does not take the options; any other failure (ex: qore
+        # does not start, or the script cannot be parsed) is a failure
         if (out !~ /^START/) {
-            if (r.exit_code) {
-                testSkip(sprintf("a user and PID namespace cannot be created: %s", trim(r.stderr)));
+            string err = trim(r.stderr);
+            if (r.exit_code
+                && err =~ /Operation not permitted|EPERM|unrecognized option|invalid option|Invalid argument|[Uu]sage/) {
+                testSkip(sprintf("unshare cannot create a user and PID namespace here: %s", err));
             }
-            assertEq("START", out, "the namespace test started");
+            assertEq("START", out, sprintf("the namespace test started (exit code %d): %s", r.exit_code, err));
             return;
         }
         out = trim(out.substr(5));

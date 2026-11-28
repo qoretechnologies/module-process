@@ -4,7 +4,8 @@
 #
 # Run as the first process of a new user and PID namespace (unshare -Urp --fork) by process.qtest: the PID of a
 # child that has been reaped is given to a new process with /proc/sys/kernel/ns_last_pid, and terminate(),
-# terminateTree() and sendSignal() on the object of the reaped child must leave the new process running.
+# terminateTree() and sendSignal() on the object of the reaped child must leave the new process running.  The object
+# has collected the end of the child itself, so this checks its reaped state, which keeps it from signaling the PID.
 # Prints "START" when it runs, then "OK", "SKIP: <reason>" or "FAIL: <reason>".
 
 %modern

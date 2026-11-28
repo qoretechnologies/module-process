@@ -2069,24 +2069,33 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
                 // the end of a detached process is collected by running() and wait()
                 return true;
             }
-            // ESRCH from kill(): the process has ended; it is collected here if it is a child of this process
+            // ESRCH from kill(): the process has ended; it is collected here if it is a child of this process (see
+            // below for the limit of this wait)
             int status = 0;
             int res;
             while ((res = ::waitpid(detached_pid, &status, 0)) == -1 && errno == EINTR) {
             }
             if (res == detached_pid) {
                 setEndStatus(status);
-            } else if (res == -1 && errno == ECHILD) {
+                return true;
+            }
+            if (res == -1 && errno == ECHILD) {
                 // not a child of this process, or reaped elsewhere: its end status is not known
                 setReaped();
+                return true;
             }
-            return true;
+            // waitpid() returns the PID given or fails: any other failure is an error
+            err = res == -1 ? errno : EINVAL;
         }
 
-        if (!err || err == ESRCH) {
+        if (!detached_pid && (!err || err == ESRCH)) {
             // the killed process is reaped, if it is a child of this process.  The wait can block while the killed
             // process cannot end (ex: in an uninterruptible wait), and other threads that check the status of the
-            // process wait for it then; the lock is held so that the end is not collected by two threads at once
+            // process wait for it then; the lock is held so that the end is not collected by two threads at once.
+            // After ESRCH from kill(), no process had the PID: a process that had taken it would have received the
+            // signal.  The wait, here and for a detached process above, can therefore only block, or collect another
+            // child, if the PID is freed and taken by a new child of this process between the kill() and the wait;
+            // this is the limit that applies to signals by PID on platforms without a process descriptor
             m_process->wait(ec);
 
             //printd(5, "ProcessPriv::terminate() ec: %d (%s): %s\n", ec.value(), ec.category().name(),
