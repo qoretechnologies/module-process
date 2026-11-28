@@ -346,8 +346,12 @@ struct basic_process_handle_signal
     net::posix::basic_stream_descriptor<Executor> exit_watch_;
 
     //! Opens exit_watch_ for the child if it is not open
-    /** @return no error if the end of the child is watched, or if the child has already ended (ESRCH: it is a
-        zombie, or it has been reaped); otherwise the error
+    /** @return no error if the end of the child is watched, or if kevent() fails with ESRCH, when exit_watch_ is not
+        opened; otherwise the error
+
+        Qore patch: ESRCH does not mean that the child has ended: it is also given for a child that is exiting but is
+        not a zombie yet (on macOS, kevent() finds the process with proc_find(), which skips exiting processes), for
+        which waitpid() with WNOHANG still returns 0 (qoretechnologies/qore#7969); see async_wait_op_
     */
     error_code open_exit_watch_()
     {
@@ -372,7 +376,7 @@ struct basic_process_handle_signal
         {
             int err = errno;
             ::close(kq);
-            // the child has already ended: waitpid() finds it without waiting
+            // ESRCH: the child has ended or is exiting; async_wait_op_ collects it with waitpid()
             if (err != ESRCH)
                 BOOST_PROCESS_V2_ASSIGN_EC(ec, err, system_category());
             return ec;
@@ -409,8 +413,16 @@ struct basic_process_handle_signal
                         ec = get_last_error();
                     else if (wait_res == 0 && !handle.exit_watch_.is_open())
                     {
-                        // ESRCH from kevent(), and yet the child has not ended: it is not a child of this process
-                        BOOST_PROCESS_V2_ASSIGN_EC(ec, ECHILD, system_category());
+                        // Qore patch: ESRCH from kevent(), and yet waitpid() finds a child that is not waitable: it
+                        // is exiting, but it is not a zombie yet (see open_exit_watch_()).  It is a child of this
+                        // process: for any other process, waitpid() itself fails with ECHILD.  It becomes a zombie
+                        // once it has exited, so it is collected with a blocking wait, which returns then; ECHILD is
+                        // reported only if that wait gives it (the child was reaped elsewhere)
+                        // (qoretechnologies/qore#7969)
+                        while ((wait_res = ::waitpid(pid_, &exit_code, 0)) == -1 && errno == EINTR)
+                            ;
+                        if (wait_res == -1)
+                            ec = get_last_error();
                     }
                 }
             }

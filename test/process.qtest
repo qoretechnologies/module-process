@@ -185,6 +185,8 @@ public class Main inherits QUnit::Test {
         addTestCase("a process that has been reaped is not signaled", \reapedNoSignalTest());
         addTestCase("a reused PID of a reaped process is not signaled", \reusedPidTest());
         addTestCase("a lost end status raises PROCESS-STATUS-ERROR", \lostEndStatusTest());
+        addTestCase("short children with output streams report their end status one after another and together",
+            \shortChildrenEndStatusTest());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -1353,6 +1355,83 @@ public class Main inherits QUnit::Test {
             assertEq(SIGKILL, q.exitCode());
             assertEq(SIGKILL, q.termSignal());
         }
+    }
+
+    #! Runs a short child that writes to output streams and checks its end status and output
+    /** @return an empty string if the end status and the output are correct, otherwise a description of the error
+    */
+    static string checkShortChild() {
+        StringOutputStream out();
+        StringOutputStream err();
+        Process p("sh", ("-c", "i=0; while [ $i -lt 20 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done; exit 0"),
+            {"stdout": out, "stderr": err});
+        bool ended = p.wait(60s);
+        if (!ended) {
+            p.terminate();
+            p.wait();
+            return sprintf("PID %d: wait(60s) returned False", p.id());
+        }
+        int rc;
+        try {
+            rc = p.exitCode();
+        } catch (hash<ExceptionInfo> ex) {
+            return sprintf("PID %d: exitCode(): %s: %s", p.id(), ex.err, ex.desc);
+        }
+        string o = out.getData();
+        string e = err.getData();
+        string expected_out = "";
+        string expected_err = "";
+        for (int i = 0; i < 20; ++i) {
+            expected_out += sprintf("out%d\n", i);
+            expected_err += sprintf("err%d\n", i);
+        }
+        if (rc || o != expected_out || e != expected_err) {
+            return sprintf("PID %d: exitCode() %d, stdout %y, stderr %y", p.id(), rc, o, e);
+        }
+        return "";
+    }
+
+    #! A child that is ending when the end of the child is watched reports its end status (qoretechnologies/qore#7969)
+    /** On macOS, kevent() fails with ESRCH for a child that is exiting but is not a zombie yet, which was reported as
+        a process that is not a child (ECHILD), and its end status was lost.  Children are also run one after another
+        from one thread, as when the disposition of SIGCHLD was set back to SIG_DFL after each one; macOS could then
+        end the process with a SIGCHLD that was posted before (qoretechnologies/qore#7970).
+    */
+    shortChildrenEndStatusTest() {
+        list<string> errors = ();
+        for (int i = 0; i < 300; ++i) {
+            string err = checkShortChild();
+            if (err) {
+                errors += sprintf("round %d: %s", i, err);
+            }
+        }
+        assertEq((), errors, "children run one after another");
+
+        # children of several threads end together
+        Mutex m();
+        Counter done();
+        list<string> thread_errors = ();
+        for (int t = 0; t < 4; ++t) {
+            done.inc();
+            background sub (int thread) {
+                on_exit done.dec();
+                for (int i = 0; i < 75; ++i) {
+                    string err;
+                    try {
+                        err = checkShortChild();
+                    } catch (hash<ExceptionInfo> ex) {
+                        err = sprintf("%s: %s", ex.err, ex.desc);
+                    }
+                    if (err) {
+                        m.lock();
+                        on_exit m.unlock();
+                        thread_errors += sprintf("thread %d round %d: %s", thread, i, err);
+                    }
+                }
+            }(t);
+        }
+        done.waitForZero();
+        assertEq((), thread_errors, "children of several threads");
     }
 
     detachedProcessTrackingTest() {

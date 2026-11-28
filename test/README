@@ -21,4 +21,13 @@ as when another thread of the process takes it, in every execution mode:
 The test interposer (sigchld-lost-fixture.c, preloaded) drops every SIGCHLD before it reaches the
 handler that was installed.
 
+On macOS and the BSDs, check that the end status of a child is collected when its end cannot be watched
+because it is exiting, but not a zombie yet (kevent() fails with ESRCH, and waitpid() with WNOHANG
+returns 0; qoretechnologies/qore#7969), in every execution mode:
+
+    python3 -B -W error test/run-exit-watch-esrch.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (exit-watch-esrch-fixture.c, preloaded) puts every child in that state; on other
+platforms the runner skips.
+
 The other *.q files are supporting helpers for I/O and environment handling.

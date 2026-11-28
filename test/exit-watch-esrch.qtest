@@ -1,0 +1,83 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Run by run-exit-watch-esrch.py on macOS and the BSDs with exit-watch-esrch-fixture.c preloaded: the end of every
+# child is found as for a child that is exiting but is not a zombie yet, when kevent() fails with ESRCH and waitpid()
+# with WNOHANG returns 0 (see the fixture).  Its end status is still collected (qoretechnologies/qore#7969).  Without
+# the fixture, the same checks run on the normal paths.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class ExitWatchEsrchTest
+
+class ExitWatchEsrchTest inherits QUnit::Test {
+    public {
+        #! a bound for a wait for a child that ends by itself at once
+        const Bound = 60s;
+        #! the number of children that end together
+        const Together = 8;
+    }
+
+    constructor() : QUnit::Test("ExitWatchEsrch", "1.0") {
+        addTestCase("exit status", \exitStatusTest());
+        addTestCase("signal", \signalTest());
+        addTestCase("timed wait", \timedWaitTest());
+        addTestCase("output streams", \outputStreamsTest());
+        addTestCase("children ending together", \togetherTest());
+        set_return_value(main());
+    }
+
+    #! wait() returns with the exit status of the child, which is reaped
+    exitStatusTest() {
+        Process p("/bin/sh", ("-c", "exit 3"));
+        int pid = p.id();
+        assertTrue(p.wait());
+        assertEq(3, p.exitCode());
+        assertFalse(p.signalled());
+        assertFalse(p.running());
+        assertFalse(Process::checkPid(pid));
+    }
+
+    #! the signal that ended the child is reported
+    signalTest() {
+        Process p("/bin/sh", ("-c", "kill -TERM $$"));
+        assertTrue(p.wait());
+        assertEq(SIGTERM, p.exitCode());
+        assertEq(SIGTERM, p.termSignal());
+        assertTrue(p.signalled());
+    }
+
+    #! a timed wait returns True with the exit status
+    timedWaitTest() {
+        Process p("/bin/sh", ("-c", "exit 5"));
+        assertTrue(p.wait(Bound));
+        assertEq(5, p.exitCode());
+    }
+
+    #! the end status of a child with output streams is collected with all of its output
+    outputStreamsTest() {
+        for (int i = 0; i < 20; ++i) {
+            StringOutputStream out();
+            StringOutputStream err();
+            Process p("/bin/sh", ("-c", "echo out; echo err >&2; exit 0"), {"stdout": out, "stderr": err});
+            assertTrue(p.wait(Bound), sprintf("round %d", i));
+            assertEq(0, p.exitCode(), sprintf("round %d", i));
+            assertEq("out\n", out.getData(), sprintf("round %d", i));
+            assertEq("err\n", err.getData(), sprintf("round %d", i));
+        }
+    }
+
+    #! children that end together each report their own exit status
+    togetherTest() {
+        list<Process> children = ();
+        for (int i = 0; i < Together; ++i) {
+            children += new Process("/bin/sh", ("-c", sprintf("exit %d", i + 1)));
+        }
+        for (int i = 0; i < Together; ++i) {
+            assertTrue(children[i].wait(Bound), sprintf("child %d", i));
+            assertEq(i + 1, children[i].exitCode(), sprintf("child %d", i));
+        }
+    }
+}

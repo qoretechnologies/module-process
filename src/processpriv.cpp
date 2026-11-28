@@ -2957,12 +2957,19 @@ void ProcessPriv::terminate(int pid, ExceptionSink* xsink) {
             "non-positive PIDs have special meanings to kill()", pid);
         return;
     }
+    // ESRCH: no live process has the PID, or, on macOS, a process that is exiting but is not a zombie yet (kill()
+    // finds the process with proc_find(), which skips exiting processes); such a child of this process is collected
+    // by the wait below, and the PID is reported as invalid only if it is not one of a child
+    // (qoretechnologies/qore#7969)
+    bool not_found = false;
     if (kill(pid, SIGKILL)) {
         switch (errno) {
             case EPERM:
                 xsink->raiseException("PROCESS-TERMINATE-ERROR", "insufficient permissions to terminate PID %d", pid);
                 break;
             case ESRCH:
+                not_found = true;
+                break;
             default:
                 xsink->raiseErrnoException("PROCESS-INVALID-PID", errno, "no process with PID %d can be found", pid);
                 break;
@@ -2971,12 +2978,11 @@ void ProcessPriv::terminate(int pid, ExceptionSink* xsink) {
     // now we call waitpid in case the program killed was a child process
     // in case not, errors are ignored here
     int status;
-    while (true) {
-        int res = ::waitpid(pid, &status, 0);
-        if ((res == -1) && (errno == EINTR)) {
-            continue;
-        }
-        break;
+    int res;
+    while ((res = ::waitpid(pid, &status, 0)) == -1 && errno == EINTR) {
+    }
+    if (not_found && res != pid) {
+        xsink->raiseErrnoException("PROCESS-INVALID-PID", ESRCH, "no process with PID %d can be found", pid);
     }
 #else
     xsink->raiseException("PROCESS-TERMINATE-UNSUPPORTED-ERROR", "this call is not supported on this platform");
