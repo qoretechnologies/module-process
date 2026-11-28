@@ -68,7 +68,9 @@ with tempfile.TemporaryDirectory(prefix="qore-process-exit-watch-") as temporary
         sent = sum(f[4] for f in fields)
         status = (f"watches failed with ESRCH: {esrch}, waits that returned 0: {zero}, "
                   f"descendant kills held back: {held}, sent when read: {sent}")
-        checked = (esrch and held and sent == held) if tree else (esrch and zero and not held)
+        # in the terminateTree() run, only the descendant's registration fails, and no wait is changed: a child's
+        # registration is not changed then (see the fixture)
+        checked = (esrch and not zero and held and sent == held) if tree else (esrch and zero and not held)
         if rc or not fields or len(fields) != len(lines) or not checked:
             print(f"{name}: exit code {rc}, report: {bool(fields)}, {status}", flush=True)
             failed.append(name)
