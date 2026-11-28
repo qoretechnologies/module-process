@@ -9,10 +9,17 @@
 // through a process descriptor, pidfd_open() fails with ENOSYS for G the first time it is called for it, so that G is
 // stopped by its PID; a later call (ex: Process(int pid), with which the test ends G) is not changed.
 //
-// LD_PRELOAD and DYLD_INSERT_LIBRARIES are removed from the environment when the fixture is loaded, so that the
-// processes started by the test do not load it.  At exit, a line with the PID, the number of pidfd_open() calls that
-// failed, the number of times that P was killed and waited for, and whether G then had another parent (1 or 0) is
-// written to the file named by TREE_REPARENT_FIXTURE_REPORT, so that the runner can check that the fixture was active.
+// On Linux, with TREE_REPARENT_MODE=pidfd, G keeps its process descriptor instead: P is killed and waited for when
+// terminateTree() stops G with pidfd_send_signal() through the descriptor that the first pidfd_open() for G returned
+// (also when pidfd_send_signal() fails, as under valgrind, which does not implement it; terminateTree() then stops G
+// by its PID).
+//
+// The test removes LD_PRELOAD and DYLD_INSERT_LIBRARIES from the environment of the processes it starts, so that
+// they do not load the fixture (the fixture cannot remove them itself: valgrind loads it in its launcher, which then
+// starts the test process with that environment).  At exit, a line with the PID, the number of pidfd_open() calls
+// that failed, the number of times that P was killed and waited for, whether G then had another parent (1 or 0) and
+// the number of stops of G through its descriptor that killed P is written to the file named by
+// TREE_REPARENT_FIXTURE_REPORT, so that the runner can check that the fixture was active.
 #if defined(__linux__)
 #define _GNU_SOURCE
 #endif
@@ -41,14 +48,18 @@
 static atomic_int failed_opens;
 static atomic_int killed_parents;
 static atomic_int reparented;
+static atomic_int pidfd_stops;
 //! set once the PIDs have been used, so that the fixture acts once
 static atomic_int done_open;
 static atomic_int done_stop;
 
-__attribute__((constructor)) static void fixture_init(void) {
-    unsetenv("LD_PRELOAD");
-    unsetenv("DYLD_INSERT_LIBRARIES");
+//! Returns 1 with TREE_REPARENT_MODE=pidfd (see above)
+static int pidfd_mode(void) {
+    const char* mode = getenv("TREE_REPARENT_MODE");
+    return mode && !strcmp(mode, "pidfd");
 }
+
+static void after_stop(pid_t p, pid_t g);
 
 //! Reads the PIDs of P and G; returns 0 if they are not known yet
 static int read_pids(pid_t* p, pid_t* g) {
@@ -119,6 +130,11 @@ static pid_t parent_of(pid_t pid) {
     return (pid_t)ppid;
 }
 
+//! the descriptor that the first pidfd_open() for G returned (TREE_REPARENT_MODE=pidfd), or -1
+static atomic_int g_fd = -1;
+
+// the arguments are read as six longs, as glibc's and musl's syscall() read them: an int argument is passed in a
+// register of its own on the 64-bit platforms that the fixture is built for
 long syscall(long number, ...) {
     if (find_real_syscall()) {
         errno = ENOSYS;
@@ -134,19 +150,46 @@ long syscall(long number, ...) {
     if (number == SYS_pidfd_open && !atomic_load(&done_open)) {
         pid_t p, g;
         if (read_pids(&p, &g) && (pid_t)a[0] == g && !atomic_exchange(&done_open, 1)) {
-            atomic_fetch_add(&failed_opens, 1);
-            errno = ENOSYS;
-            return -1;
+            if (!pidfd_mode()) {
+                atomic_fetch_add(&failed_opens, 1);
+                errno = ENOSYS;
+                return -1;
+            }
+            long fd = real_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+            atomic_store(&g_fd, (int)fd);
+            return fd;
         }
     }
-    return real_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    long rc = real_syscall(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (number == SYS_pidfd_send_signal && (int)a[1] == SIGSTOP && atomic_load(&g_fd) != -1
+        && (int)a[0] == atomic_load(&g_fd) && !atomic_exchange(&done_stop, 1)) {
+        int saved = errno;
+        pid_t p, g;
+        if (read_pids(&p, &g)) {
+            after_stop(p, g);
+            atomic_fetch_add(&pidfd_stops, 1);
+        }
+        errno = saved;
+    }
+    return rc;
 }
 
 static int (*real_kill)(pid_t, int);
 #define REAL_KILL real_kill
 
+//! Returns 0 if the real kill() has been found
+static int find_real_kill(void) {
+    if (!real_kill) {
+        real_kill = (int (*)(pid_t, int))dlsym(RTLD_NEXT, "kill");
+    }
+    return real_kill ? 0 : -1;
+}
+
 //! Kills P and returns when it has ended (its children then have another parent)
 static void kill_and_wait(pid_t p) {
+    if (find_real_kill()) {
+        return;
+    }
     int fd = real_pidfd_open(p);
     if (fd == -1) {
         return;
@@ -197,12 +240,9 @@ static int fixture_kill(pid_t pid, int sig)
 #endif
 {
 #ifdef __linux__
-    if (!real_kill) {
-        real_kill = (int (*)(pid_t, int))dlsym(RTLD_NEXT, "kill");
-        if (!real_kill) {
-            errno = ENOSYS;
-            return -1;
-        }
+    if (find_real_kill()) {
+        errno = ENOSYS;
+        return -1;
     }
 #endif
     int rc = REAL_KILL(pid, sig);
@@ -210,15 +250,20 @@ static int fixture_kill(pid_t pid, int sig)
         pid_t p, g;
         if (read_pids(&p, &g) && pid == g && !atomic_exchange(&done_stop, 1)) {
             int saved = errno;
-            kill_and_wait(p);
-            pid_t ppid = parent_of(g);
-            if (ppid != -1 && ppid != p) {
-                atomic_store(&reparented, 1);
-            }
+            after_stop(p, g);
             errno = saved;
         }
     }
     return rc;
+}
+
+//! Kills P after G has been stopped, and records whether G then has another parent
+static void after_stop(pid_t p, pid_t g) {
+    kill_and_wait(p);
+    pid_t ppid = parent_of(g);
+    if (ppid != -1 && ppid != p) {
+        atomic_store(&reparented, 1);
+    }
 }
 
 #ifdef __APPLE__
@@ -240,8 +285,8 @@ __attribute__((destructor)) static void report(void) {
         return;
     }
     char buf[96];
-    int len = snprintf(buf, sizeof buf, "%d %d %d %d\n", (int)getpid(), atomic_load(&failed_opens),
-        atomic_load(&killed_parents), atomic_load(&reparented));
+    int len = snprintf(buf, sizeof buf, "%d %d %d %d %d\n", (int)getpid(), atomic_load(&failed_opens),
+        atomic_load(&killed_parents), atomic_load(&reparented), atomic_load(&pidfd_stops));
     if (len > 0) {
         (void)!write(fd, buf, (size_t)len);
     }

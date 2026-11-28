@@ -38,12 +38,17 @@ class TreeReparentTest inherits QUnit::Test {
             testSkip("descendants are only collected on Linux and macOS");
         }
         *string pids_file = ENV.TREE_REPARENT_PIDS;
+        # the processes started here do not load the fixture (see the fixture)
         Process p("/bin/sh", ("-c", Script), {
-            "env": ENV + {"TREE_REPARENT_QORE": QORE_ARGV[0], "TREE_REPARENT_G": GCode},
+            "env": (ENV - ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES")) + {
+                "TREE_REPARENT_QORE": QORE_ARGV[0],
+                "TREE_REPARENT_G": GCode,
+            },
         });
         on_exit {
+            # a failure before terminateTree() does not leave the tree running
             if (p.running()) {
-                p.terminate();
+                p.terminateTree();
             }
         }
         # the output of the two processes, which the process reads until it has the two PIDs

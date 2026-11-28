@@ -48,6 +48,7 @@ The test interposer (tree-reparent-fixture.c, preloaded) kills the intermediate 
 when terminateTree() stops its child G, and waits for its end, so that G has another parent when
 terminateTree() ends it: G is then continued, not killed or left stopped.  On Linux, the interposer also
 makes pidfd_open() fail for G once, so that G is signaled by its PID, which is checked against its start
-time.  Without the interposer, tree-reparent.qtest checks that G is killed with the tree.
+time; in a second run in each mode, G keeps its process descriptor, and P is killed when G is stopped
+through it.  Without the interposer, tree-reparent.qtest checks that G is killed with the tree.
 
 The other *.q files are supporting helpers for I/O and environment handling.

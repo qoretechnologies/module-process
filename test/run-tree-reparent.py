@@ -7,6 +7,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,38 +35,53 @@ with tempfile.TemporaryDirectory(prefix="qore-process-tree-reparent-") as tempor
         build.append("-ldl")
     subprocess.run(build, check=True)
     failed = []
-    for mode in args.exec_modes or ("ast", "ir", "jit", "tiered"):
-        report = Path(temporary) / f"report-{mode}.txt"
-        pids = Path(temporary) / f"pids-{mode}.txt"
+    # on Linux, G is stopped by its PID (pidfd_open() fails for it) in one run, and through its process descriptor in
+    # another (see the fixture)
+    runs = [(mode, fixture) for mode in args.exec_modes or ("ast", "ir", "jit", "tiered")
+            for fixture in (("pid",) if darwin else ("pid", "pidfd"))]
+    for mode, fixture in runs:
+        name = f"{mode} ({fixture})"
+        report = Path(temporary) / f"report-{mode}-{fixture}.txt"
+        pids = Path(temporary) / f"pids-{mode}-{fixture}.txt"
         command = [args.qore, "-b", "--enable-debug", f"--exec-mode={mode}", "-l", str(args.module.resolve()),
                    str(source / "tree-reparent.qtest"), "-v"]
         if args.valgrind:
             command = ["valgrind", "--leak-check=full", "--child-silent-after-fork=yes",
                        "--errors-for-leak-kinds=definite,indirect,possible", "--error-exitcode=97", *command]
         environment = {**os.environ, "TREE_REPARENT_FIXTURE_REPORT": str(report), "TREE_REPARENT_PIDS": str(pids),
+                       "TREE_REPARENT_MODE": fixture,
                        ("DYLD_INSERT_LIBRARIES" if darwin else "LD_PRELOAD"): str(library)}
         if args.valgrind:
             environment["QORE_PCRE2_NO_JIT"] = "1"
-        print("Checking exec mode", mode, flush=True)
+        print("Checking exec mode", name, flush=True)
         try:
             rc = subprocess.run(command, env=environment, timeout=args.timeout).returncode
         except subprocess.TimeoutExpired:
-            print(f"{mode}: hung (no result after {args.timeout}s)", flush=True)
-            failed.append(mode)
+            print(f"{name}: hung (no result after {args.timeout}s)", flush=True)
+            failed.append(name)
+            # G runs in a session of its own and is not ended with the test process
+            try:
+                os.kill(int(pids.read_text().split()[1]), signal.SIGKILL)
+            except (OSError, ValueError, IndexError):
+                pass
             continue
         # the fixture must have been active in the test process (it reports at exit, a line for each process that
         # loaded it, which is the test process only): P was killed after G was stopped, and G then had another
-        # parent; on Linux, G was stopped by its PID
+        # parent; on Linux, G was stopped by its PID (pidfd_open() failed for it), or through its descriptor
         lines = [line.split() for line in report.read_text().splitlines()] if report.exists() else []
-        fields = [list(map(int, line)) for line in lines if len(line) == 4]
+        fields = [list(map(int, line)) for line in lines if len(line) == 5]
         opens = sum(f[1] for f in fields)
         killed = sum(f[2] for f in fields)
         reparented = sum(f[3] for f in fields)
-        status = f"pidfd_open() failed: {opens}, P killed: {killed}, G reparented: {reparented}"
-        if rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != 1 or (not darwin and opens != 1):
-            print(f"{mode}: exit code {rc}, report: {lines}, {status}", flush=True)
-            failed.append(mode)
+        pidfd_stops = sum(f[4] for f in fields)
+        status = (f"pidfd_open() failed: {opens}, P killed: {killed}, G reparented: {reparented}, "
+                  f"stops through the descriptor: {pidfd_stops}")
+        expected = (0, 1) if fixture == "pidfd" else ((0 if darwin else 1), 0)
+        if (rc or len(fields) != 1 or len(lines) != 1 or killed != 1 or reparented != 1
+                or (opens, pidfd_stops) != expected):
+            print(f"{name}: exit code {rc}, report: {lines}, {status}", flush=True)
+            failed.append(name)
         else:
-            print(f"{mode}: OK ({status})", flush=True)
+            print(f"{name}: OK ({status})", flush=True)
     if failed:
         sys.exit("failed: " + ", ".join(failed))

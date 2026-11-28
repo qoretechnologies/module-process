@@ -3508,27 +3508,39 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
     return 0;
 }
 
-//! Reads the parent and the start time of a process; returns false if no process has the PID
-static bool process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start) {
+//! The result of process_tree_read_proc()
+enum process_tree_read {
+    //! the process has been read
+    PTR_FOUND,
+    //! no process has the PID
+    PTR_GONE,
+    //! the process cannot be read (ex: no descriptor is free)
+    PTR_ERROR,
+};
+
+//! Reads the parent and the start time of a process
+static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start) {
 #ifdef __linux__
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
     int fd = ::open(path, O_RDONLY | O_CLOEXEC);
     if (fd == -1) {
-        return false;
+        return errno == ENOENT || errno == ESRCH ? PTR_GONE : PTR_ERROR;
     }
     char buf[512];
     ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    int err = errno;
     ::close(fd);
     if (n <= 0) {
-        return false;
+        // the file of a process that has been reaped since it was opened reads as empty or fails with ESRCH
+        return !n || err == ESRCH ? PTR_GONE : PTR_ERROR;
     }
     buf[n] = '\0';
     // the command name can contain any character; the fields after it follow the last ')': the state (field 3), the
     // parent (field 4), ... the start time (field 22)
     const char* p = strrchr(buf, ')');
     if (!p) {
-        return false;
+        return PTR_ERROR;
     }
     ++p;
     long long fields[20];
@@ -3537,7 +3549,7 @@ static bool process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& s
             ++p;
         }
         if (!*p) {
-            return false;
+            return PTR_ERROR;
         }
         if (!i) {
             // the state is a letter
@@ -3551,31 +3563,35 @@ static bool process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& s
         char* endptr;
         fields[i] = strtoll(p, &endptr, 10);
         if (endptr == p) {
-            return false;
+            return PTR_ERROR;
         }
         p = endptr;
     }
     ppid = static_cast<pid_t>(fields[1]);
     start = {static_cast<uint64_t>(fields[19]), 0};
-    return true;
+    return PTR_FOUND;
 #else
     // sysctl() also finds a process that is exiting, which proc_pidinfo() skips
     struct kinfo_proc kp;
     size_t len = sizeof(kp);
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
-    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1 || !len) {
-        return false;
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1) {
+        return PTR_ERROR;
+    }
+    if (!len) {
+        return PTR_GONE;
     }
     ppid = static_cast<pid_t>(kp.kp_eproc.e_ppid);
     start = {static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec),
         static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec)};
-    return true;
+    return PTR_FOUND;
 #endif
 }
 
 //! Sends a signal to a member of the tree (not the first), through its process descriptor if it has one
 /** Without a process descriptor, the PID is checked against the start time of the member, so that a process that
-    has reused the PID of a member that ended is not signaled.
+    has reused the PID of a member that ended is not signaled; if the process cannot be read, SIGCONT is sent all the
+    same, so that the member is not left stopped.
 */
 static void process_tree_signal(const process_tree_member& m, int sig) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
@@ -3588,26 +3604,34 @@ static void process_tree_signal(const process_tree_member& m, int sig) {
 #endif
     pid_t ppid;
     process_tree_start start;
-    if (process_tree_read_proc(m.pid, ppid, start) && start == m.start) {
+    process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
+    if ((rd == PTR_FOUND && start == m.start) || (rd == PTR_ERROR && sig == SIGCONT)) {
         ::kill(m.pid, sig);
     }
 }
 
 //! Ends a stopped member of the tree (not the first; qoretechnologies/qore#7987)
-/** The member is killed if it still has the parent that it was found under.  If its parent has changed (the parent
-    ended after the member was stopped), the member is no longer part of the tree, and it is continued instead, so
-    that it is not left stopped.  A process that has reused the PID of a member that ended was not stopped here, and
-    is neither killed nor continued: a process descriptor refers to the member only, and without one, the PID is
-    checked against the start time of the member.
+/** The member is killed if its parent is a member of the tree: the parent it was found under, or another member that
+    adopted it when that parent ended (a subreaper on Linux, ex: the process itself).  If its parent has changed to a
+    process outside the tree (the parent ended after the member was stopped), the member is no longer part of the
+    tree, and it is continued instead, so that it is not left stopped; its own descendants, which are ended before it,
+    are still killed.  A process that has reused the PID of a member that ended was not stopped here, and is neither
+    killed nor continued: a process descriptor refers to the member only, and without one, the PID is checked against
+    the start time of the member.  Without a process descriptor, a member whose state cannot be read is continued, as
+    it cannot be told from another process.
+
+    @param m the member
+    @param members the PIDs of all the members of the tree
 
     @return true if the member was continued, false if it was killed or has ended
 */
-static bool process_tree_end(const process_tree_member& m) {
+static bool process_tree_end(const process_tree_member& m, const std::unordered_set<pid_t>& members) {
     pid_t ppid;
     process_tree_start start;
+    process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
     // the parent read by the PID is the member's only if the start time is the member's too
-    bool found = process_tree_read_proc(m.pid, ppid, start) && start == m.start;
-    bool cont = found && ppid != m.ppid;
+    bool found = rd == PTR_FOUND && start == m.start;
+    bool cont = found && ppid != m.ppid && !members.count(ppid);
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     if (m.fd != -1) {
         if (!::syscall(SYS_pidfd_send_signal, m.fd, cont ? SIGCONT : SIGKILL, nullptr, 0)) {
@@ -3620,6 +3644,10 @@ static bool process_tree_end(const process_tree_member& m) {
         // the process is signaled by its PID (see process_tree_signal())
     }
 #endif
+    if (rd == PTR_ERROR) {
+        ::kill(m.pid, SIGCONT);
+        return true;
+    }
     if (!found) {
         // the member has ended, and its PID may have been reused
         return false;
@@ -3668,13 +3696,12 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             // the process (and the descriptor) is the one found only if it still has the parent it was found under:
             // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile
             pid_t ppid;
-            if (!process_tree_read_proc(m.pid, ppid, m.start) || ppid != m.ppid) {
+            if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid) {
                 if (m.fd != -1) {
                     ::close(m.fd);
                 }
                 continue;
             }
-            members.insert(m.pid);
             try {
                 tree.push_back(m);
             } catch (...) {
@@ -3683,6 +3710,8 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
                 }
                 throw;
             }
+            // from here, the descriptor is closed with the tree
+            members.insert(m.pid);
             process_tree_signal(tree.back(), SIGSTOP);
             ++added;
         }
@@ -4021,6 +4050,8 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
         }
     });
     process_tree_exit_watch exit_watch;
+    // the PIDs of the members of the tree
+    std::unordered_set<pid_t> members;
     try {
         tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false});
         stopped = !signalChild(pid, SIGSTOP);
@@ -4038,6 +4069,9 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
         if (exit_watch.watch(tree, xsink)) {
             return false;
         }
+        for (const process_tree_member& m : tree) {
+            members.insert(m.pid);
+        }
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
         return false;
@@ -4046,7 +4080,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // from the last to the first, so that each is ended before its parent (which was added to the tree before it):
     // a member whose parent had been killed already could have been given another parent when it is reached
     for (size_t i = tree.size() - 1; i > 0; --i) {
-        tree[i].continued = process_tree_end(tree[i]);
+        tree[i].continued = process_tree_end(tree[i], members);
     }
     resume = false;
 #endif
