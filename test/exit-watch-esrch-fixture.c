@@ -17,6 +17,10 @@
 // waiter has looked at it, so a waiter that takes ESRCH from the registration for the end of the process returns
 // while it is still there (stopped, as terminateTree() stops it first).  The variable is removed from the
 // environment when the fixture is loaded, so that the processes started by the test do not hold back their signals.
+// In that mode, the registration for the end of a child of this process is not changed (nor the next waitpid() for
+// it): the end of a child whose registration fails is collected with a waitpid() that blocks until the child ends, so
+// a Process constructor would return only once the child had ended, and the process whose tree terminateTree() ends
+// must still run then.  The runner checks the children whose registration fails in a run without that mode.
 //
 // At exit, a line with the PID, the number of registrations that failed with ESRCH, the number of waits that
 // returned 0, the number of signals held back and the number of those sent later is written to the file named by
@@ -49,6 +53,11 @@ static atomic_int sent_kills;
 static _Thread_local pid_t esrch_pid;
 
 #ifdef __APPLE__
+//! Whether SIGKILL is held back for processes that are not children (EXIT_WATCH_ESRCH_DEFER_KILL=1); then, the
+//! registration for the end of a child is not changed
+static int defer_kill;
+static pid_t parent_of(pid_t pid);
+
 #define REAL_KEVENT kevent
 #define REAL_WAITPID waitpid
 static int fixture_kevent(int kq, const struct kevent* changes, int nchanges, struct kevent* events, int nevents,
@@ -73,7 +82,12 @@ int kevent(int kq, const struct kevent* changes, int nchanges, struct kevent* ev
     }
 #endif
     if (nchanges == 1 && !nevents && changes[0].filter == EVFILT_PROC && (changes[0].flags & EV_ADD)
-        && (changes[0].fflags & NOTE_EXIT)) {
+        && (changes[0].fflags & NOTE_EXIT)
+#ifdef __APPLE__
+        // with EXIT_WATCH_ESRCH_DEFER_KILL=1, only a process that is not a child of this process is changed
+        && !(defer_kill && parent_of((pid_t)changes[0].ident) == getpid())
+#endif
+        ) {
         esrch_pid = (pid_t)changes[0].ident;
         atomic_fetch_add(&forced_esrch, 1);
         errno = ESRCH;
@@ -106,8 +120,6 @@ pid_t waitpid(pid_t pid, int* status, int options)
 }
 
 #ifdef __APPLE__
-//! Whether SIGKILL is held back for processes that are not children (EXIT_WATCH_ESRCH_DEFER_KILL=1)
-static int defer_kill;
 //! The processes whose SIGKILL has been held back
 #define MAX_HELD 64
 static pid_t held[MAX_HELD];

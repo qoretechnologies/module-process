@@ -31,26 +31,35 @@ with tempfile.TemporaryDirectory(prefix="qore-process-exit-watch-") as temporary
     build[1:1] = ["-dynamiclib"] if darwin else ["-shared", "-fPIC"]
     subprocess.run(build, check=True)
     failed = []
-    for mode in args.exec_modes or ("ast", "ir", "jit", "tiered"):
-        report = Path(temporary) / f"report-{mode}.txt"
+    # on macOS, the test runs a second time in each mode for terminateTree(), with the SIGKILL of a descendant held
+    # back; then the registration for the end of a child is not changed (see the fixture), and the terminateTree() case
+    # is skipped in the first run
+    runs = [(mode, tree) for mode in args.exec_modes or ("ast", "ir", "jit", "tiered")
+            for tree in ((False, True) if darwin else (False,))]
+    for mode, tree in runs:
+        name = f"{mode} (terminateTree)" if tree else mode
+        report = Path(temporary) / f"report-{mode}{'-tree' if tree else ''}.txt"
         command = [args.qore, "-b", "--enable-debug", f"--exec-mode={mode}", "-l", str(args.module.resolve()),
                    str(source / "exit-watch-esrch.qtest"), "-v"]
         environment = {**os.environ, "EXIT_WATCH_ESRCH_FIXTURE_REPORT": str(report),
                        ("DYLD_INSERT_LIBRARIES" if darwin else "LD_PRELOAD"): str(library)}
-        if darwin:
+        if tree:
             # the SIGKILL of a descendant is held back until its waiter reads its state (qoretechnologies/qore#7981)
             environment["EXIT_WATCH_ESRCH_DEFER_KILL"] = "1"
-        print("Checking exec mode", mode, flush=True)
+        elif darwin:
+            environment["EXIT_WATCH_ESRCH_SKIP_TREE"] = "1"
+        print("Checking exec mode", name, flush=True)
         try:
             rc = subprocess.run(command, env=environment, timeout=args.timeout).returncode
         except subprocess.TimeoutExpired:
-            print(f"{mode}: hung (no result after {args.timeout}s)", flush=True)
-            failed.append(mode)
+            print(f"{name}: hung (no result after {args.timeout}s)", flush=True)
+            failed.append(name)
             continue
         # the fixture must have been active (it reports at exit, a line for each process that loaded it), and the
         # waits must have found the children as exiting: a watch that failed with ESRCH, then a waitpid() with
-        # WNOHANG that returned 0; on macOS, terminateTree() must also have read the state of each descendant whose
-        # SIGKILL was held back, which sends it
+        # WNOHANG that returned 0; in the terminateTree() run on macOS, the watch of the descendant must have failed
+        # with ESRCH, and terminateTree() must have read the state of each descendant whose SIGKILL was held back,
+        # which sends it
         lines = [line.split() for line in report.read_text().splitlines()] if report.exists() else []
         fields = [list(map(int, line)) for line in lines if len(line) == 5]
         esrch = sum(f[1] for f in fields)
@@ -59,11 +68,11 @@ with tempfile.TemporaryDirectory(prefix="qore-process-exit-watch-") as temporary
         sent = sum(f[4] for f in fields)
         status = (f"watches failed with ESRCH: {esrch}, waits that returned 0: {zero}, "
                   f"descendant kills held back: {held}, sent when read: {sent}")
-        tree_ok = not darwin or (held and sent == held)
-        if rc or not fields or len(fields) != len(lines) or not esrch or not zero or not tree_ok:
-            print(f"{mode}: exit code {rc}, report: {bool(fields)}, {status}", flush=True)
-            failed.append(mode)
+        checked = (esrch and held and sent == held) if tree else (esrch and zero and not held)
+        if rc or not fields or len(fields) != len(lines) or not checked:
+            print(f"{name}: exit code {rc}, report: {bool(fields)}, {status}", flush=True)
+            failed.append(name)
         else:
-            print(f"{mode}: OK ({status})", flush=True)
+            print(f"{name}: OK ({status})", flush=True)
     if failed:
         sys.exit("failed: " + ", ".join(failed))

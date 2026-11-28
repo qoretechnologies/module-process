@@ -33,7 +33,9 @@ The test interposer (exit-watch-esrch-fixture.c, preloaded) puts every child in 
 platforms the runner skips.  On macOS, it also checks that Process::terminateTree() returns only once a
 descendant whose end cannot be watched has ended (qoretechnologies/qore#7981): the fixture holds back the
 SIGKILL of a process that is not a child until its state is read with sysctl(KERN_PROC_PID), so the
-descendant still runs (stopped) when terminateTree() would otherwise take ESRCH for its end.
+descendant still runs (stopped) when terminateTree() would otherwise take ESRCH for its end.  That check
+runs in a second run in each mode, where the registration for the end of a child of the test is not
+changed, as a Process constructor would otherwise return only once its child had ended.
 
 On Linux and macOS, check that Process::terminateTree() leaves no descendant stopped when the parent
 of a descendant ends after the descendant has been stopped (qoretechnologies/qore#7987), in every

@@ -93,6 +93,10 @@ class ExitWatchEsrchTest inherits QUnit::Test {
         if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
             testSkip("descendants are only collected on Linux and macOS");
         }
+        if (ENV.EXIT_WATCH_ESRCH_SKIP_TREE) {
+            # the end of the process is collected only once it has ended (see the fixture), when its tree is gone
+            testSkip("run by the runner where the registration for the end of every child fails");
+        }
         Process p("bash", ("-c", "set -m; sleep 100 & echo $!; wait"));
         *string out = p.readStdout(64, Bound);
         *string line = (out ?? "") =~ x/([0-9]+)/[0];
