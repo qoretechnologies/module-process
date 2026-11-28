@@ -5,7 +5,7 @@
 # Run as the first process of a new user and PID namespace (unshare -Urp --fork) by process.qtest: the PID of a
 # child that has been reaped is given to a new process with /proc/sys/kernel/ns_last_pid, and terminate(),
 # terminateTree() and sendSignal() on the object of the reaped child must leave the new process running.
-# Prints "OK", "SKIP: <reason>" or "FAIL: <reason>".
+# Prints "START" when it runs, then "OK", "SKIP: <reason>" or "FAIL: <reason>".
 
 %modern
 %requires process
@@ -17,6 +17,7 @@ sub set_last_pid(int pid) {
     f.close();
 }
 
+print("START\n");
 Process reaped("sh", ("-c", "exit 0"));
 reaped.wait();
 int pid = reaped.id();
@@ -57,9 +58,13 @@ if (!other.running()) {
 if (reaped.exitCode() != 0 || reaped.termSignal()) {
     errs += sprintf("the end status of the reaped process changed: %d %y", reaped.exitCode(), reaped.termSignal());
 }
-other.terminate();
-if (other.termSignal() != SIGKILL) {
-    errs += sprintf("the process that took the PID was not killed by its own object: %y", other.termSignal());
+# the process that took the PID ends with its input; a signal sent to it by the object of the reaped process would
+# show in its end status, even if it has not been seen yet above
+other.closeStdin();
+other.wait();
+if (other.exitCode() != 0 || other.termSignal()) {
+    errs += sprintf("the process that took the PID was signaled: exit code %d, signal %y", other.exitCode(),
+        other.termSignal());
 }
 
 if (errs) {

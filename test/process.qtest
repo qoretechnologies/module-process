@@ -1250,17 +1250,24 @@ public class Main inherits QUnit::Test {
         if (!HAVE_PROCESS_GETEXECUTABLEPATH) {
             testSkip("the path of the Qore binary cannot be found");
         }
-        hash<ProcessResult> r = Process::run("unshare", ("-Urp", "--fork", Process::getExecutablePath(),
-            m_prefix + "test_pid_reuse.q"), NOTHING, 120s);
+        # --kill-child: if the test does not end in time, the processes of the namespace are killed with unshare
+        hash<ProcessResult> r = Process::run("unshare", ("-Urp", "--fork", "--kill-child",
+            Process::getExecutablePath(), m_prefix + "test_pid_reuse.q"), NOTHING, 120s);
         string out = trim(r.stdout);
         if (!r.ok) {
             assertTrue(r.ok, "the namespace test ended in time");
             return;
         }
-        # unshare fails when user namespaces cannot be created (ex: in a container that does not allow them)
-        if (r.exit_code && out == "") {
-            testSkip(sprintf("a user and PID namespace cannot be created: %s", trim(r.stderr)));
+        # the script prints START first; unshare fails without it when it cannot create a user and PID namespace (ex:
+        # in a container that does not allow them) or does not take the options; any other failure is a failure
+        if (out !~ /^START/) {
+            if (r.exit_code) {
+                testSkip(sprintf("a user and PID namespace cannot be created: %s", trim(r.stderr)));
+            }
+            assertEq("START", out, "the namespace test started");
+            return;
         }
+        out = trim(out.substr(5));
         if (out =~ /^SKIP: /) {
             testSkip(out);
         }
