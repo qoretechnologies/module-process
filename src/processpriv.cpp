@@ -1301,10 +1301,12 @@ void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
     assert(running_flag);
     running_flag = false;
     if (!ec) {
-        // Note: boost::process v2 already evaluates the exit code before passing it to the handler
-        // (see process.hpp async_wait_op_::operator() which calls evaluate_exit_code())
-        // so we should NOT call evaluate_exit_code() again here
-        exit_code = e;
+        // boost::process v2 passes the evaluated exit code (the exit status, or the number of the signal that ended
+        // the process) to the handler, which does not tell a signal from an exit status; the wait status that it was
+        // evaluated from is kept in the process object, whose asynchronous wait (in this thread) has just written it
+        int status = m_process->native_exit_code();
+        assert(bp::evaluate_exit_code(status) == e);
+        setEndStatus(status);
     }
     // Cancel pending stdout/stderr reads now that the child has exited. If the child
     // forked grandchildren that inherited the stdio pipes (e.g. "cmd & wait"), those
@@ -1347,6 +1349,20 @@ int ProcessPriv::exitCode(ExceptionSink* xsink) {
 
     std::lock_guard<std::mutex> lock(mtx_process_status);
     return exit_code;
+}
+
+int ProcessPriv::termSignal(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return -1;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_process_status);
+    return term_signal;
+}
+
+void ProcessPriv::setEndStatus(int status) {
+    exit_code = bp::evaluate_exit_code(status);
+    term_signal = WIFSIGNALED(status) ? WTERMSIG(status) : -1;
 }
 
 int ProcessPriv::id(ExceptionSink* xsink) {
@@ -1412,7 +1428,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
         }
         //printd(5, "ProcessPriv::running() detached PID %d is not running; exit code: %d\n", detached_pid, code);
         // evaluated as for a process that is not detached: the exit status, or the signal that ended it
-        exit_code = bp::evaluate_exit_code(code);
+        setEndStatus(code);
 
         return false;
     }
@@ -1543,7 +1559,7 @@ void ProcessPriv::getExitCode(ExceptionSink* xsink) {
 
     assert(m_process);
     try {
-        exit_code = m_process->exit_code();
+        setEndStatus(m_process->native_exit_code());
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-EXITCODE-ERROR", "%s", ex.what());
     }
@@ -1884,8 +1900,11 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
         if (ec.value() == ECHILD) {
             std::lock_guard<std::mutex> lock(mtx_process_status);
             if (exit_code == -1) {
-                // Process was killed by signal, set exit code to indicate termination
+                // the process was killed with SIGKILL, but its wait status is not known: it is not a child of this
+                // process (it was attached by its PID), or it has already been collected; the exit code is set to
+                // indicate the termination as a shell does
                 exit_code = 128 + SIGKILL;
+                term_signal = SIGKILL;
             }
             return true;
         }

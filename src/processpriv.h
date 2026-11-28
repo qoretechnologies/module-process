@@ -122,6 +122,9 @@ public:
 
     DLLLOCAL int exitCode(ExceptionSink* xsink);
 
+    //! Returns the number of the signal that ended the process, or -1 if no signal ended it or its end is not known
+    DLLLOCAL int termSignal(ExceptionSink* xsink);
+
     DLLLOCAL int id(ExceptionSink* xsink);
 
     DLLLOCAL bool valid(ExceptionSink* xsink);
@@ -746,7 +749,23 @@ private:
     unsigned int process_status_waiting = 0;
 
     //! Exit code for program; lock: mtx_process_status, cond: cond_process_status
+    /** The exit status of a process that exited, the number of the signal that ended a process ended by a signal, or
+        -1 while the end of the process is not known
+    */
     int exit_code = -1;
+
+    //! The number of the signal that ended the process; lock: mtx_process_status
+    /** -1 while the end of the process is not known, or if it exited without a signal; set with exit_code
+    */
+    int term_signal = -1;
+
+    //! Sets exit_code and term_signal from a wait status (as given by waitpid()); mtx_process_status must be held
+    DLLLOCAL void setEndStatus(int status);
+
+    //! Sets exit_code and term_signal from the status that the process object collected, if it has collected one
+    /** mtx_process_status must be held, and no other thread may use the process object
+    */
+    DLLLOCAL void setCollectedEndStatus();
 
     //! Running flag; lock: mtx_process_status, cond: cond_process_status
     bool running_flag = false;

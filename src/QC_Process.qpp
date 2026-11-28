@@ -637,14 +637,99 @@ Process::destructor() {
 }
 
 //! Get the child process's exit code.
-/** The return value is without any meaning if the child wasn't waited for or if it was terminated.
+/** The exit code is known once the end of the process has been seen: after @ref Qore::Process::Process::wait() "wait()"
+    returned @ref Qore::True "True", @ref Qore::Process::Process::running() "running()" returned
+    @ref Qore::False "False", or @ref Qore::Process::Process::terminate() "terminate()" returned.  This method does
+    not check the process itself.
 
-    @return child process's exit code
+    @par Example:
+    @code{.py}
+Process p("sh", ("-c", "exit 3"));
+p.wait();
+if (*int sig = p.termSignal()) {
+    printf("ended by signal %d\n", sig);
+} else {
+    printf("exited with status %d\n", p.exitCode());
+}
+    @endcode
+
+    @return the exit code of the process:
+    - the exit status of a process that exited (the value given to \c exit(), 0 - 255)
+    - the number of the signal that ended a process that a signal ended (ex: \c SIGTERM, which is 15 on Linux); this
+      does not tell it apart from an exit with the same status: use @ref Qore::Process::Process::termSignal()
+      "termSignal()" or @ref Qore::Process::Process::signalled() "signalled()" for that
+    - -1 while the process runs, before its end has been seen, or when its end status is not known: for a process
+      attached by its PID (<tt>Process(int pid)</tt>) that is not a child of the current process, which can only be
+      checked for whether it runs, and for a child whose end status was collected elsewhere, ex: with the static
+      <tt>Process::terminate(int pid)</tt>
+
+    After @ref Qore::Process::Process::terminate() "terminate()", which sends \c SIGKILL:
+    - a child started by this object: the number of \c SIGKILL (9), unless the child had already exited, when its
+      exit status is returned; terminate() returns once the end of the child has been seen
+    - a detached child of the current process: the number of \c SIGKILL once its end has been seen
+    - a process attached by its PID that is not a child of the current process: 128 + \c SIGKILL (137), as a shell
+      reports it, although its real end status is not known; if the object has been detached, -1
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+
+    @see
+    - @ref Qore::Process::Process::termSignal() "termSignal()"
+    - @ref Qore::Process::Process::signalled() "signalled()"
  */
 int Process::exitCode() {
     return priv->exitCode(xsink);
+}
+
+//! Get the number of the signal that ended the process
+/** The value is known once the end of the process has been seen, as for @ref Qore::Process::Process::exitCode()
+    "exitCode()": after @ref Qore::Process::Process::wait() "wait()" returned @ref Qore::True "True",
+    @ref Qore::Process::Process::running() "running()" returned @ref Qore::False "False", or
+    @ref Qore::Process::Process::terminate() "terminate()" returned.  This method does not check the process itself.
+
+    @par Example:
+    @code{.py}
+Process p("sh", ("-c", "kill -TERM $$"));
+p.wait();
+# prints "signal 15" on Linux
+printf("signal %d\n", p.termSignal());
+    @endcode
+
+    @return the number of the signal that ended the process (ex: \c SIGTERM), or @ref nothing if the process exited
+    without a signal, if it runs or its end has not been seen yet, or if its end status is not known (when
+    @ref Qore::Process::Process::exitCode() "exitCode()" returns -1).  After
+    @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID that is not a child of the
+    current process, it returns \c SIGKILL (and @ref Qore::Process::Process::exitCode() "exitCode()" returns
+    128 + \c SIGKILL)
+
+    @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+
+    @see
+    - @ref Qore::Process::Process::exitCode() "exitCode()"
+    - @ref Qore::Process::Process::signalled() "signalled()"
+
+    @since process 2.2
+ */
+*int Process::termSignal() {
+    int sig = priv->termSignal(xsink);
+    return sig > 0 ? QoreValue(static_cast<int64>(sig)) : QoreValue();
+}
+
+//! Tells whether a signal ended the process
+/** @return @ref Qore::True "True" if a signal ended the process, as for
+    @ref Qore::Process::Process::termSignal() "termSignal()", which then returns the number of the signal;
+    @ref Qore::False "False" if the process exited without a signal, if it runs or its end has not been seen yet, or
+    if its end status is not known
+
+    @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+
+    @see
+    - @ref Qore::Process::Process::exitCode() "exitCode()"
+    - @ref Qore::Process::Process::termSignal() "termSignal()"
+
+    @since process 2.2
+ */
+bool Process::signalled() {
+    return priv->termSignal(xsink) > 0;
 }
 
 //! Get the Process Identifier.

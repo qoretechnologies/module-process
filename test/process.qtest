@@ -181,6 +181,7 @@ public class Main inherits QUnit::Test {
         addTestCase("the environment is copied consistently while other threads change it",
             \environmentChangeTest());
         addTestCase("the end of a process is reported by its I/O thread", \endReportTest());
+        addTestCase("termSignal() and signalled() tell a signal from an exit status", \termSignalTest());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -1087,6 +1088,65 @@ public class Main inherits QUnit::Test {
         }
     }
 
+    # exitCode() gives the signal number for a process that a signal ended, and nothing told it apart from an exit
+    # with that status; termSignal() and signalled() do
+    termSignalTest() {
+        {
+            Process p(getTestValue("testTrue"), {"path": (m_prefix,)});
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode(), "the exit code of a normal exit");
+            assertEq(NOTHING, p.termSignal(), "no signal ended a process that exited");
+            assertFalse(p.signalled(), "a process that exited was not signalled");
+        }
+        {
+            Process p("sh", ("-c", "exit 3"));
+            assertTrue(p.wait());
+            assertEq(3, p.exitCode(), "the exit code of a non-zero exit");
+            assertEq(NOTHING, p.termSignal(), "no signal ended a process that exited with 3");
+            assertFalse(p.signalled(), "a process that exited with 3 was not signalled");
+        }
+        # an exit with the number of a signal as its status
+        {
+            Process p("sh", ("-c", sprintf("exit %d", SIGTERM)));
+            assertTrue(p.wait());
+            assertEq(SIGTERM, p.exitCode(), "the exit code of an exit with the number of SIGTERM");
+            assertEq(NOTHING, p.termSignal(), "an exit with the number of SIGTERM is not the signal");
+            assertFalse(p.signalled(), "a process that exited with the number of SIGTERM was not signalled");
+        }
+        # a process that kills itself
+        {
+            Process p("sh", ("-c", "kill -TERM $$"));
+            assertTrue(p.wait());
+            assertEq(SIGTERM, p.exitCode(), "the exit code of a process ended by SIGTERM is the signal number");
+            assertEq(SIGTERM, p.termSignal(), "the signal that ended the process");
+            assertTrue(p.signalled(), "a process ended by SIGTERM was signalled");
+            assertFalse(p.running(), "the process has ended");
+            assertEq(SIGTERM, p.termSignal(), "the signal after running()");
+        }
+        # a running process (cat waits for its standard input, which stays open), then killed with terminate()
+        {
+            Process p("cat");
+            assertTrue(p.running(), "the process runs");
+            assertEq(-1, p.exitCode(), "the exit code of a running process");
+            assertEq(NOTHING, p.termSignal(), "no signal for a running process");
+            assertFalse(p.signalled(), "a running process was not signalled");
+            p.terminate();
+            assertEq(SIGKILL, p.exitCode(), "the exit code after terminate()");
+            assertEq(SIGKILL, p.termSignal(), "the signal after terminate()");
+            assertTrue(p.signalled(), "a terminated process was signalled");
+            assertTrue(p.wait());
+            assertEq(SIGKILL, p.termSignal(), "the signal after terminate() and wait()");
+        }
+        # a process killed with a signal sent with sendSignal()
+        {
+            Process p("cat");
+            assertTrue(p.sendSignal(SIGTERM));
+            assertTrue(p.wait());
+            assertEq(SIGTERM, p.termSignal(), "the signal sent with sendSignal()");
+            assertTrue(p.signalled(), "a process ended by sendSignal() was signalled");
+        }
+    }
+
     detachedProcessTrackingTest() {
         string fifo = makeFifo();
         on_exit unlink(fifo);
@@ -1105,6 +1165,8 @@ public class Main inherits QUnit::Test {
             assertTrue(p.wait(), "a wait on a detached process that ends");
             assertFalse(p.running(), "the detached process has ended");
             assertEq(3, p.exitCode(), "the exit code of a detached process");
+            assertEq(NOTHING, p.termSignal(), "no signal ended a detached process that exited");
+            assertFalse(p.signalled(), "a detached process that exited was not signalled");
         }
 
         # a detached process ended by a signal reported 0 as its exit code; it reports what a process that is not
@@ -1120,6 +1182,9 @@ public class Main inherits QUnit::Test {
             assertTrue(detached.wait(), "a wait on a killed detached process");
             assertEq(SIGKILL, attached.exitCode(), "the exit code of a killed process");
             assertEq(attached.exitCode(), detached.exitCode(), "the exit code of a killed detached process");
+            assertEq(SIGKILL, attached.termSignal(), "the signal that ended a killed process");
+            assertEq(SIGKILL, detached.termSignal(), "the signal that ended a killed detached process");
+            assertTrue(detached.signalled(), "a killed detached process was signalled");
         }
 
         # a detached process attached by its PID that is not a child of this process was reported ended at once
@@ -1132,6 +1197,26 @@ public class Main inherits QUnit::Test {
             releaseFifoReader(fifo);
             assertTrue(p.wait(), "a wait on a detached process attached by its PID that ends");
             assertFalse(p.running(), "the detached process attached by its PID has ended");
+            # the end status of a process that is not a child of this process is not known
+            assertEq(-1, p.exitCode(), "the exit code of a process that is not a child is not known");
+            assertEq(NOTHING, p.termSignal(), "the signal of a process that is not a child is not known");
+            assertFalse(p.signalled(), "a process that is not a child is not known to be signalled");
+        }
+
+        # terminate() on a process attached by its PID that is not a child of this process: its end status is not
+        # known, and the exit code is 128 + SIGKILL, as a shell reports it
+        {
+            int pid = startReparentedReader(fifo);
+            Process p(pid);
+            assertTrue(p.running(), "a process attached by its PID runs");
+            assertEq(-1, p.exitCode(), "the exit code of a running process attached by its PID");
+            assertEq(NOTHING, p.termSignal(), "no signal for a running process attached by its PID");
+            p.terminate();
+            assertEq(128 + SIGKILL, p.exitCode(), "the exit code after terminate() on a process that is not a child");
+            assertEq(SIGKILL, p.termSignal(), "the signal after terminate() on a process that is not a child");
+            assertTrue(p.signalled(), "a process attached by its PID was signalled by terminate()");
+            assertTrue(p.wait(), "a wait on a terminated process attached by its PID");
+            assertEq(SIGKILL, p.termSignal(), "the signal after the wait");
         }
     }
 
@@ -2181,6 +2266,14 @@ sub run(OutputStream stream) {
             } catch (hash<ExceptionInfo> ex) {
                 err = ex.err;
             }
+            foreach code c in (\p.termSignal(), \p.signalled(), \p.exitCode()) {
+                try {
+                    c();
+                    err += " returned";
+                } catch (hash<ExceptionInfo> ex) {
+                    err += " " + ex.err;
+                }
+            }
             delete p;
             # the child starts and waits for a process of its own
             hash<ProcessResult> r = Process::run("sh", ("-c", "exit 5"));
@@ -2192,7 +2285,7 @@ sub run(OutputStream stream) {
         assertGt(0, pid, "fork() succeeded");
         Process child(pid);
         child.wait();
-        assertEq("PROCESS-FORK-ERROR 5", ReadOnlyFile::readTextFile(result), "the object failed in the child");
+        assertEq("PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR 5", ReadOnlyFile::readTextFile(result), "the object failed in the child");
         assertTrue(p.running(), "the parent's child still runs");
         releaseFifoReader(fifo);
         assertTrue(p.wait());
