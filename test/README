@@ -32,4 +32,20 @@ returns 0; qoretechnologies/qore#7969), in every execution mode:
 The test interposer (exit-watch-esrch-fixture.c, preloaded) puts every child in that state; on other
 platforms the runner skips.
 
+On macOS and the BSDs, check that no SIGCHLD handler is installed, so that a handler that writes after the last
+signal set was destroyed cannot write the signal number to a descriptor that the process has opened since
+(qoretechnologies/qore#7971: the launcher read SIGCHLD from its reused error pipe as the errno of its child, on
+macOS ENOTDIR, "default_launcher: Not a directory"), in every execution mode.  This guards module-process #66,
+whose signal set of a process handle holds no signal where the end of a child is watched with a kqueue, against a
+Boost update:
+
+    python3 -B -W error test/run-stale-signal-write.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (stale-signal-fixture.c, preloaded) counts the SIGCHLD handlers installed; for each one it
+learns the descriptor that the handler writes to and, each time the handler is removed, writes the signal number to
+it after each later pipe(), as a handler preempted before its write() would, and counts the times that the
+descriptor was closed or another file then.  The runner fails if a handler is installed on a kqueue platform or if a
+late write finds its descriptor closed or reused.  On Linux with pidfd_open() no handler is installed and the runner
+skips; on Linux without it, Boost.Asio's handler is used, and the late writes it replays fail the runner.
+
 The other *.q files are supporting helpers for I/O and environment handling.
