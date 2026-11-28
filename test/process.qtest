@@ -915,11 +915,16 @@ public class Main inherits QUnit::Test {
         if (HAVE_PROCESS_CHECKPID) {
             assertFalse(Process::checkPid(pid));
         }
-        # the end status of the child was collected by Process::terminate(int), so it is not known; previously the
-        # exit code after a wait was 383, evaluated from the placeholder status of the process object
+        # the end status of the child is collected either by Process::terminate(int), when it is not known here, or
+        # by the I/O thread of the object; previously the exit code after a wait was 383 in the first case, evaluated
+        # from the placeholder status of the process object
         assertTrue(p.wait());
-        assertEq(-1, p.exitCode(), "the exit code of a child collected elsewhere is not known");
-        assertEq(NOTHING, p.termSignal(), "the signal of a child collected elsewhere is not known");
+        if (p.exitCode() == -1) {
+            assertEq(NOTHING, p.termSignal(), "the signal of a child collected elsewhere is not known");
+        } else {
+            assertEq(SIGKILL, p.exitCode(), "the exit code of a child collected by the I/O thread");
+            assertEq(SIGKILL, p.termSignal(), "the signal of a child collected by the I/O thread");
+        }
 
         # negative test for Process::terminate() with an invalid PID
         assertThrows("PROCESS-INVALID-PID", \Process::terminate(), 9999999);
@@ -2311,7 +2316,8 @@ sub run(OutputStream stream) {
         assertGt(0, pid, "fork() succeeded");
         Process child(pid);
         child.wait();
-        assertEq("PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR 5", ReadOnlyFile::readTextFile(result), "the object failed in the child");
+        assertEq("PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR PROCESS-FORK-ERROR 5",
+            ReadOnlyFile::readTextFile(result), "the object failed in the child");
         assertTrue(p.running(), "the parent's child still runs");
         releaseFifoReader(fifo);
         assertTrue(p.wait());

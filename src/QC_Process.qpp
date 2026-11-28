@@ -660,13 +660,15 @@ if (*int sig = p.termSignal()) {
       "termSignal()" or @ref Qore::Process::Process::signalled() "signalled()" for that
     - -1 while the process runs, before its end has been seen, or when its end status is not known: for a process
       attached by its PID (<tt>Process(int pid)</tt>) that is not a child of the current process, which can only be
-      checked for whether it runs, and for a child whose end status was collected elsewhere, ex: with the static
-      <tt>Process::terminate(int pid)</tt>
+      checked for whether it runs, and for a child whose end status was collected elsewhere, ex: by the static
+      <tt>Process::terminate(int pid)</tt>, which can collect it before the object does
 
     After @ref Qore::Process::Process::terminate() "terminate()", which sends \c SIGKILL:
     - a child started by this object: the number of \c SIGKILL (9), unless the child had already exited, when its
       exit status is returned; terminate() returns once the end of the child has been seen
     - a detached child of the current process: the number of \c SIGKILL once its end has been seen
+    - a child of the current process attached by its PID: the number of \c SIGKILL, unless the child had already
+      exited, when its exit status is returned
     - a process attached by its PID that is not a child of the current process: 128 + \c SIGKILL (137), as a shell
       reports it, although its real end status is not known; if the object has been detached, -1
 
@@ -698,8 +700,8 @@ printf("signal %d\n", p.termSignal());
     without a signal, if it runs or its end has not been seen yet, or if its end status is not known (when
     @ref Qore::Process::Process::exitCode() "exitCode()" returns -1).  After
     @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID that is not a child of the
-    current process, it returns \c SIGKILL (and @ref Qore::Process::Process::exitCode() "exitCode()" returns
-    128 + \c SIGKILL)
+    current process, it returns \c SIGKILL, the signal that was sent (and @ref Qore::Process::Process::exitCode()
+    "exitCode()" returns 128 + \c SIGKILL), unless the object has been detached, when the end status stays unknown
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
 
