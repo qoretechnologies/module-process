@@ -184,6 +184,7 @@ public class Main inherits QUnit::Test {
         addTestCase("termSignal() and signalled() tell a signal from an exit status", \termSignalTest());
         addTestCase("a process that has been reaped is not signaled", \reapedNoSignalTest());
         addTestCase("a reused PID of a reaped process is not signaled", \reusedPidTest());
+        addTestCase("a lost end status raises PROCESS-STATUS-ERROR", \lostEndStatusTest());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -917,17 +918,34 @@ public class Main inherits QUnit::Test {
         if (HAVE_PROCESS_CHECKPID) {
             assertFalse(Process::checkPid(pid));
         }
-        # the end status of the child is collected either by Process::terminate(int), when it is not known here, or
-        # by the I/O thread of the object, which waits for the child at the same time, so which one collects it cannot
+        # the end status of the child is collected either by Process::terminate(int), when it is lost here, or by
+        # the I/O thread of the object, which waits for the child at the same time, so which one collects it cannot
         # be chosen here; previously the exit code after a wait was 383 in the first case, evaluated from the
-        # placeholder status of the process object.  reapedNoSignalTest() has the case where Process::terminate(int)
+        # placeholder status of the process object.  lostEndStatusTest() has the case where Process::terminate(int)
         # alone can collect it
         assertTrue(p.wait());
-        if (p.exitCode() == -1) {
-            assertEq(NOTHING, p.termSignal(), "the signal of a child collected elsewhere is not known");
+        # each getter gives its value or raises, and both do the same
+        *string code_err;
+        *string sig_err;
+        *int code;
+        *int sig;
+        try {
+            code = p.exitCode();
+        } catch (hash<ExceptionInfo> ex) {
+            code_err = ex.err;
+        }
+        try {
+            sig = p.termSignal();
+        } catch (hash<ExceptionInfo> ex) {
+            sig_err = ex.err;
+        }
+        if (code_err) {
+            assertEq("PROCESS-STATUS-ERROR", code_err, "the end status of a child collected elsewhere is lost");
+            assertEq("PROCESS-STATUS-ERROR", sig_err, "termSignal() raises as exitCode() does");
         } else {
-            assertEq(SIGKILL, p.exitCode(), "the exit code of a child collected by the I/O thread");
-            assertEq(SIGKILL, p.termSignal(), "the signal of a child collected by the I/O thread");
+            assertEq(NOTHING, sig_err, "termSignal() does not raise when exitCode() does not");
+            assertEq(SIGKILL, code, "the exit code of a child collected by the I/O thread");
+            assertEq(SIGKILL, sig, "the signal of a child collected by the I/O thread");
         }
 
         # negative test for Process::terminate() with an invalid PID
@@ -1288,6 +1306,53 @@ public class Main inherits QUnit::Test {
         }
         assertEq("OK", out, "terminate(), terminateTree() and sendSignal() do not signal a reused PID: "
             + trim(r.stderr));
+    }
+
+    # when the end status of a child started by the object cannot be collected, exitCode(), termSignal() and
+    # signalled() raise PROCESS-STATUS-ERROR with the system error, and wait() returns True; previously exitCode()
+    # returned -1, which could be taken for an exit code.  The detached child is reaped by the static
+    # Process::terminate(int) alone: the object no longer waits for it in its I/O thread
+    lostEndStatusTest() {
+        Process p("cat");
+        int pid = p.id();
+        p.detach();
+        Process::terminate(pid);
+        assertTrue(p.wait(), "wait() returns True for a child whose end status was lost");
+        assertFalse(p.running(), "the child has ended");
+        string msg = sprintf("PID %d has ended, but its end status could not be collected: .* \\(%d\\)", pid,
+            ECHILD);
+        assertThrows("PROCESS-STATUS-ERROR", msg, \p.exitCode());
+        assertThrows("PROCESS-STATUS-ERROR", msg, \p.termSignal());
+        assertThrows("PROCESS-STATUS-ERROR", msg, \p.signalled());
+        # no signal is sent to a reaped child
+        assertNothing(p.terminate());
+
+        # the normal paths are unchanged
+        {
+            Process q("sh", ("-c", "exit 0"));
+            assertTrue(q.wait());
+            assertEq(0, q.exitCode());
+            assertFalse(q.signalled());
+        }
+        {
+            Process q("sh", ("-c", "exit 3"));
+            assertTrue(q.wait());
+            assertEq(3, q.exitCode());
+            assertEq(NOTHING, q.termSignal());
+        }
+        {
+            Process q("sh", ("-c", "kill -TERM $$"));
+            assertTrue(q.wait());
+            assertEq(SIGTERM, q.exitCode());
+            assertTrue(q.signalled());
+        }
+        {
+            Process q("cat");
+            q.terminate();
+            assertTrue(q.wait());
+            assertEq(SIGKILL, q.exitCode());
+            assertEq(SIGKILL, q.termSignal());
+        }
     }
 
     detachedProcessTrackingTest() {
