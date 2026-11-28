@@ -19,8 +19,13 @@
       @ref Qore::Process::Process::signalled() "Process::signalled()" tells whether a signal ended it;
       @ref Qore::Process::Process::exitCode() "exitCode()" gives the signal number for such a process, which did not
       tell it apart from an exit with the same status, and its documentation now describes each value it returns
-    - @ref Qore::Process::Process::exitCode() "exitCode()" returns -1 for a child whose end was collected elsewhere
-      (ex: by the static <tt>Process::terminate(int pid)</tt>); previously it could return 383 after a wait.  A child of
+    - <b>Behaviour change:</b> when the end status of a child started by the object could not be collected (ex: it
+      was collected elsewhere, as by the static <tt>Process::terminate(int pid)</tt>, or the wait for it failed),
+      @ref Qore::Process::Process::exitCode() "exitCode()", @ref Qore::Process::Process::termSignal() "termSignal()"
+      and @ref Qore::Process::Process::signalled() "signalled()" raise \c PROCESS-STATUS-ERROR with the system error;
+      @ref Qore::Process::Process::wait() "wait()" still returns @ref Qore::True "True".  Previously \c exitCode()
+      returned -1, which could be taken for an exit code, or 383 after a wait
+      (<a href="https://github.com/qoretechnologies/qore/issues/7960">issue 7960</a>).  A child of
       the current process attached by its PID reports its exit code once it has ended or been terminated; previously
       it reported -1.  After @ref Qore::Process::Process::terminate() "terminate()" on a process attached by its PID
       that is not a child of the current process, \c exitCode() returns the number of \c SIGKILL, as for a child;

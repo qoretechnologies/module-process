@@ -1324,6 +1324,22 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 }
 
 void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
+    // the asynchronous wait failed (other than when it is cancelled, as when the process is detached, or when the
+    // child was reaped elsewhere, when there is nothing more to collect): the child has ended or is ending, so its end
+    // status is collected here with a blocking wait before the end is reported
+    int status = 0;
+    bool collected = false;
+    if (ec && ec != boost::asio::error::operation_aborted && ec != std::errc::no_child_process) {
+        int pid = m_process->id();
+        // a released handle has no PID, and waitpid(-1) would wait for any child
+        if (pid > 0) {
+            int res;
+            while ((res = ::waitpid(pid, &status, 0)) == -1 && errno == EINTR) {
+            }
+            collected = res == pid;
+        }
+    }
+
     std::unique_lock<std::mutex> lock(mtx_process_status);
     //printd(5, "process::async_wait() (%d: %s) %s; setting running_flag = false (waiting: %d)\n", ec.value(),
     //    ec.category().name(), ec.message().c_str(), process_status_waiting);
@@ -1336,9 +1352,13 @@ void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
         int status = m_process->native_exit_code();
         assert(bp::evaluate_exit_code(status) == e);
         setEndStatus(status);
-    } else if (ec == std::errc::no_child_process) {
-        // the child was reaped elsewhere (ex: with the static Process::terminate(int)): its end status is not known,
-        // and its PID may have been reused
+    } else if (collected) {
+        setEndStatus(status);
+    } else if (ec != boost::asio::error::operation_aborted) {
+        // the child was reaped elsewhere (ex: with the static Process::terminate(int)), or its end could not be
+        // collected: its end status is not known, which exitCode() reports with the error, and its PID may have been
+        // reused
+        end_error = ec;
         setReaped();
     }
     // Cancel pending stdout/stderr reads now that the child has exited. If the child
@@ -1375,12 +1395,31 @@ bool ProcessPriv::waitForEndReport(std::unique_lock<std::mutex>& lock) {
     return running_flag;
 }
 
+bool ProcessPriv::endStatusLost(ExceptionSink* xsink) const {
+    // a process attached by its PID that is not a child of this process has no end status to collect: -1 is its
+    // documented value
+    if (exit_code != -1 || !reaped || from_pid) {
+        return false;
+    }
+    int pid = detached_pid ? detached_pid : m_process->id();
+    // without the error of the asynchronous wait, the end was found collected elsewhere (ECHILD) or the process gone
+    // (ESRCH from a process descriptor) on another path
+    boost::system::error_code err = end_error ? end_error
+        : boost::system::error_code(ECHILD, boost::system::system_category());
+    xsink->raiseException("PROCESS-STATUS-ERROR", "the process with PID %d has ended, but its end status could not "
+        "be collected: %s (%d)", pid, err.message().c_str(), err.value());
+    return true;
+}
+
 int ProcessPriv::exitCode(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return -1;
     }
 
     std::lock_guard<std::mutex> lock(mtx_process_status);
+    if (endStatusLost(xsink)) {
+        return -1;
+    }
     return exit_code;
 }
 
@@ -1390,6 +1429,9 @@ int ProcessPriv::termSignal(ExceptionSink* xsink) {
     }
 
     std::lock_guard<std::mutex> lock(mtx_process_status);
+    if (endStatusLost(xsink)) {
+        return -1;
+    }
     return term_signal;
 }
 
