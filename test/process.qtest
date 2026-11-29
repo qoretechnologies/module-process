@@ -5,6 +5,7 @@
 %requires process
 %requires QUnit
 %requires Util
+%requires FsUtil
 
 %exec-class Main
 
@@ -858,6 +859,10 @@ public class Main inherits QUnit::Test {
         assertEq(NOTHING, p.readStderr(1000, 200));
 
         p.write("lorem ipsum"); # shouldn't throw
+
+        # the detached child is ended and collected; it was left as a zombie of this process for the rest of the run
+        p.terminate();
+        assertTrue(p.wait(), "a wait on the terminated detached process");
     }
 
     waitTimeoutTest() {
@@ -976,7 +981,17 @@ public class Main inherits QUnit::Test {
         # The parent forks a child that exits immediately, waits until it has exited without reaping it, so that it is
         # a zombie, prints its PID, and then sleeps without reaping it; the wait uses waitid(WNOWAIT) where Python has
         # it, and otherwise (macOS, the BSDs) a kqueue exit event, which is reported once the child has ended
-        string script = tmp_location() + DirSep + "zombie_creator.py";
+        # the script is in a directory of this run's own: runs of this test at the same time would otherwise write
+        # and remove each other's script
+        string script_dir = make_tmp_dir("process-zombie-");
+        string script = script_dir + DirSep + "zombie_creator.py";
+        # removed after the script's process has been terminated (on_exit blocks run in reverse order)
+        on_exit {
+            if (is_file(script)) {
+                unlink(script);
+            }
+            rmdir(script_dir);
+        }
         {
             File f();
             f.open(script, O_CREAT|O_WRONLY|O_TRUNC, 0755);
@@ -1006,7 +1021,6 @@ public class Main inherits QUnit::Test {
         # the script sleeps until it is terminated, also when an assertion fails
         on_exit {
             p.terminate();
-            unlink(script);
         }
 
         # Read the PID of the zombie from stdout; the time limit only guards against a hung script
@@ -1441,7 +1455,7 @@ public class Main inherits QUnit::Test {
         # a second detach() took the PID of the released handle, -1, and the process was then checked and waited for
         # as any child of this process
         {
-            Process p("sh", ("-c", sprintf("cat %s >/dev/null; exit 3", fifo)));
+            Process p("sh", ("-c", sprintf("%s >/dev/null; exit 3", fifoReader(fifo))));
             int pid = p.id();
             p.detach();
             p.detach();
@@ -1495,7 +1509,7 @@ public class Main inherits QUnit::Test {
         {
             int pid;
             {
-                Process q("sh", ("-c", sprintf("cat %s >/dev/null; exit 4", fifo)));
+                Process q("sh", ("-c", sprintf("%s >/dev/null; exit 4", fifoReader(fifo))));
                 pid = q.id();
                 q.detach();
             }
@@ -1531,7 +1545,7 @@ public class Main inherits QUnit::Test {
 
         # a detached child of this process
         {
-            Process p("sh", ("-c", sprintf("cat %s >/dev/null", fifo)));
+            Process p("sh", ("-c", sprintf("%s >/dev/null", fifoReader(fifo))));
             p.detach();
             hash<auto> rv = cancelBlockedWait(p, -1);
             assertEq("THREAD-CANCELLED", rv.err, "a wait on a detached process ends with the cancellation");
@@ -1600,22 +1614,33 @@ public class Main inherits QUnit::Test {
         return fifo;
     }
 
-    #! Opens the given FIFO for writing and closes it, so that a process reading it reaches its end
+    #! Returns a shell command that reads the given FIFO until releaseFifoReader() releases it
+    /** The reader ends with the byte that releaseFifoReader() writes, not with the end of the FIFO: on macOS, a FIFO is
+        a pair of local sockets, and when its last writer closes it while the reader's read() is about to sleep (the
+        receive drops the socket lock to update the sender, and then checks again only for data), the end is not seen
+        and the reader sleeps for ever although the FIFO has no writer; a byte that arrives then is seen
+    */
+    private string fifoReader(string fifo) {
+        return sprintf("head -c 1 %s", fifo);
+    }
+
+    #! Writes a byte to the given FIFO and closes it, so that the process reading it with fifoReader() ends
     /** The open waits for the reader to open the FIFO, so the reader is released whether or not it has started reading
     */
     private releaseFifoReader(string fifo) {
         File w();
         w.open2(fifo, O_WRONLY);
+        w.write("x");
         w.close();
     }
 
-    #! Starts a process that reads the given FIFO to its end and is not a child of this process
+    #! Starts a process that reads the given FIFO until it is released and is not a child of this process
     /** The shell that starts it exits at once, so the process is reparented
 
         @return the PID of the process
     */
     private int startReparentedReader(string fifo) {
-        Process sh("sh", ("-c", sprintf("cat %s >/dev/null 2>&1 & echo $!", fifo)));
+        Process sh("sh", ("-c", sprintf("%s >/dev/null 2>&1 & echo $!", fifoReader(fifo))));
         sh.wait();
         int pid = sh.readStdout(100).toInt();
         assertTrue(Process::checkPid(pid), "the reparented reader runs");
@@ -2560,7 +2585,7 @@ sub run(OutputStream stream) {
         on_exit unlink(result);
 
         # the parent's child runs until the FIFO is released
-        Process p("sh", ("-c", sprintf("cat %s >/dev/null; echo done", fifo)));
+        Process p("sh", ("-c", sprintf("%s >/dev/null; echo done", fifoReader(fifo))));
         int pid = fork();
         if (!pid) {
             # the child

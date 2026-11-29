@@ -1,0 +1,68 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# The guard of qoretechnologies/qore#7971, run by run-stale-signal-write.py with stale-signal-fixture.c preloaded:
+# if a SIGCHLD handler is installed, then after each Process object is destroyed, a handler that had started before
+# writes the signal number to the descriptor that it read, as one that was preempted would (see the fixture).  Every
+# Process started after it must start and end normally: the launcher read the SIGCHLD written to its reused
+# descriptor as the errno ENOTDIR of its child.  Where the end of a child is watched with a kqueue, no handler is
+# installed (module-process #66), and the runner checks that.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class StaleSignalWriteTest
+
+class StaleSignalWriteTest inherits QUnit::Test {
+    public {
+        #! the number of Process objects created one after the other
+        const Rounds = 50;
+        #! a bound for a wait that must end at once
+        const Bound = 60s;
+    }
+
+    constructor() : QUnit::Test("StaleSignalWrite", "1.0") {
+        addTestCase("sequential processes", \sequentialTest());
+        addTestCase("sequential processes with output", \outputTest());
+        set_return_value(main());
+    }
+
+    #! each Process starts, although the previous one was destroyed while a signal handler was still writing
+    sequentialTest() {
+        for (int i = 0; i < Rounds; ++i) {
+            string error = "";
+            int code = -1;
+            try {
+                Process p("/bin/sh", ("-c", "exit 7"));
+                assertTrue(p.wait(Bound), "round " + i + " ended");
+                code = p.exitCode();
+            } catch (hash<ExceptionInfo> ex) {
+                error = sprintf("%s: %s", ex.err, ex.desc);
+            }
+            assertEq("", error, "round " + i + " started");
+            assertEq(7, code, "round " + i + " exit code");
+        }
+    }
+
+    #! the same with output read through streams, as in the report (more pipes are opened for each process)
+    outputTest() {
+        for (int i = 0; i < Rounds; ++i) {
+            StringOutputStream out();
+            StringOutputStream err();
+            string error = "";
+            int code = -1;
+            try {
+                Process p("/bin/sh", ("-c", "echo out; echo err >&2; exit 0"), {"stdout": out, "stderr": err});
+                assertTrue(p.wait(Bound), "round " + i + " ended");
+                code = p.exitCode();
+            } catch (hash<ExceptionInfo> ex) {
+                error = sprintf("%s: %s", ex.err, ex.desc);
+            }
+            assertEq("", error, "round " + i + " started");
+            assertEq(0, code, "round " + i + " exit code");
+            assertEq("out\n", out.getData(), "round " + i + " stdout");
+            assertEq("err\n", err.getData(), "round " + i + " stderr");
+        }
+    }
+}
