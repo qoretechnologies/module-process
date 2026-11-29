@@ -1569,9 +1569,10 @@ static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     is given to the process or to another descendant (a subreaper on Linux) is killed.  The method returns when the
     descendants that were killed have ended.  On Linux, a descendant is signaled through a process descriptor
     (\c pidfd_open()), so that a PID that is reused by an unrelated process is never signaled, and its end is waited
-    for through it; a descendant for which no descriptor can be opened (ex: on a kernel before Linux 5.3) is
-    signaled by its PID, which is checked against its start time, and the method does not wait for its end.  On
-    other platforms, only the process and its process group are killed.
+    for through it; a descendant for which no descriptor can be opened (ex: no descriptor is free, a seccomp filter
+    refuses \c pidfd_open(), or the kernel is older than Linux 5.3) is signaled by its PID, which is checked against
+    its start time, and its state is checked again at short intervals until it has ended.  On other platforms, only
+    the process and its process group are killed.
 
     Once the end of the process has been collected (it has been reaped), the method returns
     @ref Qore::True "True" without sending a signal: its PID, and the processes found under it, may belong to other

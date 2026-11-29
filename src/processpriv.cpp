@@ -3518,8 +3518,12 @@ enum process_tree_read {
     PTR_ERROR,
 };
 
-//! Reads the parent and the start time of a process
-static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start) {
+//! Reads the parent and the start time of a process, and its state if @p state is not null
+/** @param state if not null, set to the state of the process: on Linux, the letter of /proc/<pid>/stat (\c Z for a
+    zombie, \c X for a process being reaped); on macOS, \c Z for a zombie, else \c R
+*/
+static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start,
+        char* state = nullptr) {
 #ifdef __linux__
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
@@ -3553,6 +3557,9 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
         }
         if (!i) {
             // the state is a letter
+            if (state) {
+                *state = *p;
+            }
             fields[i] = 0;
             while (*p && *p != ' ') {
                 ++p;
@@ -3584,6 +3591,9 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
     ppid = static_cast<pid_t>(kp.kp_eproc.e_ppid);
     start = {static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_sec),
         static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec)};
+    if (state) {
+        *state = kp.kp_proc.p_stat == SZOMB ? 'Z' : 'R';
+    }
     return PTR_FOUND;
 #endif
 }
@@ -3775,15 +3785,32 @@ static process_tree_state process_tree_read_state(pid_t pid, const struct timeva
     }
     return PTS_RUNNING;
 }
+}
+#endif
 
-//! The first and the last interval in ms at which an unwatched descendant is checked again
+//! The first and the last interval in ms at which a descendant whose end no event reports is checked again
 constexpr int PROCESS_TREE_RECHECK_FIRST_MS = 1;
 constexpr int PROCESS_TREE_RECHECK_MAX_MS = 10;
+
+#if defined(__linux__) && defined(_QORE_HAS_CANCELLABLE_POLL)
+//! Returns true if a member of the tree that was killed has not ended yet
+/** A member that has ended is gone, a zombie or being reaped, or its PID belongs to another process (its start time
+    differs).  A member whose state cannot be read is taken as ended, as its end cannot be seen.
+*/
+static bool process_tree_exiting(const process_tree_member& m) {
+    pid_t ppid;
+    process_tree_start start;
+    char state = '?';
+    return process_tree_read_proc(m.pid, ppid, start, &state) == PTR_FOUND && start == m.start && state != 'Z'
+        && state != 'X';
 }
 #endif
 
 //! Waits for the end of the descendants that terminateTree() kills (qoretechnologies/qore#7981)
 /** On Linux, the end of each descendant is reported by its process descriptor (see process_tree_add_children()).
+    A descendant without one (pidfd_open() failed: ex: no descriptor is free, a seccomp filter refuses it, or the
+    kernel is older than Linux 5.3) is checked again at short intervals until it has ended, as no event reports the
+    end of a process that is not a child without a descriptor (qoretechnologies/qore#7987).
 
     On macOS, the end of each descendant is reported by a kqueue (EVFILT_PROC, NOTE_EXIT), with which it is
     registered by watch() while it is stopped, before it is killed: XNU's proc_find(), with which the registration
@@ -3891,6 +3918,33 @@ public:
                 }
                 break;
             }
+        }
+        // the descendants without a process descriptor are checked again at intervals that grow from
+        // PROCESS_TREE_RECHECK_FIRST_MS to PROCESS_TREE_RECHECK_MAX_MS, as on macOS for the ones that cannot be
+        // registered (see below); a killed process ends within the time that the kernel takes to tear it down, and a
+        // cancellation ends the wait at once
+        int interval_ms = PROCESS_TREE_RECHECK_FIRST_MS;
+        size_t next = 1;
+        while (true) {
+            for (; next < tree.size(); ++next) {
+                const process_tree_member& m = tree[next];
+                if (m.fd == -1 && !m.continued && process_tree_exiting(m)) {
+                    break;
+                }
+            }
+            if (next == tree.size()) {
+                break;
+            }
+            int rc = qore_cancellable_poll(nullptr, 0, interval_ms, xsink, "Process::terminateTree");
+            if (rc == QORE_POLL_CANCELLED) {
+                return -1;
+            }
+            if (rc < 0) {
+                xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot wait for the end of the "
+                    "descendants of the process");
+                return -1;
+            }
+            interval_ms = std::min(interval_ms * 2, PROCESS_TREE_RECHECK_MAX_MS);
         }
 #elif defined(HAVE_PROCESS_TREE_KQUEUE)
         for (size_t i = 1; i < tree.size(); ++i) {
