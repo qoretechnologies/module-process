@@ -109,6 +109,7 @@ class TreeReparentTest inherits QUnit::Test {
         int gpid = gstr.toInt();
         # the start time of G tells it from a process that reuses its PID once it has ended
         *int gstart = TreeReparentTest::getInfo(gpid).start_time;
+        assertNeq(NOTHING, gstart, "the start time of G has been read");
         on_exit {
             # G, if it still exists, is ended (and waited for); it was continued as expected, or it was left stopped
             *hash<auto> info = TreeReparentTest::getInfo(gpid);

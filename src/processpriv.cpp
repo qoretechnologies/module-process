@@ -3521,9 +3521,11 @@ enum process_tree_read {
 //! Reads the parent and the start time of a process, and its state if @p state is not null
 /** @param state if not null, set to the state of the process: on Linux, the letter of /proc/<pid>/stat (\c Z for a
     zombie, \c X for a process being reaped); on macOS, \c Z for a zombie, else \c R
+    @param threads if not null, set to the number of threads of the process that have not been released (on Linux,
+    a zombie main thread stays counted until the other threads have exited); 1 on macOS
 */
 static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start,
-        char* state = nullptr) {
+        char* state = nullptr, long long* threads = nullptr) {
 #ifdef __linux__
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
@@ -3575,6 +3577,10 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
         p = endptr;
     }
     ppid = static_cast<pid_t>(fields[1]);
+    // field 20
+    if (threads) {
+        *threads = fields[17];
+    }
     start = {static_cast<uint64_t>(fields[19]), 0};
     return PTR_FOUND;
 #else
@@ -3593,6 +3599,9 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
         static_cast<uint64_t>(kp.kp_proc.p_starttime.tv_usec)};
     if (state) {
         *state = kp.kp_proc.p_stat == SZOMB ? 'Z' : 'R';
+    }
+    if (threads) {
+        *threads = 1;
     }
     return PTR_FOUND;
 #endif
@@ -3794,15 +3803,21 @@ constexpr int PROCESS_TREE_RECHECK_MAX_MS = 10;
 
 #if defined(__linux__) && defined(_QORE_HAS_CANCELLABLE_POLL)
 //! Returns true if a member of the tree that was killed has not ended yet
-/** A member that has ended is gone, a zombie or being reaped, or its PID belongs to another process (its start time
-    differs).  A member whose state cannot be read is taken as ended, as its end cannot be seen.
+/** A member that has ended is gone, a zombie or being reaped with no other thread left (the main thread of a process
+    is a zombie while its other threads exit, as a process descriptor becomes readable only once they have), or its
+    PID belongs to another process (its start time differs).  A member whose state cannot be read is taken as ended,
+    as its end cannot be seen: it was read when it was found, so this happens only if the system runs out of
+    resources meanwhile (ex: descriptors), and retrying could then wait for ever.
 */
 static bool process_tree_exiting(const process_tree_member& m) {
     pid_t ppid;
     process_tree_start start;
     char state = '?';
-    return process_tree_read_proc(m.pid, ppid, start, &state) == PTR_FOUND && start == m.start && state != 'Z'
-        && state != 'X';
+    long long threads = 0;
+    if (process_tree_read_proc(m.pid, ppid, start, &state, &threads) != PTR_FOUND || !(start == m.start)) {
+        return false;
+    }
+    return (state != 'Z' && state != 'X') || threads > 1;
 }
 #endif
 
