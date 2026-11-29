@@ -5,6 +5,7 @@
 %requires process
 %requires QUnit
 %requires Util
+%requires FsUtil
 
 %exec-class Main
 
@@ -976,7 +977,17 @@ public class Main inherits QUnit::Test {
         # The parent forks a child that exits immediately, waits until it has exited without reaping it, so that it is
         # a zombie, prints its PID, and then sleeps without reaping it; the wait uses waitid(WNOWAIT) where Python has
         # it, and otherwise (macOS, the BSDs) a kqueue exit event, which is reported once the child has ended
-        string script = tmp_location() + DirSep + "zombie_creator.py";
+        # the script is in a directory of this run's own: runs of this test at the same time would otherwise write
+        # and remove each other's script
+        string script_dir = make_tmp_dir("process-zombie-");
+        string script = script_dir + DirSep + "zombie_creator.py";
+        # removed after the script's process has been terminated (on_exit blocks run in reverse order)
+        on_exit {
+            if (is_file(script)) {
+                unlink(script);
+            }
+            rmdir(script_dir);
+        }
         {
             File f();
             f.open(script, O_CREAT|O_WRONLY|O_TRUNC, 0755);
@@ -1006,7 +1017,6 @@ public class Main inherits QUnit::Test {
         # the script sleeps until it is terminated, also when an assertion fails
         on_exit {
             p.terminate();
-            unlink(script);
         }
 
         # Read the PID of the zombie from stdout; the time limit only guards against a hung script
