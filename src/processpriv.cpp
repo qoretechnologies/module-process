@@ -41,6 +41,7 @@
 #endif
 
 // std
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <cctype>
@@ -3589,64 +3590,244 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
     return added;
 }
 
-//! Waits until the given members of the tree have ended; returns -1 if the wait was cancelled
-static int process_tree_wait(const std::vector<process_tree_member>& tree, ExceptionSink* xsink) {
-#if defined(__linux__) && defined(_QORE_HAS_CANCELLABLE_POLL)
-    for (const process_tree_member& m : tree) {
-        if (m.fd == -1) {
-            continue;
+#if defined(__APPLE__) && defined(__MACH__) && defined(_QORE_HAS_CANCELLABLE_POLL)
+#define HAVE_PROCESS_TREE_KQUEUE 1
+
+namespace {
+//! A descendant whose end cannot be watched with the kqueue (see process_tree_exit_watch::watch())
+struct process_tree_unwatched {
+    pid_t pid;
+    //! the start time of the process, which tells it from a process that has reused its PID
+    struct timeval start;
+};
+
+//! What is known of a process from sysctl(KERN_PROC_PID)
+enum process_tree_state {
+    //! no process has the PID, or a zombie or another process has it: the process has ended
+    PTS_ENDED,
+    //! the process runs, or it is exiting and is not a zombie yet
+    PTS_RUNNING,
+    //! the state cannot be read (errno is set)
+    PTS_ERROR,
+};
+
+//! Reads the state of a process found under the given parent, and sets @p start to its start time
+/** The process is a stopped member of the tree that has not been killed: if another process has the PID, the
+    process has ended (and has been reaped), as the new process cannot have the parent, which is stopped.  The
+    parent is read with sysctl() too, as proc_pidinfo() does not find an exiting process.
+*/
+static process_tree_state process_tree_read_state(pid_t pid, pid_t ppid, struct timeval& start) {
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    // kill() cannot tell an exiting process from an ended one (it fails with ESRCH for both; see
+    // ProcessPriv::terminate(int)), so an error is not answered with it
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1) {
+        return PTS_ERROR;
+    }
+    if (!len || kp.kp_proc.p_stat == SZOMB || kp.kp_eproc.e_ppid != ppid) {
+        return PTS_ENDED;
+    }
+    start = kp.kp_proc.p_starttime;
+    return PTS_RUNNING;
+}
+
+//! Reads the state of a process whose start time is known; a process with another start time has reused the PID
+static process_tree_state process_tree_read_state(pid_t pid, const struct timeval& start) {
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1) {
+        return PTS_ERROR;
+    }
+    if (!len || kp.kp_proc.p_stat == SZOMB || kp.kp_proc.p_starttime.tv_sec != start.tv_sec
+        || kp.kp_proc.p_starttime.tv_usec != start.tv_usec) {
+        return PTS_ENDED;
+    }
+    return PTS_RUNNING;
+}
+
+//! The first and the last interval in ms at which an unwatched descendant is checked again
+constexpr int PROCESS_TREE_RECHECK_FIRST_MS = 1;
+constexpr int PROCESS_TREE_RECHECK_MAX_MS = 10;
+}
+#endif
+
+//! Waits for the end of the descendants that terminateTree() kills (qoretechnologies/qore#7981)
+/** On Linux, the end of each descendant is reported by its process descriptor (see process_tree_add_children()).
+
+    On macOS, the end of each descendant is reported by a kqueue (EVFILT_PROC, NOTE_EXIT), with which it is
+    registered by watch() while it is stopped, before it is killed: XNU's proc_find(), with which the registration
+    finds the process, skips a process that is exiting, so a registration made after the process has been killed
+    fails with ESRCH while the process still exists and is not a zombie yet (kill(pid, 0) succeeds and sysctl shows
+    it running).  ESRCH is therefore no proof that the process has ended, and a process that cannot be registered
+    (one that was exiting already when it was found, which SIGSTOP cannot stop) is waited for as well.
+*/
+class process_tree_exit_watch {
+public:
+    process_tree_exit_watch() = default;
+    process_tree_exit_watch(const process_tree_exit_watch&) = delete;
+    process_tree_exit_watch& operator=(const process_tree_exit_watch&) = delete;
+
+    ~process_tree_exit_watch() {
+#ifdef HAVE_PROCESS_TREE_KQUEUE
+        if (kq != -1) {
+            ::close(kq);
         }
-        // a process descriptor becomes readable when the process ends; a cancellation ends the wait at once
-        struct pollfd pfd = {m.fd, POLLIN, 0};
-        while (true) {
-            int rc = qore_cancellable_poll(&pfd, 1, -1, xsink, "Process::terminateTree");
+#endif
+    }
+
+    //! Starts watching the descendants in the tree (all members but the first); they must be stopped and not killed
+    /** @return 0 for OK, -1 if an exception was raised
+    */
+    int watch(const std::vector<process_tree_member>& tree, ExceptionSink* xsink) {
+#ifdef HAVE_PROCESS_TREE_KQUEUE
+        // no allocation is made after this one, so that no descendant is left out of the wait
+        try {
+            unwatched.reserve(tree.size());
+        } catch (const std::exception& ex) {
+            xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
+            return -1;
+        }
+        if (tree.size() < 2) {
+            return 0;
+        }
+        kq = kqueue();
+        if (kq == -1) {
+            xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot create a kqueue to wait for the "
+                "end of the descendants of the process");
+            return -1;
+        }
+        ::fcntl(kq, F_SETFD, FD_CLOEXEC);
+        for (size_t i = 1; i < tree.size(); ++i) {
+            const process_tree_member& m = tree[i];
+            struct kevent kev;
+            EV_SET(&kev, m.pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+            int rc;
+            while ((rc = kevent(kq, &kev, 1, nullptr, 0, nullptr)) == -1 && errno == EINTR) {
+            }
+            if (!rc) {
+                ++waiting;
+                continue;
+            }
+            if (errno != ESRCH) {
+                xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot watch the end of PID %d",
+                    static_cast<int>(m.pid));
+                return -1;
+            }
+            // ESRCH: the process has ended, or it is exiting (it was exiting when it was found, as SIGSTOP does not
+            // stop an exiting process); the kernel offers no event for the end of an exiting process that is not a
+            // child of this process (it is not a child: waitpid() cannot wait for it, and macOS has no process
+            // descriptors), so its state is checked again in wait() until it has ended
+            process_tree_unwatched u = {m.pid, {0, 0}};
+            process_tree_state state = process_tree_read_state(m.pid, m.ppid, u.start);
+            if (state == PTS_ERROR) {
+                xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot read the state of PID %d",
+                    static_cast<int>(m.pid));
+                return -1;
+            }
+            if (state == PTS_RUNNING) {
+                unwatched.push_back(u);
+            }
+        }
+#else
+        (void)tree;
+        (void)xsink;
+#endif
+        return 0;
+    }
+
+    //! Waits until the descendants in the tree (all members but the first) have ended
+    /** @return 0 for OK, -1 if the wait was cancelled or an exception was raised
+    */
+    int wait(const std::vector<process_tree_member>& tree, ExceptionSink* xsink) {
+#if defined(__linux__) && defined(_QORE_HAS_CANCELLABLE_POLL)
+        for (size_t i = 1; i < tree.size(); ++i) {
+            const process_tree_member& m = tree[i];
+            if (m.fd == -1) {
+                continue;
+            }
+            // a process descriptor becomes readable when the process ends; a cancellation ends the wait at once
+            struct pollfd pfd = {m.fd, POLLIN, 0};
+            while (true) {
+                int rc = qore_cancellable_poll(&pfd, 1, -1, xsink, "Process::terminateTree");
+                if (rc == QORE_POLL_CANCELLED) {
+                    return -1;
+                }
+                if (rc < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+#elif defined(HAVE_PROCESS_TREE_KQUEUE)
+        (void)tree;
+        // the descendants that could not be registered are checked again at short intervals, which grow from
+        // PROCESS_TREE_RECHECK_FIRST_MS to PROCESS_TREE_RECHECK_MAX_MS with each interval that passes without an
+        // event: no event reports their end (see watch()), and an exiting process ends within the time that the
+        // kernel takes to tear it down; the wait for them is not limited otherwise, as the wait for the end of the
+        // registered ones is not, and a cancellation ends it at once
+        int interval_ms = PROCESS_TREE_RECHECK_FIRST_MS;
+        while (waiting || !unwatched.empty()) {
+            for (size_t i = 0; i < unwatched.size();) {
+                process_tree_state state = process_tree_read_state(unwatched[i].pid, unwatched[i].start);
+                if (state == PTS_ERROR) {
+                    xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot read the state of PID %d",
+                        static_cast<int>(unwatched[i].pid));
+                    return -1;
+                }
+                if (state == PTS_ENDED) {
+                    unwatched[i] = unwatched.back();
+                    unwatched.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+            if (!waiting && unwatched.empty()) {
+                break;
+            }
+            int timeout_ms = unwatched.empty() ? -1 : interval_ms;
+            struct pollfd pfd = {kq, POLLIN, 0};
+            int rc = qore_cancellable_poll(&pfd, 1, timeout_ms, xsink, "Process::terminateTree");
             if (rc == QORE_POLL_CANCELLED) {
                 return -1;
             }
-            if (rc < 0 && errno == EINTR) {
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                xsink->raiseErrnoException("PROCESS-TERMINATE-ERROR", errno, "cannot wait for the end of the "
+                    "descendants of the process");
+                return -1;
+            }
+            if (!rc) {
+                interval_ms = std::min(interval_ms * 2, PROCESS_TREE_RECHECK_MAX_MS);
                 continue;
             }
-            break;
+            struct kevent ev;
+            struct timespec zero = {0, 0};
+            int n = kevent(kq, nullptr, 0, &ev, 1, &zero);
+            if (n > 0) {
+                --waiting;
+            }
         }
-    }
-#elif defined(__APPLE__) && defined(__MACH__) && defined(_QORE_HAS_CANCELLABLE_POLL)
-    // a kqueue reports the end of each process (EVFILT_PROC, NOTE_EXIT); a cancellation ends the wait at once
-    int kq = kqueue();
-    if (kq == -1) {
+#else
+        (void)tree;
+        (void)xsink;
+#endif
         return 0;
     }
-    ON_BLOCK_EXIT(::close, kq);
+
+private:
+#ifdef HAVE_PROCESS_TREE_KQUEUE
+    //! the kqueue with which the end of the descendants is watched, or -1 if there are none
+    int kq = -1;
+    //! the number of descendants registered with the kqueue whose end has not been reported yet
     size_t waiting = 0;
-    for (const process_tree_member& m : tree) {
-        struct kevent kev;
-        EV_SET(&kev, m.pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
-        // a process that has already ended cannot be registered (ESRCH)
-        if (!kevent(kq, &kev, 1, nullptr, 0, nullptr)) {
-            ++waiting;
-        }
-    }
-    while (waiting) {
-        struct pollfd pfd = {kq, POLLIN, 0};
-        int rc = qore_cancellable_poll(&pfd, 1, -1, xsink, "Process::terminateTree");
-        if (rc == QORE_POLL_CANCELLED) {
-            return -1;
-        }
-        if (rc < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        struct kevent ev;
-        struct timespec zero = {0, 0};
-        int n = kevent(kq, nullptr, 0, &ev, 1, &zero);
-        if (n > 0) {
-            --waiting;
-        }
-    }
+    //! the descendants that run and could not be registered
+    std::vector<process_tree_unwatched> unwatched;
 #endif
-    return 0;
-}
+};
 #endif
 
 bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
@@ -3707,6 +3888,18 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
             break;
         }
     }
+    // the end of the descendants is watched while they are stopped, before they are killed: on macOS, a process
+    // that has been killed may no longer be registered for its end while it exits (see process_tree_exit_watch)
+    process_tree_exit_watch exit_watch;
+    if (exit_watch.watch(tree, xsink)) {
+        for (const process_tree_member& m : tree) {
+            if (m.pid != pid) {
+                process_tree_signal(m, SIGCONT);
+            }
+        }
+        signalChild(pid, SIGCONT);
+        return false;
+    }
     // the descendants are killed; a stopped process is killed as well
     for (const process_tree_member& m : tree) {
         if (m.pid != pid) {
@@ -3740,8 +3933,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
 
 #ifdef HAVE_PROCESS_TREE_SCAN
     // returns when the descendants have ended
-    std::vector<process_tree_member> descendants(tree.begin() + 1, tree.end());
-    if (process_tree_wait(descendants, xsink)) {
+    if (exit_watch.wait(tree, xsink)) {
         return false;
     }
 #endif

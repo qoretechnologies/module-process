@@ -2,8 +2,10 @@
 # Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
 # Run by run-exit-watch-esrch.py on macOS and the BSDs with exit-watch-esrch-fixture.c preloaded: the end of every
 # child is found as for a child that is exiting but is not a zombie yet, when kevent() fails with ESRCH and waitpid()
-# with WNOHANG returns 0 (see the fixture).  Its end status is still collected (qoretechnologies/qore#7969).  Without
-# the fixture, the same checks run on the normal paths.
+# with WNOHANG returns 0 (see the fixture).  Its end status is still collected (qoretechnologies/qore#7969).  On macOS,
+# the fixture also holds back the SIGKILL of a descendant that Process::terminateTree() kills until its state is read,
+# and terminateTree() still returns only once the descendant has ended (qoretechnologies/qore#7981).  Without the
+# fixture, the same checks run on the normal paths.
 
 %modern
 
@@ -26,6 +28,7 @@ class ExitWatchEsrchTest inherits QUnit::Test {
         addTestCase("timed wait", \timedWaitTest());
         addTestCase("output streams", \outputStreamsTest());
         addTestCase("children ending together", \togetherTest());
+        addTestCase("terminate tree", \terminateTreeTest());
         set_return_value(main());
     }
 
@@ -79,5 +82,53 @@ class ExitWatchEsrchTest inherits QUnit::Test {
             assertTrue(children[i].wait(Bound), sprintf("child %d", i));
             assertEq(i + 1, children[i].exitCode(), sprintf("child %d", i));
         }
+    }
+
+    #! terminateTree() returns once a descendant whose end cannot be watched has ended
+    /** The descendant runs in a process group of its own (bash's job control), so that only the SIGKILL that
+        terminateTree() sends to it, which the fixture holds back on macOS, ends it, and not the one sent to the group
+        of the process.
+    */
+    terminateTreeTest() {
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            testSkip("descendants are only collected on Linux and macOS");
+        }
+        if (ENV.EXIT_WATCH_ESRCH_SKIP_TREE) {
+            # the end of the process is collected only once it has ended (see the fixture), when its tree is gone
+            testSkip("run by the runner where the registration for the end of every child fails");
+        }
+        Process p("bash", ("-c", "set -m; sleep 100 & echo $!; wait"));
+        *string out = p.readStdout(64, Bound);
+        *string line = (out ?? "") =~ x/([0-9]+)/[0];
+        assertNeq(NOTHING, line, sprintf("the PID of the descendant has been printed: %y", out));
+        if (!exists line) {
+            p.terminate();
+            return;
+        }
+        int child = line.toInt();
+        int pid = p.id();
+        on_exit {
+            # a descendant left running by a failure is killed by a process of its own, whose signals the fixture
+            # does not hold back
+            if (Process::checkPid(child)) {
+                system(sprintf("kill -9 %d", child));
+            }
+        }
+        assertEq((child,), Process::getChildPids(pid), "the descendant is a child of the process");
+        assertNeq(pid, getProcessGroup(child), "the descendant has a process group of its own");
+
+        assertTrue(p.terminateTree());
+        assertFalse(p.running(), "the process has ended");
+        # the state is read by another process first: reading it here with sysctl would send the SIGKILL that the
+        # fixture holds back (see the fixture)
+        string state = trim(backquote(sprintf("ps -o stat= -p %d", child)));
+        assertTrue(state == "" || state =~ /^Z/, sprintf("descendant %d has ended (ps state: %y)", child, state));
+        assertFalse(Process::checkPid(child), sprintf("descendant %d has ended", child));
+    }
+
+    #! returns the process group of the process, read by ps, or -1
+    static int getProcessGroup(int pid) {
+        string pgid = trim(backquote(sprintf("ps -o pgid= -p %d", pid)));
+        return pgid =~ /^[0-9]+$/ ? pgid.toInt() : -1;
     }
 }
