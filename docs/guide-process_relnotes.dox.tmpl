@@ -52,6 +52,11 @@
     - On macOS, the static <tt>Process::terminate(int pid)</tt> collects a child of the current process that is
       exiting and raises no exception; previously it raised \c PROCESS-INVALID-PID for it, as \c kill() does not find
       an exiting process (<a href="https://github.com/qoretechnologies/qore/issues/7969">issue 7969</a>).
+    - @ref Qore::Process::Process::terminateTree() "terminateTree()" leaves no process stopped: a descendant whose
+      parent ended after it was stopped is continued if it was given to a process outside the tree, and killed if it
+      was given to a member of the tree; previously, without a process descriptor (macOS, or Linux without
+      \c pidfd_open()), it was left stopped
+      (<a href="https://github.com/qoretechnologies/qore/issues/7987">issue 7987</a>).
     - A read of the child's output with a timeout (@ref Qore::Process::Process::readStdout() "readStdout()",
       @ref Qore::Process::Process::readStderr() "readStderr()" and their binary variants) returns as soon as the
       output has ended (the child closed it or exited, or the output is redirected to a file); previously it waited

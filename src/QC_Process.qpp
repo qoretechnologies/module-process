@@ -1563,10 +1563,15 @@ static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     the process or one of its descendants) is stopped as soon as it is found, so that the tree can neither grow nor
     lose a process while it is collected; then the descendants and the process are killed with \c SIGKILL.  The
     processes of the process group of a process started by this object (which is its own process group leader) are
-    killed as well, so that a descendant whose parent has ended is not left running.  The method returns when the
-    descendants have ended.  On Linux, a descendant is signaled through a process descriptor (\c pidfd_open()), so
-    that a PID that is reused by an unrelated process is never signaled.  On other platforms, only the process and
-    its process group are killed.
+    killed as well, so that a descendant whose parent has ended is not left running.  A descendant whose parent
+    ends after the descendant has been stopped, and which the system gives to a process outside the tree, is no
+    longer a descendant: it is continued (\c SIGCONT) instead of killed, so that no process is left stopped; one that
+    is given to the process or to another descendant (a subreaper on Linux) is killed.  The method returns when the
+    descendants that were killed have ended.  On Linux, a descendant is signaled through a process descriptor
+    (\c pidfd_open()), so that a PID that is reused by an unrelated process is never signaled, and its end is waited
+    for through it; a descendant for which no descriptor can be opened (ex: on a kernel before Linux 5.3) is
+    signaled by its PID, which is checked against its start time, and the method does not wait for its end.  On
+    other platforms, only the process and its process group are killed.
 
     Once the end of the process has been collected (it has been reaped), the method returns
     @ref Qore::True "True" without sending a signal: its PID, and the processes found under it, may belong to other

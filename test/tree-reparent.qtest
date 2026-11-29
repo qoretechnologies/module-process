@@ -137,9 +137,32 @@ class TreeReparentTest inherits QUnit::Test {
             assertNeq(ppid, info.ppid, "G has another parent");
         } else {
             # G was killed with the tree (also when P ended after G was stopped and G was given to the process, a
-            # subreaper and a member of the tree); its new parent may not have reaped it yet
+            # subreaper and a member of the tree); on Linux, terminateTree() waits for the end of a descendant
+            # through its process descriptor only, so without one (the fixture's pid mode, or a kernel without
+            # pidfd_open()), G may still be exiting (state R) when it returns: its end is waited for here, with a
+            # descriptor of its own (the fixture fails only the first pidfd_open() for G); a G that was continued
+            # instead runs for 1000 seconds, and the wait fails
+            if (state != "" && state !~ /^Z/) {
+                *bool ended = TreeReparentTest::waitForEnd(gpid);
+                assertTrue(ended ?? True, sprintf("G (PID %d) ends (state: %y)", gpid, state));
+                info = TreeReparentTest::getInfo(gpid);
+                state = info.state ?? "";
+            }
+            # its new parent may not have reaped it yet
             assertTrue(state == "" || state =~ /^Z/, sprintf("G (PID %d) has ended (state: %y)", gpid, state));
         }
+    }
+
+    #! waits up to Bound for the end of a process that is not a child; returns nothing if it no longer exists
+    static *bool waitForEnd(int pid) {
+        *Process g;
+        try {
+            g = new Process(pid);
+        } catch (hash<ExceptionInfo> ex) {
+            # it ended meanwhile
+            return;
+        }
+        return g.wait(Bound);
     }
 
     #! returns the information of the process, or nothing if it does not exist
