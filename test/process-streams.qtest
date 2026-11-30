@@ -148,6 +148,7 @@ public class ProcessStreamsTest inherits QUnit::Test {
         addTestCase("opts.stdin with InputStream, Qore subclass, early exit, exception, and File", \optsStdinTest());
         addTestCase("opts.stdin idle blocking streams do not hang wait() or destructor (H1)", \optsStdinBlockingShutdownTest());
         addTestCase("opts.stdin + opts.stdout concurrent exceptions (M1)", \concurrentStreamExceptionsTest());
+        addTestCase("concurrent short-lived opts.stdin processes never leak THREAD-CANCELLED (M1-new)", \concurrentShortLivedOptsStdinTest());
         addTestCase("opts.stdin runs Qore InputStream under caller sandbox", \optsStdinSandboxTest());
         addTestCase("restricted Program without EXTERNAL_PROCESS cannot obtain streams", \restrictedProgramTest());
         addTestCase("negative tests and mutual exclusion rules", \negativeAndMutualExclusionTest());
@@ -796,6 +797,89 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
         assertTrue(exists ex, "concurrent stdin/stdout stream exceptions are rethrown by wait()");
         assertTrue(ex.err == "TEST-INPUT-STREAM-ERROR" || ex.err == "TEST-OUTPUT-STREAM-ERROR",
             sprintf("expected one of the stream exceptions, got %y", ex.err));
+    }
+
+    concurrentShortLivedOptsStdinTest() {
+        # Stress the TID reuse window: many concurrent short-lived processes whose InputStream stdin hits EOF
+        # right as the child exits, running alongside sibling Process + OutputStream workers, must never deliver
+        # a stale THREAD-CANCELLED to an unrelated thread.
+        int numWorkers = 6;
+        int itersPerWorker = 25;
+        Queue results();
+
+        for (int w = 0; w < numWorkers; ++w) {
+            int workerId = w;
+            background sub () {
+                try {
+                    for (int i = 0; i < itersPerWorker; ++i) {
+                        string payload = sprintf("w%d-i%d\n", workerId, i);
+                        StringInputStream sis(payload);
+                        StringOutputStream sos();
+                        Process p("cat", NOTHING, {"stdin": sis, "stdout": sos});
+                        assertTrue(p.wait(5000));
+                        if (p.exitCode() != 0) {
+                            results.push(sprintf("worker %d iter %d: exitCode=%d", workerId, i, p.exitCode()));
+                            return;
+                        }
+                        if (sos.getData() != payload) {
+                            results.push(sprintf("worker %d iter %d: mismatch got=%y exp=%y",
+                                workerId, i, sos.getData(), payload));
+                            return;
+                        }
+                    }
+                    results.push("OK");
+                } catch (hash<ExceptionInfo> ex) {
+                    results.push(sprintf("worker %d threw %s: %s", workerId, ex.err, ex.desc));
+                }
+            }();
+        }
+
+        for (int w = 0; w < numWorkers; ++w) {
+            assertEq("OK", results.get(), sprintf("concurrent worker %d completed without spurious cancellation", w));
+        }
+
+        # Intermittent pollable ProcessInputStream chained into opts.stdin: pauses between writes must not
+        # close downstream stdin early before upstream actually reaches EOF (L-c).
+        {
+            Process upstream("sh", ("-c", "printf 'PART1:'; read dummy; printf 'PART2'"), {"stream": True});
+            on_exit {
+                if (upstream.running()) {
+                    upstream.terminate();
+                }
+                upstream.wait();
+            }
+            ProcessOutputStream upIn = upstream.getStdinStream();
+            ProcessInputStream upOut = upstream.getStdoutStream();
+
+            Process downstream("cat", NOTHING, {"stdin": upOut, "stdout_stream": True});
+            on_exit {
+                if (downstream.running()) {
+                    downstream.terminate();
+                }
+                downstream.wait();
+            }
+            ProcessInputStream downOut = downstream.getStdoutStream();
+
+            # Read PART1: through downstream, confirming upstream is paused waiting on dummy
+            binary part1 = binary();
+            while (part1.size() < 6) {
+                *binary c = downOut.read(6 - part1.size());
+                assertTrue(exists c);
+                part1 += c;
+            }
+            assertEq(binary("PART1:"), part1);
+
+            # Release upstream to write PART2 and exit (EOF)
+            upIn.write(binary("go\n"));
+            upIn.close();
+
+            binary part2 = readAllStream(downOut);
+            assertEq(binary("PART2"), part2, "chained pollable stream delivered both parts across pause");
+            assertTrue(downstream.wait(5000));
+            assertEq(0, downstream.exitCode());
+            assertTrue(upstream.wait(5000));
+            assertEq(0, upstream.exitCode());
+        }
     }
 
     optsStdinSandboxTest() {

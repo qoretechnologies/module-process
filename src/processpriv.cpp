@@ -1586,11 +1586,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         stdin_unregistered = true;
                         return;
                     }
-                    ON_BLOCK_EXIT([this, registered]() {
-                        {
-                            std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
-                            m_stdin_feeder_tid = -1;
-                        }
+                    ON_BLOCK_EXIT([registered]() {
                         if (registered) {
                             q_deregister_foreign_thread();
                         }
@@ -1609,7 +1605,15 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         QoreSandboxCaptureHelper sch(*m_sandbox);
                         m_in_buf.reassignThread();
                         ON_BLOCK_EXIT([this]() {
-                            // Clear any stop-induced cancel flag so unassignThread() completes cleanly.
+                            // First cleanup step: clear m_stdin_feeder_tid under m_stdin_feeder_mtx so no
+                            // concurrent stopStdinFeeder() can call qore_cancel_thread() on this TID after
+                            // we finish or deregister (preventing stale-TID cancellation on a reused TID).
+                            {
+                                std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+                                m_stdin_feeder_tid = -1;
+                            }
+                            // Clear any stop-induced cancel flag that arrived before m_stdin_feeder_tid was
+                            // cleared, so unassignThread() and teardown complete cleanly.
                             if (m_stdin_stop.load(std::memory_order_acquire)) {
                                 qore_clear_thread_cancel();
                             }
@@ -1693,8 +1697,29 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                         break;
                                     }
                                     if (n <= 0) {
-                                        // poll() reported readiness/HUP and readNonBlock() returned 0 => EOF
-                                        break;
+                                        // Re-check sfd with a zero-timeout poll before concluding EOF: a stream whose
+                                        // readNonBlock() consumed raw kernel bytes and returned 0 for would-block
+                                        // (e.g. a TLS-backed stream awaiting the rest of a record) will no longer be
+                                        // readable, so continue polling; at true EOF (POLLHUP, regular file, or TCP
+                                        // FIN) sfd remains immediately ready.
+                                        struct pollfd check_pfd = {sfd, POLLIN, 0};
+                                        int crc;
+                                        while ((crc = ::poll(&check_pfd, 1, 0)) < 0 && errno == EINTR) {
+                                        }
+                                        if (crc < 0) {
+                                            ExceptionSink pxs;
+                                            pxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                                "error polling stdin InputStream");
+                                            bg_xsink.take(pxs);
+                                            break;
+                                        }
+                                        if (crc == 0) {
+                                            continue;
+                                        }
+                                        if (check_pfd.revents & (POLLHUP | POLLIN | POLLERR | POLLNVAL)) {
+                                            break;
+                                        }
+                                        continue;
                                     }
                                 }
                             } else {
@@ -2107,20 +2132,20 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
 }
 
 void ProcessPriv::stopStdinFeeder() {
-    int tid_to_cancel = -1;
     {
+        // Hold m_stdin_feeder_mtx across qore_cancel_thread() so the feeder cannot clear its TID and
+        // deregister (allowing TID reuse) between reading m_stdin_feeder_tid and delivering the cancel.
         std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
         m_stdin_stop.store(true, std::memory_order_release);
-        tid_to_cancel = m_stdin_feeder_tid;
+        if (m_stdin_feeder_tid >= 0) {
+            qore_cancel_thread(m_stdin_feeder_tid, "process stdin feeder stopped");
+        }
     }
     int wake_fd = m_stdin_stop_pipe[1];
     if (wake_fd != -1) {
         char b = 1;
         ssize_t ignored = ::write(wake_fd, &b, 1);
         (void)ignored;
-    }
-    if (tid_to_cancel >= 0) {
-        qore_cancel_thread(tid_to_cancel, "process stdin feeder stopped");
     }
 }
 
