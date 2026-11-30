@@ -1,0 +1,883 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%requires Util
+%requires process
+
+%exec-class ProcessStreamsTest
+
+#! Custom Qore InputStream that yields chunks and tracks reads
+class ChunkedInputStream inherits InputStream {
+    private {
+        list<binary> chunks;
+        int idx = 0;
+        int pos = 0;
+    }
+
+    constructor(list<binary> chunks) {
+        self.chunks = chunks;
+    }
+
+    *binary read(int limit) {
+        while (idx < chunks.size()) {
+            binary cur = chunks[idx];
+            int avail = cur.size() - pos;
+            if (avail <= 0) {
+                ++idx;
+                pos = 0;
+                continue;
+            }
+            int take = avail < limit ? avail : limit;
+            binary rv = cur.substr(pos, take);
+            pos += take;
+            if (pos >= cur.size()) {
+                ++idx;
+                pos = 0;
+            }
+            return rv;
+        }
+        return NOTHING;
+    }
+
+    int peek() {
+        while (idx < chunks.size()) {
+            binary cur = chunks[idx];
+            if (pos < cur.size()) {
+                return cur[pos];
+            }
+            ++idx;
+            pos = 0;
+        }
+        return -1;
+    }
+}
+
+#! Custom Qore InputStream that throws after yielding one chunk
+class ThrowingInputStream inherits InputStream {
+    private {
+        bool sent = False;
+    }
+
+    *binary read(int limit) {
+        if (!sent) {
+            sent = True;
+            return binary("first\n");
+        }
+        throw "TEST-INPUT-STREAM-ERROR", "simulated input stream failure";
+    }
+
+    int peek() {
+        return sent ? -1 : ord("f");
+    }
+}
+
+#! Custom Qore InputStream that touches a file path (for sandbox testing on the feeder thread)
+class SandboxCheckInputStream inherits InputStream {
+    private {
+        string path;
+        bool done = False;
+    }
+
+    constructor(string path) {
+        self.path = path;
+    }
+
+    *binary read(int limit) {
+        if (done) {
+            return NOTHING;
+        }
+        done = True;
+        File f();
+        f.open2(path, O_RDONLY);
+        return f.readBinary(-1);
+    }
+
+    int peek() {
+        return -1;
+    }
+}
+
+public class ProcessStreamsTest inherits QUnit::Test {
+    public {
+        #! Timeout of one hour for waits that must end via data, EOF, or cancellation
+        const LongMs = 3600000;
+    }
+
+    constructor() : Test("ProcessStreams", "1.0", \ARGV) {
+        addTestCase("basic stdout/stderr/stdin streaming with StreamReader and StreamWriter", \basicStreamingTest());
+        addTestCase("stdout and stderr independent streams", \separateStdoutStderrTest());
+        addTestCase("binary data with embedded NULs and all byte values", \binaryDataTest());
+        addTestCase("large multi-MB bidirectional streaming with backpressure", \largeOutputTest());
+        addTestCase("exited child returns remaining bytes then EOF", \exitedChildRemainingBytesTest());
+        addTestCase("process exit mid-read drains remaining bytes then EOF", \processExitMidReadTest());
+        addTestCase("independent stream lifetime after Process destruction", \independentLifetimeTest());
+        addTestCase("peek and read interaction", \peekTest());
+        addTestCase("non-blocking and timed stream reads and writes", \nonBlockingAndTimeoutTest());
+        addTestCase("thread affinity and unassignThread/reassignThread", \threadAffinityTest());
+        addTestCase("interruptible I/O cancellation on read, readWithTimeout, and write", \cancellationTest());
+        addTestCase("SandboxManager::requestInterrupt interrupts blocked stream I/O", \sandboxInterruptTest());
+        addTestCase("opts.stdin with InputStream, Qore subclass, early exit, exception, and File", \optsStdinTest());
+        addTestCase("opts.stdin runs Qore InputStream under caller sandbox", \optsStdinSandboxTest());
+        addTestCase("restricted Program without EXTERNAL_PROCESS cannot obtain streams", \restrictedProgramTest());
+        addTestCase("negative tests and mutual exclusion rules", \negativeAndMutualExclusionTest());
+        set_return_value(main());
+    }
+
+    private static binary readAllStream(InputStream is, int chunkSize = 4096) {
+        binary out = binary();
+        while (*binary b = is.read(chunkSize)) {
+            out += b;
+        }
+        return out;
+    }
+
+    private static string cancelBlocked(code setup, code call) {
+        Queue started();
+        Queue done();
+        int tid = background sub () {
+            try {
+                setup();
+                started.push(True);
+                call();
+                done.push("NONE");
+            } catch (hash<ExceptionInfo> ex) {
+                started.push(False);
+                done.push(ex.err);
+            }
+        }();
+        if (!started.get()) {
+            return done.get();
+        }
+        cancel_thread(tid, "process stream cancel test");
+        return done.get();
+    }
+
+    basicStreamingTest() {
+        # stream: True enables stdin, stdout, and stderr streams
+        Process p("sh", ("-c", "cat"), {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+        ProcessInputStream serr = p.getStderrStream();
+
+        StreamWriter sw(sin);
+        sw.write("alpha\n");
+        sw.write("beta\n");
+        sw.write("gamma\n");
+        sin.close();
+
+        StreamReader sr(sout);
+        assertEq("alpha", sr.readLine());
+        assertEq("beta", sr.readLine());
+        assertEq("gamma", sr.readLine());
+        assertEq(NOTHING, sr.readLine());
+        assertEq(NOTHING, sout.read(64));
+        assertEq(-1, sout.peek());
+
+        assertEq(NOTHING, serr.read(64));
+        assertEq(-1, serr.peek());
+
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+    }
+
+    separateStdoutStderrTest() {
+        Process p("sh", ("-c", "printf 'out-line-1\\nout-line-2\\n'; printf 'err-line-1\\n' >&2"),
+            {"stdout_stream": True, "stderr_stream": True});
+        ProcessInputStream sout = p.getStdoutStream();
+        ProcessInputStream serr = p.getStderrStream();
+
+        StreamReader srOut(sout);
+        StreamReader srErr(serr);
+        assertEq("out-line-1", srOut.readLine());
+        assertEq("out-line-2", srOut.readLine());
+        assertEq(NOTHING, srOut.readLine());
+        assertEq("err-line-1", srErr.readLine());
+        assertEq(NOTHING, srErr.readLine());
+
+        # stdin was not set to stream mode, so getStdinStream() must fail
+        assertThrows("PROCESS-STREAM-ERROR", \p.getStdinStream());
+
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+
+        # stream: True with stdout redirected to an OutputStream enables stdin/stderr streams while pushing stdout
+        StringOutputStream pushedOut();
+        Process p2("sh", ("-c", "cat; printf 'err-part' >&2"), {"stream": True, "stdout": pushedOut});
+        assertThrows("PROCESS-STREAM-ERROR", \p2.getStdoutStream());
+        ProcessOutputStream sin2 = p2.getStdinStream();
+        ProcessInputStream serr2 = p2.getStderrStream();
+        sin2.write(binary("pushed-stdout"));
+        sin2.close();
+        assertEq(binary("err-part"), readAllStream(serr2));
+        assertTrue(p2.wait());
+        assertEq("pushed-stdout", pushedOut.getData());
+    }
+
+    binaryDataTest() {
+        # Build binary payload containing every byte 0x00..0xFF repeated 16 times (4096 bytes)
+        binary payload = binary();
+        for (int r = 0; r < 16; ++r) {
+            for (int b = 0; b < 256; ++b) {
+                payload += chr(b, "binary");
+            }
+        }
+        assertEq(4096, payload.size());
+
+        Process p("cat", NOTHING, {"stdin_stream": True, "stdout_stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+
+        sin.write(payload);
+        sin.close();
+
+        binary received = readAllStream(sout, 513);
+        assertEq(payload, received, "all 256 byte values including NUL round-tripped identically");
+
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+    }
+
+    largeOutputTest() {
+        # Transfer 4 MiB through cat concurrently: far exceeds the 64 KiB OS pipe buffer,
+        # exercising real kernel pipe backpressure without unbounded in-memory queuing.
+        binary block = binary(strmul("0123456789abcdef", 256)); # 4096 bytes
+        int numBlocks = 1024; # 4 MiB total
+        int expectedSize = block.size() * numBlocks;
+
+        Process p("cat", NOTHING, {"stdin_stream": True, "stdout_stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+
+        # Hand stdin stream to a background writer thread
+        sin.unassignThread();
+        Queue writeDone();
+        background sub () {
+            try {
+                sin.reassignThread();
+                for (int i = 0; i < numBlocks; ++i) {
+                    sin.write(block);
+                }
+                sin.close();
+                writeDone.push("OK");
+            } catch (hash<ExceptionInfo> ex) {
+                writeDone.push(sprintf("%s: %s", ex.err, ex.desc));
+            }
+        }();
+
+        binary received = binary();
+        while (*binary chunk = sout.read(16384)) {
+            received += chunk;
+        }
+
+        assertEq("OK", writeDone.get(), "background writer finished cleanly");
+        assertEq(expectedSize, received.size(), "received all 4 MiB from stdout stream");
+        assertEq(binary(strmul(strmul("0123456789abcdef", 256), numBlocks)), received,
+            "no byte corruption in 4 MiB stream");
+        assertEq(NOTHING, sout.read(1024));
+
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+    }
+
+    exitedChildRemainingBytesTest() {
+        # Child writes data and exits immediately; caller waits for exit BEFORE calling getStdoutStream().
+        # The OS pipe still holds all kernel-buffered bytes, so the stream must return them all and then EOF.
+        string expected = strmul("exited-child-payload\n", 100);
+        Process p("sh", ("-c", "i=0; while [ $i -lt 100 ]; do printf 'exited-child-payload\\n'; i=$((i+1)); done"),
+            {"stdout_stream": True, "stderr_stream": True});
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+
+        ProcessInputStream sout = p.getStdoutStream();
+        binary got = readAllStream(sout, 128);
+        assertEq(binary(expected), got, "exited child stdout stream returns all remaining bytes");
+        assertEq(NOTHING, sout.read(64), "EOF after draining exited child stdout");
+        assertEq(-1, sout.peek(), "peek() returns -1 at EOF");
+
+        ProcessInputStream serr = p.getStderrStream();
+        assertEq(NOTHING, serr.read(64), "empty exited child stderr returns EOF");
+    }
+
+    processExitMidReadTest() {
+        # Child writes part 1, waits for a byte on stdin, writes part 2, and exits with status 7.
+        # Reader reads part 1, releases child, then reads until EOF as the child exits mid-read.
+        Process p("sh", ("-c", "printf 'PART1:'; read dummy; printf 'PART2'; exit 7"),
+            {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+
+        # Read part 1 (blocking until child emits it)
+        binary buf = binary();
+        while (buf.size() < 6) {
+            *binary chunk = sout.read(6 - buf.size());
+            assertTrue(exists chunk, "received part 1 chunk");
+            buf += chunk;
+        }
+        assertEq(binary("PART1:"), buf);
+
+        # Tell child to emit part 2 and exit immediately
+        sin.write(binary("go\n"));
+        sin.close();
+
+        # Drain until EOF as child exits mid-read
+        binary rest = readAllStream(sout, 3);
+        assertEq(binary("PART2"), rest, "received all bytes before child exited mid-read");
+        assertEq(NOTHING, sout.read(16), "EOF after child exit");
+
+        assertTrue(p.wait());
+        assertEq(7, p.exitCode());
+    }
+
+    independentLifetimeTest() {
+        # Destroying Process after retrieving streams must NOT invalidate the streams or cause UAF.
+        ProcessInputStream sout;
+        {
+            Process p("sh", ("-c", "printf 'survives-process-delete'"), {"stdout_stream": True});
+            sout = p.getStdoutStream();
+            assertTrue(p.wait());
+            # p is destroyed at end of scope while sout is still held
+        }
+        binary data = readAllStream(sout, 8);
+        assertEq(binary("survives-process-delete"), data, "stream still drains after Process is destroyed");
+        assertEq(NOTHING, sout.read(16));
+
+        # Writing to ProcessOutputStream after child has already exited raises PROCESS-STREAM-ERROR (no SIGPIPE crash)
+        ProcessOutputStream sin;
+        {
+            Process p("sh", ("-c", "exit 0"), {"stdin_stream": True});
+            sin = p.getStdinStream();
+            assertTrue(p.wait());
+        }
+        assertThrows("PROCESS-STREAM-ERROR", \sin.write(), binary("after-exit"));
+        sin.close();
+    }
+
+    peekTest() {
+        Process p("sh", ("-c", "printf 'XYZ'"), {"stdout_stream": True});
+        ProcessInputStream sout = p.getStdoutStream();
+
+        assertEq(ord("X"), sout.peek(), "first peek returns 'X'");
+        assertEq(ord("X"), sout.peek(), "repeated peek returns same byte 'X'");
+        assertEq(binary("X"), sout.read(1), "read(1) returns peeked byte");
+        assertEq(ord("Y"), sout.peek(), "peek returns 'Y'");
+        # readWithTimeout after peek must return peeked byte immediately even with 0 timeout
+        *binary b = sout.readWithTimeout(10, 0);
+        assertTrue(exists b);
+        assertEq(ord("Y"), b[0]);
+        binary tail = b.substr(1) + readAllStream(sout, 10);
+        assertEq(binary("Z"), tail);
+        assertEq(-1, sout.peek(), "peek at EOF returns -1");
+        assertEq(NOTHING, sout.read(10));
+
+        assertTrue(p.wait());
+    }
+
+    nonBlockingAndTimeoutTest() {
+        # Child prints 1 ready byte, then blocks reading stdin until EOF
+        Process p("sh", ("-c", "printf 'R'; cat"), {"stream": True});
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+            }
+            p.wait();
+        }
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+
+        assertTrue(sout.supportsNonBlockingIo(), "ProcessInputStream supports non-blocking I/O");
+        assertTrue(sout.isIoThreadSafe(), "ProcessInputStream is I/O-thread-safe");
+        assertGe(0, sout.getPollableDescriptor(), "ProcessInputStream has valid pollable fd");
+
+        assertTrue(sin.supportsNonBlockingIo(), "ProcessOutputStream supports non-blocking I/O");
+        assertTrue(sin.isIoThreadSafe(), "ProcessOutputStream is I/O-thread-safe");
+        assertGe(0, sin.getPollableDescriptor(), "ProcessOutputStream has valid pollable fd");
+
+        # Wait deterministically for child to start and emit 'R'
+        assertEq(binary("R"), sout.read(1));
+
+        # Now pipe is idle: readNonBlock must return NOTHING immediately without blocking
+        assertEq(NOTHING, sout.readNonBlock(64), "readNonBlock returns NOTHING when idle");
+        # readWithTimeout(64, 0) also returns NOTHING immediately
+        assertEq(NOTHING, sout.readWithTimeout(64, 0), "readWithTimeout(0) returns NOTHING when idle");
+        # readWithTimeout(64, 30) times out cleanly
+        assertEq(NOTHING, sout.readWithTimeout(64, 30), "readWithTimeout(30) returns NOTHING on timeout");
+
+        # Write to stdin stream and read via readWithTimeout
+        sin.write(binary("hello-nb"));
+        binary got = binary();
+        while (got.size() < 8) {
+            *binary chunk = sout.readWithTimeout(8 - got.size(), LongMs);
+            assertTrue(exists chunk, "readWithTimeout receives echoed bytes");
+            got += chunk;
+        }
+        assertEq(binary("hello-nb"), got);
+
+        sin.close();
+        assertEq(-1, sin.getPollableDescriptor(), "closed ProcessOutputStream has fd -1");
+        assertEq(NOTHING, sout.readWithTimeout(64, LongMs), "EOF returns NOTHING");
+        assertTrue(p.wait());
+        assertEq(0, p.exitCode());
+
+        # Verify write on a closed reader raises PROCESS-STREAM-ERROR cleanly (no SIGPIPE crash)
+        Process p2("sh", ("-c", "exit 0"), {"stdin_stream": True});
+        ProcessOutputStream sin2 = p2.getStdinStream();
+        assertTrue(p2.wait());
+        assertThrows("PROCESS-STREAM-ERROR", \sin2.write(), binary("x"));
+        sin2.close();
+    }
+
+    threadAffinityTest() {
+        Process p("cat", NOTHING, {"stdin_stream": True, "stdout_stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+
+        # Accessing from another thread without unassignThread() must throw STREAM-THREAD-ERROR
+        Queue errQ();
+        background sub () {
+            try {
+                sout.read(10);
+                errQ.push("NONE");
+            } catch (hash<ExceptionInfo> ex) {
+                errQ.push(ex.err);
+            }
+        }();
+        assertEq("STREAM-THREAD-ERROR", errQ.get(), "ProcessInputStream enforces thread affinity");
+
+        Queue errQ2();
+        background sub () {
+            try {
+                sin.write(binary("x"));
+                errQ2.push("NONE");
+            } catch (hash<ExceptionInfo> ex) {
+                errQ2.push(ex.err);
+            }
+        }();
+        assertEq("STREAM-THREAD-ERROR", errQ2.get(), "ProcessOutputStream enforces thread affinity");
+
+        # Proper handoff with unassignThread() / reassignThread() works
+        sin.unassignThread();
+        Queue okQ();
+        background sub () {
+            try {
+                sin.reassignThread();
+                sin.write(binary("cross-thread"));
+                sin.close();
+                okQ.push("OK");
+            } catch (hash<ExceptionInfo> ex) {
+                okQ.push(ex.err);
+            }
+        }();
+        assertEq("OK", okQ.get());
+        assertEq(binary("cross-thread"), readAllStream(sout));
+        assertTrue(p.wait());
+    }
+
+    cancellationTest() {
+        # 1. Cancel blocked ProcessInputStream::read()
+        {
+            Process p("sh", ("-c", "printf 'R'; exec cat"), {"stream": True});
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                }
+                p.wait();
+            }
+            ProcessOutputStream sin = p.getStdinStream();
+            ProcessInputStream sout = p.getStdoutStream();
+            assertEq(binary("R"), sout.read(1));
+
+            sout.unassignThread();
+            assertEq("THREAD-CANCELLED", cancelBlocked(sub () {
+                sout.reassignThread();
+            }, sub () {
+                sout.read(4096);
+            }), "ProcessInputStream::read() is cancelled immediately");
+            sin.close();
+        }
+
+        # 2. Cancel blocked ProcessInputStream::readWithTimeout()
+        {
+            Process p("sh", ("-c", "printf 'R'; exec cat"), {"stream": True});
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                }
+                p.wait();
+            }
+            ProcessOutputStream sin = p.getStdinStream();
+            ProcessInputStream sout = p.getStdoutStream();
+            assertEq(binary("R"), sout.read(1));
+
+            sout.unassignThread();
+            assertEq("THREAD-CANCELLED", cancelBlocked(sub () {
+                sout.reassignThread();
+            }, sub () {
+                sout.readWithTimeout(4096, LongMs);
+            }), "ProcessInputStream::readWithTimeout() is cancelled immediately");
+            sin.close();
+        }
+
+        # 3. Cancel blocked ProcessOutputStream::write() when child does not read stdin
+        {
+            # Child writes 'R' on stdout and then sleeps without reading stdin
+            Process p("sh", ("-c", "printf 'R'; exec sleep 3600"), {"stream": True});
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                }
+                p.wait();
+            }
+            ProcessOutputStream sin = p.getStdinStream();
+            ProcessInputStream sout = p.getStdoutStream();
+            assertEq(binary("R"), sout.read(1));
+
+            # Writing 2 MiB far exceeds the OS pipe buffer so sin.write() blocks waiting for POLLOUT
+            # and must end immediately when cancelled.
+            binary bigChunk = binary(strmul("Z", 2 * 1024 * 1024));
+
+            sin.unassignThread();
+            assertEq("THREAD-CANCELLED", cancelBlocked(sub () {
+                sin.reassignThread();
+            }, sub () {
+                sin.write(bigChunk);
+            }), "ProcessOutputStream::write() is cancelled immediately when pipe is full");
+        }
+    }
+
+    sandboxInterruptTest() {
+        SandboxManager sm();
+        Program prog(PO_NO_CHILD_PO_RESTRICTIONS);
+        prog.setSandboxManager(sm);
+        prog.parse("%modern
+%requires process
+string sub blocked_read(ProcessInputStream is, Queue ready) {
+    is.reassignThread();
+    ready.push(True);
+    try {
+        is.read(4096);
+        return 'NONE';
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+", "sandbox-interrupt-test");
+
+        Process p("sh", ("-c", "printf 'R'; exec cat"), {"stream": True});
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+            }
+            p.wait();
+        }
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream sout = p.getStdoutStream();
+        assertEq(binary("R"), sout.read(1));
+
+        sout.unassignThread();
+        Queue ready();
+        Queue done();
+        background sub () {
+            done.push(prog.callFunction("blocked_read", sout, ready));
+        }();
+        assertTrue(ready.get());
+        sm.requestInterrupt();
+        assertEq("PROGRAM-INTERRUPTED", done.get(), "SandboxManager::requestInterrupt() wakes ProcessInputStream::read()");
+        sin.close();
+    }
+
+    optsStdinTest() {
+        # 1. StringInputStream -> cat -> stdout_stream
+        {
+            StringInputStream sis("hello from StringInputStream\nline 2\n");
+            Process p("cat", NOTHING, {"stdin": sis, "stdout_stream": True});
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode());
+            assertEq(binary("hello from StringInputStream\nline 2\n"), out);
+            # Stream was reassigned back to caller thread after wait()
+            assertEq(NOTHING, sis.read(10));
+        }
+
+        # 2. BinaryInputStream with embedded NULs and large payload (512 KiB)
+        {
+            binary payload = binary();
+            binary unit = <000102030405060708090a0b0c0d0e0f>;
+            for (int i = 0; i < 32768; ++i) {
+                payload += unit;
+            }
+            BinaryInputStream bis(payload);
+            Process p("cat", NOTHING, {"stdin": bis, "stdout_stream": True});
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout, 16384);
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode());
+            assertEq(payload, out, "512 KiB binary payload via opts.stdin round-tripped cleanly");
+        }
+
+        # 3. Qore-language InputStream subclass passed inline (caller drops reference)
+        {
+            Process p("cat", NOTHING, {
+                "stdin": new ChunkedInputStream((binary("chunk-1-"), binary("chunk-2-"), binary("chunk-3"))),
+                "stdout_stream": True,
+            });
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode());
+            assertEq(binary("chunk-1-chunk-2-chunk-3"), out, "inline Qore InputStream stayed alive and delivered all chunks");
+        }
+
+        # 4. Child exits early before consuming all of opts.stdin -> feeder stops cleanly without error
+        {
+            binary big = binary(strmul("A", 512 * 1024));
+            BinaryInputStream bis(big);
+            Process p("sh", ("-c", "head -c 10"), {"stdin": bis, "stdout_stream": True});
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode());
+            assertEq(binary("AAAAAAAAAA"), out, "early-exiting child cleanly stops opts.stdin feeder");
+        }
+
+        # 5. Exception thrown by opts.stdin InputStream is rethrown in Process::wait()
+        {
+            Process p("cat", NOTHING, {
+                "stdin": new ThrowingInputStream(),
+                "stdout_stream": True,
+            });
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertEq(binary("first\n"), out);
+            assertThrows("TEST-INPUT-STREAM-ERROR", \p.wait());
+        }
+
+        # 6. opts.stdin with a File object (caller retains ownership and File stays open)
+        {
+            string tmp = tmp_location() + DirSep + "process-stdin-file-" + getpid() + "-" + get_random_string(8) + ".txt";
+            on_exit unlink(tmp);
+            {
+                File wf();
+                wf.open2(tmp, O_CREAT | O_WRONLY | O_TRUNC);
+                wf.write("from-file-stdin\n");
+            }
+            File rf();
+            rf.open2(tmp, O_RDONLY);
+            Process p("cat", NOTHING, {"stdin": rf, "stdout_stream": True});
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertTrue(p.wait());
+            assertEq(0, p.exitCode());
+            assertEq(binary("from-file-stdin\n"), out);
+            assertTrue(rf.isOpen(), "caller File passed to opts.stdin remains open");
+        }
+    }
+
+    optsStdinSandboxTest() {
+        string deniedDir = tmp_location() + DirSep + "process-stdin-sandbox-" + getpid() + "-" + get_random_string(8);
+        string deniedFile = deniedDir + DirSep + "secret.txt";
+        mkdir(deniedDir, 0700);
+        {
+            File f();
+            f.open2(deniedFile, O_CREAT | O_WRONLY | O_TRUNC);
+            f.write("secret");
+        }
+        on_exit {
+            unlink(deniedFile);
+            rmdir(deniedDir);
+        }
+
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(True);
+        sm.addFilesystemDeniedPath(deniedDir);
+
+        Program prog(PO_NO_CHILD_PO_RESTRICTIONS);
+        prog.setSandboxManager(sm);
+        prog.parse("%modern
+%requires process
+sub run(InputStream is) {
+    Process p('cat', NOTHING, {'stdin': is, 'stdout_stream': True});
+    ProcessInputStream sout = p.getStdoutStream();
+    while (sout.read(1024)) {
+    }
+    p.wait();
+}
+", "sandbox-stdin-test");
+
+        SandboxCheckInputStream is(deniedFile);
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \prog.callFunction(), ("run", is));
+    }
+
+    restrictedProgramTest() {
+        # Restricted code without EXTERNAL_PROCESS cannot reference Process, ProcessInputStream,
+        # ProcessOutputStream, or obtain streams from Process
+        {
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            assertThrows("PARSE-EXCEPTION", \p.parse(), (
+                "%requires process\nProcess proc('true', NOTHING, {'stream': True}); proc.getStdoutStream();",
+                "no-ext-proc-1"));
+        }
+        {
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            assertThrows("PARSE-EXCEPTION", \p.parse(), (
+                "%requires process\nsub f(ProcessInputStream is) { is.read(10); }",
+                "no-ext-proc-2"));
+        }
+        {
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            assertThrows("PARSE-EXCEPTION", \p.parse(), (
+                "%requires process\nsub f(ProcessOutputStream os) { os.write(<01>); }",
+                "no-ext-proc-3"));
+        }
+        {
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            assertThrows("ILLEGAL-CLASS-INSTANTIATION", \p.parse(), (
+                "%requires process\nsub f() { new ProcessInputStream(); }",
+                "no-ext-proc-4"));
+        }
+        {
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            assertThrows("ILLEGAL-CLASS-INSTANTIATION", \p.parse(), (
+                "%requires process\nsub f() { new ProcessOutputStream(); }",
+                "no-ext-proc-5"));
+        }
+        {
+            # Even if a Process object is passed as auto into a PO_NO_EXTERNAL_PROCESS program,
+            # calling getStdoutStream() / getStderrStream() / getStdinStream() is blocked at runtime.
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            p.parse("%modern
+auto sub grab_stdout(auto proc) { return proc.getStdoutStream(); }
+auto sub grab_stderr(auto proc) { return proc.getStderrStream(); }
+auto sub grab_stdin(auto proc) { return proc.getStdinStream(); }
+", "no-ext-proc-runtime");
+            Process proc("true", NOTHING, {"stream": True});
+            on_exit proc.wait();
+            assertThrows("INVALID-FUNCTION-ACCESS", \p.callFunction(), ("grab_stdout", proc));
+            assertThrows("INVALID-FUNCTION-ACCESS", \p.callFunction(), ("grab_stderr", proc));
+            assertThrows("INVALID-FUNCTION-ACCESS", \p.callFunction(), ("grab_stdin", proc));
+        }
+
+        # Filesystem sandbox denies starting a streamed Process outside the sandbox root
+        {
+            SandboxManager sm();
+            sm.setFilesystemSandboxRoot(tmp_location());
+            Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+            p.setSandboxManager(sm);
+            p.parse("%modern
+%requires process
+auto sub start() {
+    Process proc('/bin/true', NOTHING, {'stream': True});
+    return proc.getStdoutStream();
+}
+", "sandbox-start-stream");
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), "start");
+        }
+    }
+
+    negativeAndMutualExclusionTest() {
+        # Direct construction of ProcessInputStream / ProcessOutputStream is forbidden
+        assertThrows("PROCESS-STREAM-ERROR", sub () { new ProcessInputStream(); });
+        assertThrows("PROCESS-STREAM-ERROR", sub () { new ProcessOutputStream(); });
+
+        # Default Process (without stream options) rejects get*Stream()
+        {
+            Process p("true");
+            on_exit p.wait();
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdoutStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStderrStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdinStream());
+        }
+
+        # Retrieving the same stream twice throws PROCESS-STREAM-ERROR; queue methods throw PROCESS-STREAM-ERROR
+        {
+            Process p("cat", NOTHING, {"stream": True});
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                }
+                p.wait();
+            }
+            ProcessInputStream sout = p.getStdoutStream();
+            ProcessInputStream serr = p.getStderrStream();
+            ProcessOutputStream sin = p.getStdinStream();
+
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdoutStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStderrStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdinStream());
+
+            assertThrows("PROCESS-STREAM-ERROR", \p.readStdout(), 16);
+            assertThrows("PROCESS-STREAM-ERROR", \p.readStdoutBinary(), 16);
+            assertThrows("PROCESS-STREAM-ERROR", \p.readStderr(), 16);
+            assertThrows("PROCESS-STREAM-ERROR", \p.readStderrBinary(), 16);
+            assertThrows("PROCESS-STREAM-ERROR", \p.write(), "x");
+            assertThrows("PROCESS-STREAM-ERROR", \p.closeStdin());
+
+            # Invalid read limits
+            assertThrows("INPUT-STREAM-ERROR", \sout.read(), 0);
+            assertThrows("INPUT-STREAM-ERROR", \sout.read(), -5);
+            assertThrows("INPUT-STREAM-ERROR", \sout.readNonBlock(), 0);
+            assertThrows("INPUT-STREAM-ERROR", \sout.readWithTimeout(), (0, 10));
+
+            # Closed output stream throws OUTPUT-STREAM-CLOSED-ERROR
+            sin.close();
+            assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \sin.write(), binary("x"));
+            assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \sin.close());
+            assertEq(NOTHING, sout.read(16));
+            assertEq(NOTHING, serr.read(16));
+        }
+
+        # opts.stdin disables write(), closeStdin(), and getStdinStream()
+        {
+            StringInputStream sis("abc");
+            Process p("cat", NOTHING, {"stdin": sis});
+            on_exit p.wait();
+            assertThrows("PROCESS-STREAM-ERROR", \p.write(), "x");
+            assertThrows("PROCESS-STREAM-ERROR", \p.closeStdin());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdinStream());
+        }
+
+        # Conflicting options throw PROCESS-OPTION-ERROR
+        {
+            StringOutputStream sos();
+            assertThrows("PROCESS-OPTION-ERROR", sub () {
+                new Process("true", NOTHING, {"stdout": sos, "stdout_stream": True});
+            });
+            assertThrows("PROCESS-OPTION-ERROR", sub () {
+                new Process("true", NOTHING, {"stderr": sos, "stderr_stream": True});
+            });
+            StringInputStream sis("x");
+            assertThrows("PROCESS-OPTION-ERROR", sub () {
+                new Process("true", NOTHING, {"stdin": sis, "stdin_stream": True});
+            });
+        }
+
+        # If constructor fails after opts.stdin unassigned the stream, the stream is reassigned back to caller
+        {
+            StringInputStream sis("still-usable");
+            assertThrows("PROCESS-OPTION-ERROR", sub () {
+                new Process("true", NOTHING, {"stdin": sis, "stdout": "not-an-output-stream"});
+            });
+            assertEq(binary("still-usable"), sis.read(64),
+                "opts.stdin stream is reassigned to caller thread after constructor option error");
+        }
+
+        # Wrong option types throw PROCESS-OPTION-ERROR
+        assertThrows("PROCESS-OPTION-ERROR", sub () { new Process("true", NOTHING, {"stream": "yes"}); });
+        assertThrows("PROCESS-OPTION-ERROR", sub () { new Process("true", NOTHING, {"stdout_stream": 1}); });
+        assertThrows("PROCESS-OPTION-ERROR", sub () { new Process("true", NOTHING, {"stderr_stream": 1}); });
+        assertThrows("PROCESS-OPTION-ERROR", sub () { new Process("true", NOTHING, {"stdin_stream": 1}); });
+        assertThrows("PROCESS-OPTION-ERROR", sub () { new Process("true", NOTHING, {"stdin": "not-a-stream"}); });
+
+        # Attached-by-PID Process cannot provide streams
+        {
+            Process p(getpid());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdoutStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStderrStream());
+            assertThrows("PROCESS-STREAM-ERROR", \p.getStdinStream());
+        }
+    }
+}

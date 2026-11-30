@@ -1,0 +1,106 @@
+/* -*- mode: c++; indent-tabs-mode: nil -*- */
+/** @file QC_ProcessOutputStream.qpp ProcessOutputStream class definition */
+/*
+    Qore Programming Language process Module
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+#include <qore/Qore.h>
+#include "ProcessStreams.h"
+
+//! An @ref Qore::OutputStream "OutputStream" writing directly to a child process's standard input pipe
+/** This class cannot be instantiated directly; obtain instances from
+    @ref Qore::Process::Process::getStdinStream() "Process::getStdinStream()" on a @ref Process created with
+    the \c stdin_stream or \c stream option.
+
+    Calling @ref close() closes the pipe's write end immediately, signaling EOF to the child process.
+    All blocking waits are interruptible and end immediately when the thread is cancelled or its
+    @ref Qore::Program "Program" is interrupted via
+    @ref Qore::SandboxManager::requestInterrupt() "SandboxManager::requestInterrupt()".
+
+    @par Example:
+    @code{.py}
+%modern
+%requires process
+
+Process p("sort", NOTHING, {"stdin_stream": True, "stdout_stream": True});
+ProcessOutputStream sin = p.getStdinStream();
+StreamWriter sw(sin);
+sw.write("banana\napple\ncherry\n");
+sin.close();
+
+StreamReader sr(p.getStdoutStream());
+string sorted = sr.readString();
+p.wait();
+    @endcode
+
+    @note Like all @ref Qore::StreamBase "StreamBase" subclasses, this stream has single-thread affinity.
+    To use it from another thread, call @ref Qore::StreamBase::unassignThread() "unassignThread()" on the
+    owning thread and @ref Qore::StreamBase::reassignThread() "reassignThread()" on the target thread.
+
+    @see
+    - @ref Qore::Process::Process::getStdinStream() "Process::getStdinStream()"
+    - @ref Qore::Process::ProcessInputStream "ProcessInputStream"
+    - @ref Qore::StreamWriter "StreamWriter"
+
+    @since process 2.2
+ */
+qclass ProcessOutputStream [dom=EXTERNAL_PROCESS; arg=ProcessOutputStream* os; ns=Qore::Process; vparent=OutputStream; flags=final];
+
+//! Cannot be called directly; throws \c PROCESS-STREAM-ERROR
+/** @throw PROCESS-STREAM-ERROR always thrown; obtain instances via @ref Process::getStdinStream()
+ */
+ProcessOutputStream::constructor() {
+    xsink->raiseException("PROCESS-STREAM-ERROR",
+        "ProcessOutputStream cannot be instantiated directly; use Process::getStdinStream()");
+}
+
+//! Copying a ProcessOutputStream is not supported
+/** @throw PROCESS-STREAM-COPY-ERROR always thrown
+ */
+ProcessOutputStream::copy() {
+    xsink->raiseException("PROCESS-STREAM-COPY-ERROR", "ProcessOutputStream objects cannot be copied");
+}
+
+//! Closes the child process's standard input pipe to signal EOF
+/** @throw OUTPUT-STREAM-CLOSED-ERROR the output stream has already been closed
+    @throw PROCESS-STREAM-ERROR an error occurred closing the pipe descriptor
+    @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
+ */
+nothing ProcessOutputStream::close() {
+    os->closeHelper(xsink);
+}
+
+//! Writes bytes to the child process's standard input pipe
+/** Blocks (interruptibly) until all bytes have been written to the pipe.
+
+    @param data the binary data to write
+
+    @throw OUTPUT-STREAM-CLOSED-ERROR the output stream has already been closed
+    @throw PROCESS-STREAM-ERROR an I/O error occurred (for example, the child closed stdin or exited)
+    @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting for pipe space
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for pipe space
+ */
+nothing ProcessOutputStream::write(binary data) [flags=NAMED_ARGS] {
+    os->writeHelper(data, xsink);
+}

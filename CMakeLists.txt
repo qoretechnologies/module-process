@@ -63,6 +63,7 @@ check_include_files("sys/types.h;sys/loadavg.h" HAVE_SYS_LOADAVG_H)
 
 set(CPP_SRC
     src/processpriv.cpp
+    src/ProcessStreams.cpp
 )
 
 #include_directories(
@@ -71,6 +72,8 @@ set(CPP_SRC
 
 set(QPP_SRC
     src/process.qpp
+    src/QC_ProcessInputStream.qpp
+    src/QC_ProcessOutputStream.qpp
     src/QC_Process.qpp
 )
 
