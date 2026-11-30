@@ -612,7 +612,7 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
 
     bool hasStdoutOpt = opts && opts->existsKey("stdout");
     bool hasStderrOpt = opts && opts->existsKey("stderr");
-    bool hasStdinOpt = opts && opts->existsKey("stdin");
+    bool hasStdinOpt = opts && opts->existsKey("stdin") && !opts->getKeyValue("stdin").isNothing();
 
     if (hasOutStream && outStream && hasStdoutOpt) {
         xsink->raiseException("PROCESS-OPTION-ERROR",
@@ -640,6 +640,8 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
     ON_BLOCK_EXIT(close_output_fd, stdinFD);
     if (stdinFD != -1) {
         m_stdin_redirected = true;
+    } else if (m_in_buf.hasStream()) {
+        m_stdin_stream_opt = true;
     }
     int stdoutFD = optsStdout("stdout", opts, xsink);
     ON_BLOCK_EXIT(close_output_fd, stdoutFD);
@@ -879,6 +881,9 @@ int ProcessPriv::optsStdin(const QoreHashNode* opts, ExceptionSink* xsink) {
         return ret;
     }
     QoreValue n = opts->getKeyValue("stdin");
+    if (n.isNothing()) {
+        return ret;
+    }
     if (n.getType() != NT_OBJECT) {
         xsink->raiseException("PROCESS-OPTION-ERROR",
             "Process constructor option 'stdin' must be a "
@@ -1135,7 +1140,7 @@ bool ProcessPriv::processWriteStdinCheck(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
     }
-    if (m_in_buf.hasStream() || m_in_stream_enabled || m_stdin_redirected) {
+    if (m_stdin_stream_opt || m_in_stream_enabled || m_stdin_redirected) {
         if (xsink) {
             xsink->raiseException("PROCESS-STREAM-ERROR", "stdin cannot be written directly as it is "
                 "attached to a stream or file");
@@ -1320,6 +1325,45 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         return bp::process_stdio{m_in_pipe, m_out_pipe, m_err_pipe};
     };
 
+    // Create the stdin feeder wakeup pipe BEFORE spawning the child so a pipe failure does not leave an
+    // orphaned child and the descriptors are already FD_CLOEXEC and O_NONBLOCK before any concurrent fork.
+    if (m_stdin_stream_opt) {
+#ifdef HAVE_PIPE2
+        if (::pipe2(m_stdin_stop_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                "cannot create wakeup pipe for stdin InputStream feeder");
+            return;
+        }
+#else
+        if (::pipe(m_stdin_stop_pipe) != 0) {
+            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                "cannot create wakeup pipe for stdin InputStream feeder");
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (::fcntl(m_stdin_stop_pipe[i], F_SETFD, FD_CLOEXEC) < 0) {
+                int err = errno;
+                ::close(m_stdin_stop_pipe[0]);
+                ::close(m_stdin_stop_pipe[1]);
+                m_stdin_stop_pipe[0] = m_stdin_stop_pipe[1] = -1;
+                xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", err,
+                    "cannot set FD_CLOEXEC on wakeup pipe for stdin InputStream feeder");
+                return;
+            }
+            int fl = ::fcntl(m_stdin_stop_pipe[i], F_GETFL, 0);
+            if (fl < 0 || ::fcntl(m_stdin_stop_pipe[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+                int err = errno;
+                ::close(m_stdin_stop_pipe[0]);
+                ::close(m_stdin_stop_pipe[1]);
+                m_stdin_stop_pipe[0] = m_stdin_stop_pipe[1] = -1;
+                xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", err,
+                    "cannot set O_NONBLOCK on wakeup pipe for stdin InputStream feeder");
+                return;
+            }
+        }
+#endif
+    }
+
     m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
         make_stdio(),
         bp::process_start_dir(cwd),
@@ -1336,16 +1380,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         }
     );
 
-    {
-        std::unique_lock<std::mutex> lock(mtx_process_status);
-        assert(!running_flag);
-        running_flag = true;
-        // the I/O thread, started below, reaps the child
-        io_running = true;
-    }
-
-    // Release OS pipe fds directly for construction-time streaming pipes before starting the I/O thread,
-    // so the asio reactor never reads from or competes for them.
+    // Release OS pipe fds directly for construction-time streaming pipes before setting io_running and starting
+    // the I/O thread, so a failure here never leaves io_running set without a running I/O thread.
     boost::system::error_code release_ec;
     if (m_out_stream_enabled) {
         m_out_stream_fd = m_out_pipe.release(release_ec);
@@ -1391,25 +1427,21 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 release_ec.message().c_str());
             return;
         }
-    } else if (m_in_buf.hasStream()) {
+    } else if (m_stdin_stream_opt) {
         stdin_feeder_fd = m_in_pipe.release(release_ec);
         if (release_ec) {
             xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot detach stdin pipe for InputStream: %s",
                 release_ec.message().c_str());
             return;
         }
-        if (::pipe(m_stdin_stop_pipe) != 0) {
-            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
-                "cannot create wakeup pipe for stdin InputStream feeder");
-            return;
-        }
-        for (int i = 0; i < 2; ++i) {
-            ::fcntl(m_stdin_stop_pipe[i], F_SETFD, FD_CLOEXEC);
-            int fl = ::fcntl(m_stdin_stop_pipe[i], F_GETFL, 0);
-            if (fl >= 0) {
-                ::fcntl(m_stdin_stop_pipe[i], F_SETFL, fl | O_NONBLOCK);
-            }
-        }
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mtx_process_status);
+        assert(!running_flag);
+        running_flag = true;
+        // the I/O thread, started below, reaps the child
+        io_running = true;
     }
 
     // the output streams given run Qore code on the I/O thread, which serves only this object: they are governed by
@@ -1515,121 +1547,252 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         return;
     }
 
-    if (m_in_buf.hasStream()) {
+    if (m_stdin_stream_opt) {
         int feed_fd = stdin_feeder_fd;
         stdin_feeder_fd = -1;
+        QoreProgram* caller_pgm = getProgram();
+        if (caller_pgm) {
+            caller_pgm->depRef();
+        }
         stream_cnt.inc();
         QoreCounter stdin_started(1);
         bool stdin_unregistered = false;
         try {
-            m_stdin_feeder_future = std::async(std::launch::async, [this, feed_fd, &stdin_started, &stdin_unregistered] {
-                int wfd = feed_fd;
-                ON_BLOCK_EXIT([&wfd]() {
-                    if (wfd >= 0) {
-                        ::close(wfd);
-                        wfd = -1;
-                    }
-                });
-                bool signaled = false;
-                auto signal_started = [&stdin_started, &signaled]() {
-                    if (!signaled) {
-                        signaled = true;
-                        stdin_started.dec(nullptr);
-                    }
-                };
+            m_stdin_feeder_future = std::async(std::launch::async,
+                [this, feed_fd, caller_pgm, &stdin_started, &stdin_unregistered] {
+                    int wfd = feed_fd;
+                    bool signaled = false;
+                    auto signal_started = [&stdin_started, &signaled]() {
+                        if (!signaled) {
+                            signaled = true;
+                            stdin_started.dec(nullptr);
+                        }
+                    };
+                    // Guarantee cleanup on every exit path, including unexpected C++ exceptions.
+                    ON_BLOCK_EXIT([this, &wfd, caller_pgm, &signal_started]() {
+                        if (wfd >= 0) {
+                            ::close(wfd);
+                            wfd = -1;
+                        }
+                        if (caller_pgm) {
+                            caller_pgm->depDeref();
+                        }
+                        signal_started();
+                        stream_cnt.dec(nullptr);
+                    });
 
-                bool registered = q_register_foreign_thread() == QFT_OK;
-                if (!registered) {
-                    stdin_unregistered = true;
-                    signal_started();
-                    stream_cnt.dec(nullptr);
-                    return;
-                }
-                ON_BLOCK_EXIT([registered]() {
-                    if (registered) {
-                        q_deregister_foreign_thread();
+                    bool registered = q_register_foreign_thread() == QFT_OK;
+                    if (!registered) {
+                        stdin_unregistered = true;
+                        return;
                     }
-                });
-                QoreSandboxCaptureHelper sch(*m_sandbox);
-                m_in_buf.reassignThread();
-                signal_started();
+                    ON_BLOCK_EXIT([this, registered]() {
+                        {
+                            std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+                            m_stdin_feeder_tid = -1;
+                        }
+                        if (registered) {
+                            q_deregister_foreign_thread();
+                        }
+                    });
 
-                std::vector<char> buf(16384);
-                while (!m_stdin_stop.load(std::memory_order_acquire)) {
-                    ExceptionSink xs;
-                    int64 n = m_in_buf.readStream(buf.data(), buf.size(), &xs);
-                    if (xs) {
-                        bg_xsink.take(xs);
-                        break;
-                    }
-                    if (n <= 0) {
-                        break;
-                    }
-                    int64 written = 0;
-                    bool stop = false;
-                    while (written < n && !m_stdin_stop.load(std::memory_order_acquire)) {
-                        struct pollfd pfds[2] = {
-                            {wfd, POLLOUT, 0},
-                            {m_stdin_stop_pipe[0], POLLIN, 0}
-                        };
-                        int prc;
-                        while ((prc = ::poll(pfds, 2, -1)) < 0 && errno == EINTR) {
-                        }
-                        if (prc < 0) {
-                            ExceptionSink wxs;
-                            wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
-                                "error polling child stdin pipe");
-                            bg_xsink.take(wxs);
-                            stop = true;
-                            break;
-                        }
-                        if (pfds[1].revents & POLLIN || m_stdin_stop.load(std::memory_order_acquire)) {
-                            stop = true;
-                            break;
-                        }
-                        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                            // child closed stdin or exited early
-                            stop = true;
-                            break;
-                        }
-                        size_t chunk = std::min<size_t>(static_cast<size_t>(n - written),
-                            static_cast<size_t>(PIPE_BUF));
-                        ssize_t w;
-                        while ((w = ::write(wfd, buf.data() + written, chunk)) < 0 && errno == EINTR) {
-                        }
-                        if (w < 0) {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                continue;
+                    try {
+                        ExceptionSink pgm_xs;
+                        std::unique_ptr<QoreExternalProgramContextHelper> pch;
+                        if (caller_pgm) {
+                            pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, caller_pgm));
+                            if (pgm_xs) {
+                                pgm_xs.clear();
+                                return;
                             }
-                            if (errno == EPIPE) {
-                                // child closed stdin or exited early
-                                stop = true;
+                        }
+                        QoreSandboxCaptureHelper sch(*m_sandbox);
+                        m_in_buf.reassignThread();
+                        ON_BLOCK_EXIT([this]() {
+                            // Clear any stop-induced cancel flag so unassignThread() completes cleanly.
+                            if (m_stdin_stop.load(std::memory_order_acquire)) {
+                                qore_clear_thread_cancel();
+                            }
+                            m_in_buf.unassignThread();
+                        });
+
+                        {
+                            std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+                            if (m_stdin_stop.load(std::memory_order_acquire)) {
+                                signal_started();
+                                return;
+                            }
+                            m_stdin_feeder_tid = q_gettid();
+                        }
+                        signal_started();
+
+                        auto is_stop_cancel = [this](ExceptionSink& xs) -> bool {
+                            if (!m_stdin_stop.load(std::memory_order_acquire)) {
+                                return false;
+                            }
+                            QoreValue err = xs.getExceptionErr();
+                            if (err.getType() == NT_STRING) {
+                                return !strcmp(err.get<const QoreStringNode>()->c_str(), "THREAD-CANCELLED");
+                            }
+                            return false;
+                        };
+
+                        std::vector<char> buf(16384);
+                        InputStream* s = m_in_buf.getStreamPtr();
+                        while (s && !m_stdin_stop.load(std::memory_order_acquire)) {
+                            int64 n = 0;
+                            int sfd = s->supportsNonBlockingIo() ? s->getPollableDescriptor() : -1;
+                            if (sfd >= 0) {
+                                // Pollable stream: try immediate non-blocking read first (drains any peeked byte or
+                                // already-buffered data), then multiplex {sfd, m_stdin_stop_pipe[0]} so shutdown
+                                // wakes immediately without blocking in user read().
+                                ExceptionSink xs;
+                                n = s->readNonBlock(buf.data(), buf.size(), &xs);
+                                if (xs) {
+                                    if (is_stop_cancel(xs)) {
+                                        xs.clear();
+                                        qore_clear_thread_cancel();
+                                    } else {
+                                        bg_xsink.take(xs);
+                                    }
+                                    break;
+                                }
+                                if (n == 0) {
+                                    struct pollfd spfds[2] = {
+                                        {sfd, POLLIN, 0},
+                                        {m_stdin_stop_pipe[0], POLLIN, 0}
+                                    };
+                                    int sprc;
+                                    while ((sprc = ::poll(spfds, 2, -1)) < 0 && errno == EINTR) {
+                                    }
+                                    if (sprc < 0) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                            "error polling stdin InputStream");
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    if ((spfds[1].revents & POLLIN) || m_stdin_stop.load(std::memory_order_acquire)) {
+                                        break;
+                                    }
+                                    if (spfds[0].revents & POLLNVAL) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseException("PROCESS-IO-ERROR",
+                                            "invalid descriptor on stdin InputStream");
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    n = s->readNonBlock(buf.data(), buf.size(), &xs);
+                                    if (xs) {
+                                        if (is_stop_cancel(xs)) {
+                                            xs.clear();
+                                            qore_clear_thread_cancel();
+                                        } else {
+                                            bg_xsink.take(xs);
+                                        }
+                                        break;
+                                    }
+                                    if (n <= 0) {
+                                        // poll() reported readiness/HUP and readNonBlock() returned 0 => EOF
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Non-pollable stream (memory-backed, PipeInputStream, or Qore subclass):
+                                // stopStdinFeeder() interrupts blocking waits via qore_cancel_thread().
+                                ExceptionSink xs;
+                                n = m_in_buf.readStream(buf.data(), buf.size(), &xs);
+                                if (xs) {
+                                    if (is_stop_cancel(xs)) {
+                                        xs.clear();
+                                        qore_clear_thread_cancel();
+                                    } else {
+                                        bg_xsink.take(xs);
+                                    }
+                                    break;
+                                }
+                                if (n <= 0) {
+                                    break;
+                                }
+                            }
+
+                            int64 written = 0;
+                            bool stop = false;
+                            while (written < n && !m_stdin_stop.load(std::memory_order_acquire)) {
+                                struct pollfd pfds[2] = {
+                                    {wfd, POLLOUT, 0},
+                                    {m_stdin_stop_pipe[0], POLLIN, 0}
+                                };
+                                int prc;
+                                while ((prc = ::poll(pfds, 2, -1)) < 0 && errno == EINTR) {
+                                }
+                                if (prc < 0) {
+                                    ExceptionSink wxs;
+                                    wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                        "error polling child stdin pipe");
+                                    bg_xsink.take(wxs);
+                                    stop = true;
+                                    break;
+                                }
+                                if ((pfds[1].revents & POLLIN) || m_stdin_stop.load(std::memory_order_acquire)) {
+                                    stop = true;
+                                    break;
+                                }
+                                if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                                    // child closed stdin or exited early
+                                    stop = true;
+                                    break;
+                                }
+                                size_t chunk = std::min<size_t>(static_cast<size_t>(n - written),
+                                    static_cast<size_t>(PIPE_BUF));
+                                ssize_t w;
+                                while ((w = ::write(wfd, buf.data() + written, chunk)) < 0 && errno == EINTR) {
+                                }
+                                if (w < 0) {
+                                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                        continue;
+                                    }
+                                    if (errno == EPIPE) {
+                                        // child closed stdin or exited early
+                                        stop = true;
+                                        break;
+                                    }
+                                    ExceptionSink wxs;
+                                    wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                        "error writing to child stdin pipe");
+                                    bg_xsink.take(wxs);
+                                    stop = true;
+                                    break;
+                                }
+                                written += w;
+                            }
+                            if (stop) {
                                 break;
                             }
-                            ExceptionSink wxs;
-                            wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
-                                "error writing to child stdin pipe");
-                            bg_xsink.take(wxs);
-                            stop = true;
-                            break;
                         }
-                        written += w;
+                        // Close pipe write end before unassigning so child sees EOF promptly
+                        if (wfd >= 0) {
+                            ::close(wfd);
+                            wfd = -1;
+                        }
+                    } catch (const std::exception& ex) {
+                        ExceptionSink exs;
+                        exs.raiseException("PROCESS-IO-ERROR",
+                            "unexpected error in stdin InputStream feeder: %s", ex.what());
+                        bg_xsink.take(exs);
+                    } catch (...) {
+                        ExceptionSink exs;
+                        exs.raiseException("PROCESS-IO-ERROR",
+                            "unexpected unknown error in stdin InputStream feeder");
+                        bg_xsink.take(exs);
                     }
-                    if (stop) {
-                        break;
-                    }
-                }
-                // close pipe write end before unassigning so child sees EOF promptly
-                if (wfd >= 0) {
-                    ::close(wfd);
-                    wfd = -1;
-                }
-                m_in_buf.unassignThread();
-                stream_cnt.dec(nullptr);
-            });
+                });
         } catch (const std::exception& ex) {
             if (feed_fd >= 0) {
                 ::close(feed_fd);
+            }
+            if (caller_pgm) {
+                caller_pgm->depDeref();
             }
             stream_cnt.dec(nullptr);
             xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR",
@@ -1944,12 +2107,20 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
 }
 
 void ProcessPriv::stopStdinFeeder() {
-    m_stdin_stop.store(true, std::memory_order_release);
+    int tid_to_cancel = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+        m_stdin_stop.store(true, std::memory_order_release);
+        tid_to_cancel = m_stdin_feeder_tid;
+    }
     int wake_fd = m_stdin_stop_pipe[1];
     if (wake_fd != -1) {
         char b = 1;
         ssize_t ignored = ::write(wake_fd, &b, 1);
         (void)ignored;
+    }
+    if (tid_to_cancel >= 0) {
+        qore_cancel_thread(tid_to_cancel, "process stdin feeder stopped");
     }
 }
 
@@ -1986,9 +2157,7 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
 
     {
         AutoLocker al(bg_lck);
-        if (bg_xsink) {
-            xsink->assimilate(bg_xsink);
-        }
+        bg_xsink.drainInto(xsink);
 
         in = m_in_buf.finalize(xsink);
         out = m_out_buf.finalize(xsink);

@@ -18,7 +18,8 @@
         opted in at construction with the new \c stream, \c stdout_stream, \c stderr_stream, or \c stdin_stream
         options.
       - The \c stdin constructor option now accepts a @ref Qore::InputStream "InputStream" (fed on a dedicated
-        sandboxed background thread, closing stdin at EOF) or a @ref Qore::File "File" object.
+        sandboxed background thread, closing stdin at EOF) or a @ref Qore::File "File" object (@ref nothing is
+        ignored; other types now raise \c PROCESS-OPTION-ERROR).
       - @ref Qore::Process::Process::closeStdin() "Process::closeStdin()" now waits on a condition variable instead
         of polling with \c usleep().
     - Boost.Process v2 closes inherited descriptors automatically. Remove the obsolete <tt>close_fds</tt> option.

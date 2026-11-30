@@ -93,8 +93,7 @@ ProcessInputStream::copy() {
 
     @return the bytes read, or @ref nothing if EOF has been reached
 
-    @throw INPUT-STREAM-ERROR \a limit is not positive
-    @throw PROCESS-STREAM-ERROR an I/O error occurred while reading from the pipe
+    @throw INPUT-STREAM-ERROR \a limit is not positive or an I/O error occurred while reading from the pipe
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
     @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data
@@ -106,7 +105,7 @@ ProcessInputStream::copy() {
 //! Peeks at the next byte available from the child process output pipe without consuming it
 /** @return the next byte value (0-255), or -1 if EOF has been reached
 
-    @throw PROCESS-STREAM-ERROR an I/O error occurred while reading from the pipe
+    @throw INPUT-STREAM-ERROR an I/O error occurred while reading from the pipe
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
     @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data

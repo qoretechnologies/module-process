@@ -191,12 +191,12 @@ int64 ProcessInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
             return -1;
         }
         if (rc < 0) {
-            xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno,
+            xsink->raiseErrnoException("INPUT-STREAM-ERROR", errno,
                 "error waiting to read from process stream");
             return -1;
         }
         if (revents & POLLNVAL) {
-            xsink->raiseException("PROCESS-STREAM-ERROR",
+            xsink->raiseException("INPUT-STREAM-ERROR",
                 "invalid file descriptor while reading from process stream");
             return -1;
         }
@@ -217,7 +217,7 @@ int64 ProcessInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
         }
-        xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "error reading from process stream");
+        xsink->raiseErrnoException("INPUT-STREAM-ERROR", errno, "error reading from process stream");
         return -1;
     }
 }
@@ -257,14 +257,14 @@ int64 ProcessInputStream::readNonBlock(void* ptr, int64 limit, ExceptionSink* xs
     short revents = 0;
     int ready = qore_process_poll_now(fd, POLLIN, revents);
     if (ready < 0) {
-        xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "poll() failed on process stream");
+        xsink->raiseErrnoException("INPUT-STREAM-ERROR", errno, "poll() failed on process stream");
         return -1;
     }
     if (ready == 0) {
         return 0;
     }
     if (revents & POLLNVAL) {
-        xsink->raiseException("PROCESS-STREAM-ERROR",
+        xsink->raiseException("INPUT-STREAM-ERROR",
             "invalid file descriptor while reading from process stream");
         return -1;
     }
@@ -280,7 +280,7 @@ int64 ProcessInputStream::readNonBlock(void* ptr, int64 limit, ExceptionSink* xs
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return 0;
         }
-        xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "error reading from process stream");
+        xsink->raiseErrnoException("INPUT-STREAM-ERROR", errno, "error reading from process stream");
         return -1;
     }
     return n;
@@ -310,14 +310,14 @@ int64 ProcessInputStream::readWithTimeout(void* ptr, int64 limit, int64 timeout_
         return -1;
     }
     if (rc < 0) {
-        xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "poll() failed on process stream");
+        xsink->raiseErrnoException("INPUT-STREAM-ERROR", errno, "poll() failed on process stream");
         return -1;
     }
     if (rc == 0) {
         return 0;
     }
     if (revents & POLLNVAL) {
-        xsink->raiseException("PROCESS-STREAM-ERROR",
+        xsink->raiseException("INPUT-STREAM-ERROR",
             "invalid file descriptor while reading from process stream");
         return -1;
     }
@@ -348,7 +348,7 @@ void ProcessOutputStream::close(ExceptionSink* xsink) {
         int close_fd = fd;
         fd = -1;
         if (::close(close_fd) < 0) {
-            xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "error closing process stdin stream");
+            xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", errno, "error closing process stdin stream");
         }
     }
 }
@@ -370,12 +370,12 @@ void ProcessOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsi
             return;
         }
         if (rc < 0) {
-            xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno,
+            xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", errno,
                 "error waiting to write to process stdin stream");
             return;
         }
         if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            xsink->raiseErrnoException("PROCESS-STREAM-ERROR", EPIPE,
+            xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", EPIPE,
                 "error writing to process stdin stream");
             return;
         }
@@ -392,7 +392,7 @@ void ProcessOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsi
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
-            xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno, "error writing to process stdin stream");
+            xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", errno, "error writing to process stdin stream");
             return;
         }
         written += w;
@@ -418,7 +418,7 @@ int64 ProcessOutputStream::writeNonBlock(const void* ptr, int64 count, Exception
         int ready = qore_process_poll_now(fd, POLLOUT, revents);
         if (ready < 0) {
             if (!written) {
-                xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno,
+                xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", errno,
                     "poll() failed on process stdin stream");
                 return -1;
             }
@@ -453,7 +453,7 @@ int64 ProcessOutputStream::writeNonBlock(const void* ptr, int64 count, Exception
                 if (errno == EPIPE) {
                     raiseClosedReader(xsink);
                 } else {
-                    xsink->raiseErrnoException("PROCESS-STREAM-ERROR", errno,
+                    xsink->raiseErrnoException("OUTPUT-STREAM-ERROR", errno,
                         "error writing to process stdin stream");
                 }
                 return -1;

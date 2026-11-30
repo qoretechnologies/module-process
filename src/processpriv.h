@@ -83,13 +83,28 @@ public:
         markExternallyManaged();
     }
 
-    //! Takes the exceptions raised in the given sink on the current thread, which then no longer counts them
+    //! Takes the exceptions raised in the given sink on the current thread, which then no longer counts them.
+    /** Serialized by its own lock so the asio I/O thread and the opts.stdin feeder thread can safely record
+        exceptions concurrently without racing on the sink.
+    */
     DLLLOCAL void take(ExceptionSink& xs) {
         if (xs) {
             xs.markExternallyManaged();
+            AutoLocker al(lck);
             assimilate(xs);
         }
     }
+
+    //! Moves any recorded exceptions into the target sink under the lock.
+    DLLLOCAL void drainInto(ExceptionSink* xsink) {
+        AutoLocker al(lck);
+        if (ExceptionSink::operator bool()) {
+            xsink->assimilate(*this);
+        }
+    }
+
+private:
+    QoreThreadLock lck;
 };
 
 //! The number of children created with fork() in the line of processes that leads to the current process
@@ -386,6 +401,11 @@ private:
                 stream->unassignThread(&xs);
                 bg_xsink->take(xs);
             }
+        }
+
+        //! Returns the raw InputStream pointer (only called by the feeder thread that owns the stream)
+        DLLLOCAL InputStream* getStreamPtr() {
+            return *stream;
         }
 
         //! Reads a chunk from the attached InputStream on the feeder thread
@@ -746,9 +766,11 @@ private:
     //! Dedicated feeder thread future when opts.stdin is an InputStream (declared after m_sandbox).
     std::future<void> m_stdin_feeder_future;
 
-    //! Wakeup pipe and stop flag for the opts.stdin feeder thread.
+    //! Wakeup pipe, stop flag, and registered Qore TID for the opts.stdin feeder thread.
     std::atomic<bool> m_stdin_stop{false};
     int m_stdin_stop_pipe[2] = {-1, -1};
+    std::mutex m_stdin_feeder_mtx{};
+    int m_stdin_feeder_tid = -1;
 
     //! Pipe used for writing to child process's stdin.
     boost::asio::writable_pipe m_in_pipe;
@@ -939,6 +961,7 @@ private:
     bool m_err_stream_enabled = false;
     bool m_in_stream_enabled = false;
     bool m_stdin_redirected = false;
+    bool m_stdin_stream_opt = false;
     int m_out_stream_fd = -1;
     int m_err_stream_fd = -1;
     int m_in_stream_fd = -1;

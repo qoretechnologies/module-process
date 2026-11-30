@@ -401,13 +401,17 @@ p.wait();
     - \c path: a list of strings. It's a custom search path to find \c command
       in the Process constructors. If it's not given, the \c PATH of the current environment is used.
       This value is not passed to child's ENV at all.
-    - \c stdin: an opened %Qore @ref Qore::File "File" or @ref Qore::InputStream "InputStream" object; standard input
-      of the process will be read from this object.  A \c File object stays open and owned by the caller: the child
-      reads from its own copy of the file's descriptor.  An \c InputStream object is read on a dedicated background
-      feeder thread governed by the caller's sandbox until EOF (which closes the child's stdin pipe) or child exit,
-      and any exception raised by the stream is rethrown by @ref wait().  When \c stdin is given, @ref write(),
-      @ref closeStdin(), and @ref getStdinStream() cannot be called (\c PROCESS-STREAM-ERROR).  Available since
-      process 2.2.
+    - \c stdin: an opened %Qore @ref Qore::File "File" or @ref Qore::InputStream "InputStream" object (or
+      @ref nothing, which is ignored); standard input of the process will be read from this object.  A \c File object
+      stays open and owned by the caller: the child reads from its own copy of the file's descriptor.  An
+      \c InputStream object is read on a dedicated background feeder thread governed by the caller's sandbox until EOF
+      (which closes the child's stdin pipe) or child exit, and any exception raised by the stream is rethrown by
+      @ref wait().  Pollable streams (with @ref Qore::InputStream::supportsNonBlockingIo() "supportsNonBlockingIo()"
+      and a valid @ref Qore::InputStream::getPollableDescriptor() "getPollableDescriptor()") are multiplexed directly
+      against shutdown; non-pollable blocking streams are interrupted via cooperative thread cancellation when the
+      child exits or the @ref Process is destroyed, so custom %Qore @ref Qore::InputStream "InputStream" subclasses
+      should not swallow \c THREAD-CANCELLED.  When \c stdin is given, @ref write(), @ref closeStdin(), and
+      @ref getStdinStream() cannot be called (\c PROCESS-STREAM-ERROR).  Available since process 2.2.
     - \c stdout: an opened %Qore \c File or \c OutputStream object; standard output of the process will be redirected
       to this object.  A \c File object stays open and owned by the caller: the child writes to its own copy of the
       file's descriptor, so the same \c File object can also be given for \c stderr.  In case an \c OutputStream object is used here, the @ref readStdout() and

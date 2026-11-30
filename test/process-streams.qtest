@@ -76,6 +76,31 @@ class ThrowingInputStream inherits InputStream {
 }
 
 #! Custom Qore InputStream that touches a file path (for sandbox testing on the feeder thread)
+#! Custom Qore InputStream that blocks in Queue::get() until cancelled
+class BlockingQueueInputStream inherits InputStream {
+    private {
+        Queue q();
+    }
+
+    *binary read(int limit) {
+        return q.get();
+    }
+
+    int peek() {
+        return -1;
+    }
+}
+
+#! Custom Qore OutputStream that throws on first write (for concurrent stdin+stdout exception test)
+class ThrowingOutputStream inherits OutputStream {
+    close() {
+    }
+
+    write(binary data) {
+        throw "TEST-OUTPUT-STREAM-ERROR", "simulated output stream failure";
+    }
+}
+
 class SandboxCheckInputStream inherits InputStream {
     private {
         string path;
@@ -121,6 +146,8 @@ public class ProcessStreamsTest inherits QUnit::Test {
         addTestCase("interruptible I/O cancellation on read, readWithTimeout, and write", \cancellationTest());
         addTestCase("SandboxManager::requestInterrupt interrupts blocked stream I/O", \sandboxInterruptTest());
         addTestCase("opts.stdin with InputStream, Qore subclass, early exit, exception, and File", \optsStdinTest());
+        addTestCase("opts.stdin idle blocking streams do not hang wait() or destructor (H1)", \optsStdinBlockingShutdownTest());
+        addTestCase("opts.stdin + opts.stdout concurrent exceptions (M1)", \concurrentStreamExceptionsTest());
         addTestCase("opts.stdin runs Qore InputStream under caller sandbox", \optsStdinSandboxTest());
         addTestCase("restricted Program without EXTERNAL_PROCESS cannot obtain streams", \restrictedProgramTest());
         addTestCase("negative tests and mutual exclusion rules", \negativeAndMutualExclusionTest());
@@ -352,7 +379,7 @@ public class ProcessStreamsTest inherits QUnit::Test {
             sin = p.getStdinStream();
             assertTrue(p.wait());
         }
-        assertThrows("PROCESS-STREAM-ERROR", \sin.write(), binary("after-exit"));
+        assertThrows("OUTPUT-STREAM-ERROR", \sin.write(), binary("after-exit"));
         sin.close();
     }
 
@@ -426,7 +453,7 @@ public class ProcessStreamsTest inherits QUnit::Test {
         Process p2("sh", ("-c", "exit 0"), {"stdin_stream": True});
         ProcessOutputStream sin2 = p2.getStdinStream();
         assertTrue(p2.wait());
-        assertThrows("PROCESS-STREAM-ERROR", \sin2.write(), binary("x"));
+        assertThrows("OUTPUT-STREAM-ERROR", \sin2.write(), binary("x"));
         sin2.close();
     }
 
@@ -677,6 +704,100 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
         }
     }
 
+    optsStdinBlockingShutdownTest() {
+        # 1. Idle StreamPipe (never closed) passed to opts.stdin: wait() must return as soon as child exits
+        {
+            StreamPipe pipe();
+            Process p("sh", ("-c", "exit 0"), {"stdin": pipe.getInputStream()});
+            assertTrue(p.wait(5000), "wait() returns promptly when child exits with idle StreamPipe stdin");
+            assertEq(0, p.exitCode());
+        }
+
+        # 2. Idle StreamPipe in Process::destructor() must not hang or block concurrent Process construction
+        {
+            StreamPipe pipe();
+            Queue started();
+            Queue otherDone();
+            background sub () {
+                started.get();
+                Process p2("true");
+                p2.wait();
+                otherDone.push(p2.exitCode());
+            }();
+            {
+                Process p("sh", ("-c", "exit 0"), {"stdin": pipe.getInputStream()});
+                started.push(True);
+            }
+            assertEq(0, otherDone.get(), "concurrent Process construction is not blocked by destructor");
+        }
+
+        # 3. Idle pollable ProcessInputStream chained into opts.stdin of a short-lived child
+        {
+            Process upstream("sh", ("-c", "printf 'R'; exec cat"), {"stream": True});
+            on_exit {
+                if (upstream.running()) {
+                    upstream.terminate();
+                }
+                upstream.wait();
+            }
+            ProcessOutputStream upIn = upstream.getStdinStream();
+            ProcessInputStream upOut = upstream.getStdoutStream();
+            assertEq(binary("R"), upOut.read(1));
+
+            Process downstream("sh", ("-c", "exit 0"), {"stdin": upOut});
+            assertTrue(downstream.wait(5000), "wait() returns promptly with idle pollable ProcessInputStream stdin");
+            assertEq(0, downstream.exitCode());
+            # upOut was reassigned back to caller thread after downstream.wait()
+            upIn.write(binary("after-downstream"));
+            upIn.close();
+            assertEq(binary("after-downstream"), readAllStream(upOut),
+                "reassigned upstream ProcessInputStream remains usable after downstream exits");
+        }
+
+        # 4. Regular-file FileInputStream (pollable, POLLIN with no POLLHUP at EOF) passed to opts.stdin
+        {
+            string tmp = tmp_location() + DirSep + "process-fis-" + getpid() + "-" + get_random_string(8) + ".txt";
+            on_exit unlink(tmp);
+            {
+                File wf();
+                wf.open2(tmp, O_CREAT | O_WRONLY | O_TRUNC);
+                wf.write("from-file-input-stream\nline2\n");
+            }
+            FileInputStream fis(tmp);
+            Process p("cat", NOTHING, {"stdin": fis, "stdout_stream": True});
+            ProcessInputStream sout = p.getStdoutStream();
+            binary out = readAllStream(sout);
+            assertTrue(p.wait(5000), "regular-file FileInputStream reaches EOF and closes child stdin");
+            assertEq(0, p.exitCode());
+            assertEq(binary("from-file-input-stream\nline2\n"), out);
+        }
+
+        # 5. Idle Qore InputStream blocked in Queue::get() wakes cleanly via cooperative cancellation
+        {
+            BlockingQueueInputStream bqis();
+            Process p("sh", ("-c", "exit 0"), {"stdin": bqis});
+            assertTrue(p.wait(5000), "wait() returns promptly when Qore InputStream is blocked in Queue::get()");
+            assertEq(0, p.exitCode());
+        }
+    }
+
+    concurrentStreamExceptionsTest() {
+        # Both opts.stdin feeder thread and opts.stdout asio thread raise exceptions concurrently
+        Process p("cat", NOTHING, {
+            "stdin": new ThrowingInputStream(),
+            "stdout": new ThrowingOutputStream(),
+        });
+        *hash<ExceptionInfo> ex;
+        try {
+            p.wait();
+        } catch (hash<ExceptionInfo> e) {
+            ex = e;
+        }
+        assertTrue(exists ex, "concurrent stdin/stdout stream exceptions are rethrown by wait()");
+        assertTrue(ex.err == "TEST-INPUT-STREAM-ERROR" || ex.err == "TEST-OUTPUT-STREAM-ERROR",
+            sprintf("expected one of the stream exceptions, got %y", ex.err));
+    }
+
     optsStdinSandboxTest() {
         string deniedDir = tmp_location() + DirSep + "process-stdin-sandbox-" + getpid() + "-" + get_random_string(8);
         string deniedFile = deniedDir + DirSep + "secret.txt";
@@ -863,6 +984,21 @@ auto sub start() {
             });
             assertEq(binary("still-usable"), sis.read(64),
                 "opts.stdin stream is reassigned to caller thread after constructor option error");
+        }
+
+        # opts.stdin: NOTHING is treated as omitted (backward compatibility)
+        {
+            Process p("sh", ("-c", "printf 'ok'"), {"stdin": NOTHING, "stdout_stream": True});
+            assertEq(binary("ok"), readAllStream(p.getStdoutStream()));
+            assertTrue(p.wait());
+        }
+        {
+            Process p("cat", NOTHING, {"stdin": NOTHING, "stdin_stream": True, "stdout_stream": True});
+            ProcessOutputStream sin = p.getStdinStream();
+            sin.write(binary("via-stream"));
+            sin.close();
+            assertEq(binary("via-stream"), readAllStream(p.getStdoutStream()));
+            assertTrue(p.wait());
         }
 
         # Wrong option types throw PROCESS-OPTION-ERROR

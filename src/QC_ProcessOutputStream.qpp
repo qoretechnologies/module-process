@@ -83,7 +83,7 @@ ProcessOutputStream::copy() {
 
 //! Closes the child process's standard input pipe to signal EOF
 /** @throw OUTPUT-STREAM-CLOSED-ERROR the output stream has already been closed
-    @throw PROCESS-STREAM-ERROR an error occurred closing the pipe descriptor
+    @throw OUTPUT-STREAM-ERROR an error occurred closing the pipe descriptor
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
  */
 nothing ProcessOutputStream::close() {
@@ -96,7 +96,7 @@ nothing ProcessOutputStream::close() {
     @param data the binary data to write
 
     @throw OUTPUT-STREAM-CLOSED-ERROR the output stream has already been closed
-    @throw PROCESS-STREAM-ERROR an I/O error occurred (for example, the child closed stdin or exited)
+    @throw OUTPUT-STREAM-ERROR an I/O error occurred (for example, the child closed stdin or exited)
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
     @throw THREAD-CANCELLED the calling thread was cancelled while waiting for pipe space
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for pipe space
