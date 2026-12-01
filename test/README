@@ -53,4 +53,26 @@ through it.  On Linux, a second case makes the process a subreaper (PR_SET_CHILD
 so that G is given to the process, a member of the tree, when P ends: G is then killed.  Without the
 interposer, tree-reparent.qtest checks that G is killed with the tree.
 
+On macOS and the BSDs, check that no SIGCHLD handler is installed, so that a handler that writes after the last
+signal set was destroyed cannot write the signal number to a descriptor that the process has opened since
+(qoretechnologies/qore#7971: the launcher read SIGCHLD from its reused error pipe as the errno of its child, on
+macOS ENOTDIR, "default_launcher: Not a directory"), in every execution mode.  This guards module-process #66,
+whose signal set of a process handle holds no signal where the end of a child is watched with a kqueue, against a
+Boost update:
+
+    python3 -B -W error test/run-stale-signal-write.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (stale-signal-fixture.c, preloaded) counts the calls of pipe() and the SIGCHLD handlers
+installed with sigaction() or signal(); for each handler it learns the descriptor that the handler writes to and,
+each time the handler is removed, writes the signal number to it after each later pipe(), as a handler preempted
+before its write() would, and counts the times that the descriptor was closed or another file then.  The runner
+fails if the qore process it started saw no pipe() call (the interposer is not active), installed a handler, or made
+a late write that found its descriptor closed or reused.  On other platforms the runner skips: on Linux the end of a
+child is watched with a process descriptor (pidfd_open(), chosen at compile time), and no handler is installed.  The
+Boost.Asio race remains only in a Linux build without SYS_pidfd_open or with BOOST_PROCESS_V2_DISABLE_PIDFD_OPEN,
+which is not shipped; it is not fixed, as the fix of Boost.Asio was dropped (see qoretechnologies/qore#7971).
+
+The runners run-sigchld-lost.py, run-exit-watch-esrch.py and run-stale-signal-write.py are run manually on macOS and
+the BSDs; they are not part of CI, which runs only the *.qtest files on Linux.
+
 The other *.q files are supporting helpers for I/O and environment handling.

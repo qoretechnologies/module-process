@@ -54,6 +54,7 @@
 // qore
 #include <qore/Qore.h>
 #include <qore/QoreSandboxManager.h>
+#include "ProcessStreams.h"
 #include <qore/OutputStream.h>
 #include <qore/InputStream.h>
 
@@ -82,13 +83,28 @@ public:
         markExternallyManaged();
     }
 
-    //! Takes the exceptions raised in the given sink on the current thread, which then no longer counts them
+    //! Takes the exceptions raised in the given sink on the current thread, which then no longer counts them.
+    /** Serialized by its own lock so the asio I/O thread and the opts.stdin feeder thread can safely record
+        exceptions concurrently without racing on the sink.
+    */
     DLLLOCAL void take(ExceptionSink& xs) {
         if (xs) {
             xs.markExternallyManaged();
+            AutoLocker al(lck);
             assimilate(xs);
         }
     }
+
+    //! Moves any recorded exceptions into the target sink under the lock.
+    DLLLOCAL void drainInto(ExceptionSink* xsink) {
+        AutoLocker al(lck);
+        if (ExceptionSink::operator bool()) {
+            xsink->assimilate(*this);
+        }
+    }
+
+private:
+    QoreThreadLock lck;
 };
 
 //! The number of children created with fork() in the line of processes that leads to the current process
@@ -172,6 +188,15 @@ public:
     //! Close stdin pipe to signal EOF to child process.
     DLLLOCAL void closeStdin(ExceptionSink* xsink);
 
+    //! Return an InputStream reading directly from child process's stdout pipe.
+    DLLLOCAL QoreObject* getStdoutStream(ExceptionSink* xsink);
+
+    //! Return an InputStream reading directly from child process's stderr pipe.
+    DLLLOCAL QoreObject* getStderrStream(ExceptionSink* xsink);
+
+    //! Return an OutputStream writing directly to child process's stdin pipe.
+    DLLLOCAL QoreObject* getStdinStream(ExceptionSink* xsink);
+
     DLLLOCAL static boost::filesystem::path optsPath(const char* command, const QoreHashNode* opts, ExceptionSink* xsink);
 
     //! Returns the current environment as a hash, read under the environment lock
@@ -245,7 +270,11 @@ private:
     DLLLOCAL env_t optsEnv(const QoreHashNode* opts, ExceptionSink* xsink);
     DLLLOCAL std::string optsCwd(const QoreHashNode* opts, ExceptionSink* xsink);
 
-    DLLLOCAL void optsStdin(const QoreHashNode* opts, ExceptionSink* xsink);
+    //! Processes the \c stdin option
+    /** @return a duplicate of the descriptor of the File object given, which the caller closes, or -1 if no File
+        object was given (an InputStream is set on the input buffer) or an exception was raised
+    */
+    DLLLOCAL int optsStdin(const QoreHashNode* opts, ExceptionSink* xsink);
 
     //! Processes the \c stdout or \c stderr option
     /** @return a duplicate of the descriptor of the File object given, which the caller closes, or -1 if no File
@@ -258,6 +287,8 @@ private:
     DLLLOCAL bool processReadStdoutCheck(ExceptionSink* xsink);
 
     DLLLOCAL bool processReadStderrCheck(ExceptionSink* xsink);
+
+    DLLLOCAL bool processWriteStdinCheck(ExceptionSink* xsink);
 
     //! Process exe arguments passed through constructor.
     DLLLOCAL void processArgs(const QoreListNode* arguments, std::vector<std::string>& out);
@@ -272,6 +303,7 @@ private:
             std::vector<std::string>& args,
             env_t env,
             const char* cwd,
+            int stdinFd,
             int stdoutFd,
             int stderrFd,
             const QoreHashNode* opts,
@@ -281,6 +313,7 @@ private:
             bool killOnParentExit);
 
     DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
+    DLLLOCAL void stopStdinFeeder();
 
     DLLLOCAL QoreStringNode* getString(QoreStringNode* str);
 
@@ -312,17 +345,33 @@ private:
         DLLLOCAL InputBuffer(const InputBuffer& a) = delete;
         DLLLOCAL InputBuffer& operator=(InputBuffer&& other) = delete;
         DLLLOCAL InputBuffer& operator=(const InputBuffer& other) = delete;
-        DLLLOCAL ~InputBuffer() {}
+        DLLLOCAL ~InputBuffer() {
+            if (stream_obj) {
+                ExceptionSink xs;
+                stream_obj->deref(&xs);
+            }
+        }
 
         //! Returns true if the buffer has an input stream
         DLLLOCAL bool hasStream() const {
             return (bool)stream;
         }
 
-        DLLLOCAL void setStream(InputStream* stream) {
+        //! Sets the stream and retains a reference to its QoreObject (for Qore-language InputStream subclasses)
+        DLLLOCAL void setStream(InputStream* stream, QoreObject* obj) {
             assert(stream);
             assert(!this->stream);
+            assert(!stream_obj);
             this->stream = stream;
+            obj->ref();
+            stream_obj = obj;
+        }
+
+        //! Returns the object of the stream for dereferencing outside locks, or nullptr
+        DLLLOCAL QoreObject* takeStreamObject() {
+            QoreObject* rv = stream_obj;
+            stream_obj = nullptr;
+            return rv;
         }
 
         DLLLOCAL InputStream* finalize(ExceptionSink* xsink) {
@@ -331,6 +380,40 @@ private:
             }
             stream->reassignThread(xsink);
             return stream.release();
+        }
+
+        //! Assigns the input stream to the stdin feeder thread; called on that thread
+        DLLLOCAL void reassignThread() {
+            if (stream && (stream->getThreadId() != q_gettid())) {
+                ExceptionSink xs;
+                stream->reassignThread(&xs);
+                if (xs) {
+                    stream.release()->deref(&xs);
+                }
+                bg_xsink->take(xs);
+            }
+        }
+
+        //! Releases the input stream from the stdin feeder thread; called on that thread
+        DLLLOCAL void unassignThread() {
+            if (stream && (stream->getThreadId() == q_gettid())) {
+                ExceptionSink xs;
+                stream->unassignThread(&xs);
+                bg_xsink->take(xs);
+            }
+        }
+
+        //! Returns the raw InputStream pointer (only called by the feeder thread that owns the stream)
+        DLLLOCAL InputStream* getStreamPtr() {
+            return *stream;
+        }
+
+        //! Reads a chunk from the attached InputStream on the feeder thread
+        DLLLOCAL int64 readStream(void* dest, size_t n, ExceptionSink* xsink) {
+            if (!stream) {
+                return 0;
+            }
+            return stream->read(dest, static_cast<int64>(n), xsink);
         }
 
         //! Get size of data currently in buffer.
@@ -386,6 +469,7 @@ private:
 
         BackgroundExceptionSink* bg_xsink;
         PrivateDataRefHolder<InputStream> stream;
+        QoreObject* stream_obj = nullptr;
     };
 
     //! Thread-safe output buffer. Used for storing data from child process's stdout and stderr.
@@ -679,6 +763,15 @@ private:
     //! Async context future required for running the context in new thread.
     std::future<void> m_asio_ctx_run_future;
 
+    //! Dedicated feeder thread future when opts.stdin is an InputStream (declared after m_sandbox).
+    std::future<void> m_stdin_feeder_future;
+
+    //! Wakeup pipe, stop flag, and registered Qore TID for the opts.stdin feeder thread.
+    std::atomic<bool> m_stdin_stop{false};
+    int m_stdin_stop_pipe[2] = {-1, -1};
+    std::mutex m_stdin_feeder_mtx{};
+    int m_stdin_feeder_tid = -1;
+
     //! Pipe used for writing to child process's stdin.
     boost::asio::writable_pipe m_in_pipe;
 
@@ -688,8 +781,10 @@ private:
     //! Pipe used for reading child process's stderr.
     boost::asio::readable_pipe m_err_pipe;
 
-    //! Mutex covering the @ref m_async_write_running variable.
-    std::mutex m_async_write_mtx{};
+    //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
+    QoreThreadLock m_async_write_lck;
+    QoreCondition m_async_write_cond;
+    bool m_async_write_stopped = false;
 
     //! Used for signifying that async_write operation is running.
     /**
@@ -858,6 +953,18 @@ private:
 
     //! Called by the I/O thread when it no longer runs the asio context
     DLLLOCAL void setIoEnded();
+
+    //! Mutex guarding transfer of direct stream descriptors in get*Stream().
+    std::mutex m_stream_mtx{};
+    //! Construction-time direct streaming flags and unretrieved OS pipe fds.
+    bool m_out_stream_enabled = false;
+    bool m_err_stream_enabled = false;
+    bool m_in_stream_enabled = false;
+    bool m_stdin_redirected = false;
+    bool m_stdin_stream_opt = false;
+    int m_out_stream_fd = -1;
+    int m_err_stream_fd = -1;
+    int m_in_stream_fd = -1;
 
     //! The PID of a detached process; 0 if the process has not been detached
     int detached_pid = 0;

@@ -401,6 +401,17 @@ p.wait();
     - \c path: a list of strings. It's a custom search path to find \c command
       in the Process constructors. If it's not given, the \c PATH of the current environment is used.
       This value is not passed to child's ENV at all.
+    - \c stdin: an opened %Qore @ref Qore::File "File" or @ref Qore::InputStream "InputStream" object (or
+      @ref nothing, which is ignored); standard input of the process will be read from this object.  A \c File object
+      stays open and owned by the caller: the child reads from its own copy of the file's descriptor.  An
+      \c InputStream object is read on a dedicated background feeder thread governed by the caller's sandbox until EOF
+      (which closes the child's stdin pipe) or child exit, and any exception raised by the stream is rethrown by
+      @ref wait().  Pollable streams (with @ref Qore::InputStream::supportsNonBlockingIo() "supportsNonBlockingIo()"
+      and a valid @ref Qore::InputStream::getPollableDescriptor() "getPollableDescriptor()") are multiplexed directly
+      against shutdown; non-pollable blocking streams are interrupted via cooperative thread cancellation when the
+      child exits or the @ref Process is destroyed, so custom %Qore @ref Qore::InputStream "InputStream" subclasses
+      should not swallow \c THREAD-CANCELLED.  When \c stdin is given, @ref write(), @ref closeStdin(), and
+      @ref getStdinStream() cannot be called (\c PROCESS-STREAM-ERROR).  Available since process 2.2.
     - \c stdout: an opened %Qore \c File or \c OutputStream object; standard output of the process will be redirected
       to this object.  A \c File object stays open and owned by the caller: the child writes to its own copy of the
       file's descriptor, so the same \c File object can also be given for \c stderr.  In case an \c OutputStream object is used here, the @ref readStdout() and
@@ -408,6 +419,23 @@ p.wait();
     - \c stderr: an opened %Qore \c File or \c OutputStream object; standard error output of the process will be
       redirected to this object.  In case an \c OutputStream object is used here, the @ref readStderr() and
       @ref readStderrBinary() methods cannot be called, or a \c PROCESS-STREAM-ERROR exception will be thrown.
+    - \c stream: a boolean, default @ref Qore::False "False".  When @ref Qore::True "True", enables direct OS pipe
+      streaming for all standard I/O channels not explicitly redirected (\c stdin, \c stdout, \c stderr) or
+      overridden by \c stdin_stream, \c stdout_stream, or \c stderr_stream.  Available since process 2.2.
+    - \c stdout_stream: a boolean, default @ref Qore::False "False" (or the value of \c stream if \c stdout is not
+      set).  When @ref Qore::True "True", stdout is not buffered by the background I/O thread and must be read via
+      @ref getStdoutStream() (which returns a @ref ProcessInputStream); calling @ref readStdout() or
+      @ref readStdoutBinary() throws \c PROCESS-STREAM-ERROR.  Cannot be combined with \c stdout
+      (\c PROCESS-OPTION-ERROR).  Available since process 2.2.
+    - \c stderr_stream: a boolean, default @ref Qore::False "False" (or the value of \c stream if \c stderr is not
+      set).  When @ref Qore::True "True", stderr is not buffered by the background I/O thread and must be read via
+      @ref getStderrStream() (which returns a @ref ProcessInputStream); calling @ref readStderr() or
+      @ref readStderrBinary() throws \c PROCESS-STREAM-ERROR.  Cannot be combined with \c stderr
+      (\c PROCESS-OPTION-ERROR).  Available since process 2.2.
+    - \c stdin_stream: a boolean, default @ref Qore::False "False" (or the value of \c stream if \c stdin is not
+      set).  When @ref Qore::True "True", stdin must be written via @ref getStdinStream() (which returns a
+      @ref ProcessOutputStream); calling @ref write() or @ref closeStdin() throws \c PROCESS-STREAM-ERROR.  Cannot be
+      combined with \c stdin (\c PROCESS-OPTION-ERROR).  Available since process 2.2.
     - \c encoding: a string specifying the character encoding for string output from @ref readStdout() and
       @ref readStderr() methods (default: \c "UTF-8").  When using a multi-byte encoding, partial characters at
       read boundaries will be buffered and prepended to the next read.  For binary data or non-text output, use
@@ -967,6 +995,81 @@ string sorted = p.readStdout(1000);
  */
 nothing Process::closeStdin() {
     priv->closeStdin(xsink);
+}
+
+//! Returns a @ref ProcessInputStream reading directly from the child process's standard output pipe
+/** Requires the \c stdout_stream or \c stream option to be set to @ref Qore::True "True" in @ref constructor().
+    Can only be called once per @ref Process instance; the returned stream owns the OS pipe descriptor independently
+    of the @ref Process object and provides kernel pipe backpressure without unbounded in-memory queuing.
+
+    @par Example:
+    @code{.py}
+Process p("sh", ("-c", "echo hello"), {"stdout_stream": True});
+StreamReader sr(p.getStdoutStream());
+*string line = sr.readLine();
+p.wait();
+    @endcode
+
+    @return a @ref ProcessInputStream connected to the child process's standard output
+
+    @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-FORK-ERROR in case the Process object was created in a parent process before fork()
+    @throw PROCESS-STREAM-ERROR if stdout streaming was not enabled in @ref constructor() or the stream was already retrieved
+
+    @see
+    - @ref ProcessInputStream
+    - @ref getStderrStream()
+    - @ref getStdinStream()
+
+    @since process 2.2
+ */
+ProcessInputStream Process::getStdoutStream() {
+    return priv->getStdoutStream(xsink);
+}
+
+//! Returns a @ref ProcessInputStream reading directly from the child process's standard error pipe
+/** Requires the \c stderr_stream or \c stream option to be set to @ref Qore::True "True" in @ref constructor().
+    Can only be called once per @ref Process instance; the returned stream owns the OS pipe descriptor independently
+    of the @ref Process object and provides kernel pipe backpressure without unbounded in-memory queuing.
+
+    @return a @ref ProcessInputStream connected to the child process's standard error
+
+    @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-FORK-ERROR in case the Process object was created in a parent process before fork()
+    @throw PROCESS-STREAM-ERROR if stderr streaming was not enabled in @ref constructor() or the stream was already retrieved
+
+    @see
+    - @ref ProcessInputStream
+    - @ref getStdoutStream()
+    - @ref getStdinStream()
+
+    @since process 2.2
+ */
+ProcessInputStream Process::getStderrStream() {
+    return priv->getStderrStream(xsink);
+}
+
+//! Returns a @ref ProcessOutputStream writing directly to the child process's standard input pipe
+/** Requires the \c stdin_stream or \c stream option to be set to @ref Qore::True "True" in @ref constructor().
+    Can only be called once per @ref Process instance; the returned stream owns the OS pipe descriptor independently
+    of the @ref Process object.  Calling @ref ProcessOutputStream::close() closes the pipe write end immediately to
+    signal EOF to the child process.
+
+    @return a @ref ProcessOutputStream connected to the child process's standard input
+
+    @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-FORK-ERROR in case the Process object was created in a parent process before fork()
+    @throw PROCESS-STREAM-ERROR if stdin streaming was not enabled in @ref constructor() or the stream was already retrieved
+
+    @see
+    - @ref ProcessOutputStream
+    - @ref getStdoutStream()
+    - @ref getStderrStream()
+
+    @since process 2.2
+ */
+ProcessOutputStream Process::getStdinStream() {
+    return priv->getStdinStream(xsink);
 }
 
 //! Read from child process's standard output.

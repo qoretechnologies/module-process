@@ -5,6 +5,23 @@
     @tableofcontents
 
     @section process_v2_2 process v2.2
+    - Added libqore streaming API support for child process standard I/O
+      (<a href="https://github.com/qoretechnologies/qore/issues/2126">issue 2126</a>):
+      - @ref Qore::Process::ProcessInputStream "ProcessInputStream" and
+        @ref Qore::Process::ProcessOutputStream "ProcessOutputStream" wrap the child process's OS pipe descriptors
+        directly with interruptible blocking I/O, non-blocking/timed I/O, kernel pipe backpressure, and independent
+        lifetime, composing directly with @ref Qore::StreamReader "StreamReader" and
+        @ref Qore::StreamWriter "StreamWriter".
+      - @ref Qore::Process::Process::getStdoutStream() "Process::getStdoutStream()",
+        @ref Qore::Process::Process::getStderrStream() "Process::getStderrStream()", and
+        @ref Qore::Process::Process::getStdinStream() "Process::getStdinStream()" return the direct streams when
+        opted in at construction with the new \c stream, \c stdout_stream, \c stderr_stream, or \c stdin_stream
+        options.
+      - The \c stdin constructor option now accepts a @ref Qore::InputStream "InputStream" (fed on a dedicated
+        sandboxed background thread, closing stdin at EOF) or a @ref Qore::File "File" object (@ref nothing is
+        ignored; other types now raise \c PROCESS-OPTION-ERROR).
+      - @ref Qore::Process::Process::closeStdin() "Process::closeStdin()" now waits on a condition variable instead
+        of polling with \c usleep().
     - Boost.Process v2 closes inherited descriptors automatically. Remove the obsolete <tt>close_fds</tt> option.
     - <tt>Process::getDescriptorCount()</tt> reports the number of open file descriptors for a process.
     - @ref Qore::Process::Process::getStartTime() "Process::getStartTime()" returns a value that identifies when a

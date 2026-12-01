@@ -5,6 +5,7 @@
 %requires process
 %requires QUnit
 %requires Util
+%requires FsUtil
 
 %exec-class Main
 
@@ -203,9 +204,13 @@ public class Main inherits QUnit::Test {
 
     waitDeadTest() {
         Process p(getTestValue("testSleep"), 10000, {"path" : (m_prefix,)});
-        sleep(1);
+        on_exit if (p.running()) {
+            p.terminate();
+            p.wait(30s);
+        }
+        # SIGKILL ends the child at any point of its start, so it is sent at once
         assertEq(0, kill(p.id(), SIGKILL));
-        p.wait();
+        assertTrue(p.wait(60s), "the killed process ends");
         assertFalse(p.running(), "process should not be running after wait");
     }
 
@@ -454,19 +459,15 @@ public class Main inherits QUnit::Test {
         assertNothing(p.readStdoutBinary(1000));
         assertNothing(p.readStderrBinary(1000));
 
-        p.write(str);
-
-        string b1;
-        # sleep to make sure that there is some stdout data ready
-        while (True) {
-            *string rd = p.readStdout(1);
-            if (rd) {
-                b1 = rd;
-                break;
-            }
-            usleep(50ms);
+        # a child left running by a failure is killed
+        on_exit if (p.running()) {
+            p.terminate();
         }
 
+        p.write(str);
+
+        # the timed read returns as soon as the child has written to its stdout
+        string b1 = p.readStdout(1, 60s) ?? "";
         assertEq("t", b1, "byte 1 stdout read test");
         string b2 = p.readStdout(2);
         assertEq("ex", b2, "byte 2 stdout read test");
@@ -474,7 +475,8 @@ public class Main inherits QUnit::Test {
         b2 = p.readStdout(1000);
         assertEq(str.substr(3), b2);
 
-        b1 = p.readStderr(1);
+        # the child writes to its stderr after its stdout: the timed read waits for it
+        b1 = p.readStderr(1, 60s) ?? "";
         assertEq("1", b1, "byte 1 stderr read test");
         b2 = p.readStderr(2);
         assertEq("23", b2, "byte 2 stderr read test");
@@ -494,15 +496,25 @@ public class Main inherits QUnit::Test {
 
         p.write(testStr + "\n");
 
+        # each timed read returns as soon as there is output; NOTHING means that the output has ended or that none
+        # came in the time limit
         b1 = "";
         while (b1.size() < testStr.size()) {
-            b1 += p.readStderr(1000);
+            *string rd = p.readStderr(1000, 60s);
+            if (!exists rd) {
+                break;
+            }
+            b1 += rd;
         }
         assertEq(testStr, b1);
 
         b1 = "";
         while (b1.size() < testStr.size()) {
-            b1 += p.readStdout(1000);
+            *string rd = p.readStdout(1000, 60s);
+            if (!exists rd) {
+                break;
+            }
+            b1 += rd;
         }
         assertEq(testStr, b1);
 
@@ -516,14 +528,13 @@ public class Main inherits QUnit::Test {
         # check partial multi-byte string retrieval
         str = "ステップの例";
         p = new Process("test_utf8.q", opts);
-        # read 1 byte of stdout
-        while (True) {
-            *string rd = p.readStdout(1);
-            if (rd) {
-                b1 = rd;
-                break;
-            }
-            usleep(50ms);
+        # the child has written all of its output when it has ended
+        assertTrue(p.wait(60s), "the UTF-8 child ends");
+        # read 1 byte of stdout at a time: a partial character is buffered and returned with the read that completes
+        # it, at most 4 bytes for UTF-8
+        b1 = "";
+        for (int i = 0; i < 4 && !b1; ++i) {
+            b1 = p.readStdout(1) ?? "";
         }
         assertEq(str.substr(0, 1), b1);
         assertEq(str[1..], p.readStdout(100));
@@ -753,39 +764,24 @@ public class Main inherits QUnit::Test {
         };
         {
             Process p("test_cwd.q", opts);
-            # wait so there is surely stdout output
-            string e;
-            while (True) {
-                *string str = p.readStdout(1000);
-                if (str) {
-                    e = str;
-                    break;
-                }
-                usleep(50ms);
+            on_exit if (p.running()) {
+                p.terminate();
             }
-
-            assertEq(opts.cwd, e, "cwd value read from stdout");
-
-            p.wait();
+            # the child has written all of its output when it has ended
+            assertTrue(p.wait(60s), "the child ends");
             assertEq(0, p.exitCode(), "process exit code");
+            assertEq(opts.cwd, p.readStdout(1000), "cwd value read from stdout");
         }
 
         {
             Process p("test_cwd.q", opts);
-            binary e;
-            while (True) {
-                *binary bin = p.readStdoutBinary(1000);
-                if (bin) {
-                    e = bin;
-                    break;
-                }
-                usleep(50ms);
+            on_exit if (p.running()) {
+                p.terminate();
             }
-
-            assertEq(opts.cwd, e.toString(), "cwd value read from stdout");
-
-            p.wait();
+            # the child has written all of its output when it has ended
+            assertTrue(p.wait(60s), "the child ends");
             assertEq(0, p.exitCode(), "process exit code");
+            assertEq(opts.cwd, (p.readStdoutBinary(1000) ?? binary()).toString(), "cwd value read from stdout");
         }
     }
 
@@ -858,6 +854,10 @@ public class Main inherits QUnit::Test {
         assertEq(NOTHING, p.readStderr(1000, 200));
 
         p.write("lorem ipsum"); # shouldn't throw
+
+        # the detached child is ended and collected; it was left as a zombie of this process for the rest of the run
+        p.terminate();
+        assertTrue(p.wait(), "a wait on the terminated detached process");
     }
 
     waitTimeoutTest() {
@@ -976,7 +976,17 @@ public class Main inherits QUnit::Test {
         # The parent forks a child that exits immediately, waits until it has exited without reaping it, so that it is
         # a zombie, prints its PID, and then sleeps without reaping it; the wait uses waitid(WNOWAIT) where Python has
         # it, and otherwise (macOS, the BSDs) a kqueue exit event, which is reported once the child has ended
-        string script = tmp_location() + DirSep + "zombie_creator.py";
+        # the script is in a directory of this run's own: runs of this test at the same time would otherwise write
+        # and remove each other's script
+        string script_dir = make_tmp_dir("process-zombie-");
+        string script = script_dir + DirSep + "zombie_creator.py";
+        # removed after the script's process has been terminated (on_exit blocks run in reverse order)
+        on_exit {
+            if (is_file(script)) {
+                unlink(script);
+            }
+            rmdir(script_dir);
+        }
         {
             File f();
             f.open(script, O_CREAT|O_WRONLY|O_TRUNC, 0755);
@@ -1006,7 +1016,6 @@ public class Main inherits QUnit::Test {
         # the script sleeps until it is terminated, also when an assertion fails
         on_exit {
             p.terminate();
-            unlink(script);
         }
 
         # Read the PID of the zombie from stdout; the time limit only guards against a hung script
@@ -1441,7 +1450,7 @@ public class Main inherits QUnit::Test {
         # a second detach() took the PID of the released handle, -1, and the process was then checked and waited for
         # as any child of this process
         {
-            Process p("sh", ("-c", sprintf("cat %s >/dev/null; exit 3", fifo)));
+            Process p("sh", ("-c", sprintf("%s >/dev/null; exit 3", fifoReader(fifo))));
             int pid = p.id();
             p.detach();
             p.detach();
@@ -1495,7 +1504,7 @@ public class Main inherits QUnit::Test {
         {
             int pid;
             {
-                Process q("sh", ("-c", sprintf("cat %s >/dev/null; exit 4", fifo)));
+                Process q("sh", ("-c", sprintf("%s >/dev/null; exit 4", fifoReader(fifo))));
                 pid = q.id();
                 q.detach();
             }
@@ -1531,7 +1540,7 @@ public class Main inherits QUnit::Test {
 
         # a detached child of this process
         {
-            Process p("sh", ("-c", sprintf("cat %s >/dev/null", fifo)));
+            Process p("sh", ("-c", sprintf("%s >/dev/null", fifoReader(fifo))));
             p.detach();
             hash<auto> rv = cancelBlockedWait(p, -1);
             assertEq("THREAD-CANCELLED", rv.err, "a wait on a detached process ends with the cancellation");
@@ -1600,22 +1609,33 @@ public class Main inherits QUnit::Test {
         return fifo;
     }
 
-    #! Opens the given FIFO for writing and closes it, so that a process reading it reaches its end
+    #! Returns a shell command that reads the given FIFO until releaseFifoReader() releases it
+    /** The reader ends with the byte that releaseFifoReader() writes, not with the end of the FIFO: on macOS, a FIFO is
+        a pair of local sockets, and when its last writer closes it while the reader's read() is about to sleep (the
+        receive drops the socket lock to update the sender, and then checks again only for data), the end is not seen
+        and the reader sleeps for ever although the FIFO has no writer; a byte that arrives then is seen
+    */
+    private string fifoReader(string fifo) {
+        return sprintf("head -c 1 %s", fifo);
+    }
+
+    #! Writes a byte to the given FIFO and closes it, so that the process reading it with fifoReader() ends
     /** The open waits for the reader to open the FIFO, so the reader is released whether or not it has started reading
     */
     private releaseFifoReader(string fifo) {
         File w();
         w.open2(fifo, O_WRONLY);
+        w.write("x");
         w.close();
     }
 
-    #! Starts a process that reads the given FIFO to its end and is not a child of this process
+    #! Starts a process that reads the given FIFO until it is released and is not a child of this process
     /** The shell that starts it exits at once, so the process is reparented
 
         @return the PID of the process
     */
     private int startReparentedReader(string fifo) {
-        Process sh("sh", ("-c", sprintf("cat %s >/dev/null 2>&1 & echo $!", fifo)));
+        Process sh("sh", ("-c", sprintf("%s >/dev/null 2>&1 & echo $!", fifoReader(fifo))));
         sh.wait();
         int pid = sh.readStdout(100).toInt();
         assertTrue(Process::checkPid(pid), "the reparented reader runs");
@@ -1778,19 +1798,76 @@ public class Main inherits QUnit::Test {
         assertEq(0, p.exitCode(), "Exit code should be 0");
     }
 
+    #! reads the stdout of a process until it holds the given line; returns True if the line was read
+    /** the read also ends when the process closes its stdout or when the time limit passes; \a out gets what was read
+    */
+    static bool waitForStdoutLine(Process p, string line, timeout limit, reference<string> out) {
+        string marker = line + "\n";
+        date end = now_us() + milliseconds(limit);
+        while (out.find(marker) == -1) {
+            int left = (end - now_us()).durationMilliseconds();
+            if (left <= 0) {
+                return False;
+            }
+            # returns as soon as there is output, and with NOTHING at once when the output has ended
+            *string str = p.readStdout(4096, left);
+            if (!exists str) {
+                # the output has ended or the time limit has passed
+                return out.find(marker) != -1;
+            }
+            out += str;
+        }
+        return True;
+    }
+
     sendSignalTest() {
-        # Test graceful termination with SIGTERM
+        # a child whose SIGTERM handler runs and ends it; the signal is sent once the child reports on its stdout that
+        # its handler is installed, as a signal sent earlier could end the child before the handler is installed
         {
             Process p("test_signal.q", {"path": (m_prefix,)});
-            sleep(200ms);  # Give process time to set up signal handler
+            # the child is killed if the test fails, so that it never outlives it
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(30s);
+            }
+
+            string out = "";
+            assertTrue(waitForStdoutLine(p, "ready", 60s, \out), sprintf("the child reports its SIGTERM handler; "
+                "stdout: %y", out));
             assertTrue(p.running(), "Process should be running");
 
             assertTrue(p.sendSignal(SIGTERM), "sendSignal should return true");
 
-            # Wait for graceful shutdown
-            assertTrue(p.wait(5s), "Process should exit after SIGTERM");
-            # Note: exit code varies by platform - don't assert on specific value
-            # The important thing is the process terminated after receiving the signal
+            assertTrue(p.wait(60s), "the process ends after SIGTERM");
+            assertEq(0, p.exitCode(), "the child ends with 0 after its SIGTERM handler has run");
+            out += p.readStdout(4096) ?? "";
+            assertEq("ready\nSIGTERM received\n", out, "the SIGTERM handler of the child has run");
+        }
+
+        # the wait for a line ends when the output of the child ends without it
+        {
+            Process p(getTestValue("testTrue"), {"path": (m_prefix,)});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(30s);
+            }
+            string out = "";
+            assertFalse(waitForStdoutLine(p, "ready", 60s, \out), "no line from a child that ends without output");
+            assertEq("", out);
+            assertTrue(p.wait(60s));
+        }
+
+        # the wait for a line ends with its time limit while the child runs without output
+        {
+            Process p(getTestValue("testSleep"), (60,), {"path": (m_prefix,)});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(30s);
+            }
+            string out = "";
+            assertFalse(waitForStdoutLine(p, "ready", 100ms, \out), "no line from a child that writes nothing");
+            assertEq("", out);
+            assertTrue(p.running(), "the child runs after the time limit of the wait");
         }
 
         # Test sending signal to already-terminated process
@@ -1903,11 +1980,9 @@ public class Main inherits QUnit::Test {
 
         # Send first line (echoed to stdout)
         p.write("hello\n");
-        sleep(100ms);
 
         # Send second line (echoed to stdout and stderr)
         p.write("world\n");
-        sleep(100ms);
 
         # Send exit code
         p.write("0\n");
@@ -2185,7 +2260,6 @@ public class Main inherits QUnit::Test {
         # This is a critical safety test - if this fails, it could kill all user processes
         {
             Process p("sleep", ("1",));
-            sleep(100ms);
             int originalPid = p.id();
             assertTrue(originalPid > 0, "PID should be positive");
             p.terminate();
@@ -2560,7 +2634,7 @@ sub run(OutputStream stream) {
         on_exit unlink(result);
 
         # the parent's child runs until the FIFO is released
-        Process p("sh", ("-c", sprintf("cat %s >/dev/null; echo done", fifo)));
+        Process p("sh", ("-c", sprintf("%s >/dev/null; echo done", fifoReader(fifo))));
         int pid = fork();
         if (!pid) {
             # the child

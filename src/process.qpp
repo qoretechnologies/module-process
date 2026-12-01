@@ -32,6 +32,8 @@ DLLLOCAL const TypedHashDecl* hashdeclProcessResult;
 DLLLOCAL const TypedHashDecl* hashdeclResourceUsageInfo;
 DLLLOCAL const TypedHashDecl* hashdeclSystemMemoryInfo;
 
+DLLLOCAL QoreClass* initProcessInputStreamClass(QoreNamespace& ns);
+DLLLOCAL QoreClass* initProcessOutputStreamClass(QoreNamespace& ns);
 DLLLOCAL QoreClass* initProcessClass(QoreNamespace& ns);
 
 // the fork handlers of the process-wide locks of the module (QC_Process.qpp)
@@ -57,6 +59,8 @@ static void process_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink
     hashdeclResourceUsageInfo = init_hashdecl_ResourceUsageInfo(ProcessNS);
     hashdeclSystemMemoryInfo = init_hashdecl_SystemMemoryInfo(ProcessNS);
 
+    ProcessNS.addSystemClass(initProcessInputStreamClass(ProcessNS));
+    ProcessNS.addSystemClass(initProcessOutputStreamClass(ProcessNS));
     ProcessNS.addSystemClass(initProcessClass(ProcessNS));
 }
 

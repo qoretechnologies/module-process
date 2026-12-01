@@ -582,16 +582,74 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
         if (!getLimit("processes", limits.hasProcesses, limits.processes)) return;
     }
 
-    // not yet supported; not possible to read from an input stream with a timeout or to read all data available
-    //optsStdin(opts, xsink);
+    // Parse direct streaming options: 'stream', 'stdout_stream', 'stderr_stream', 'stdin_stream'
+    auto parseBoolOpt = [&](const char* key, bool& hasKey, bool& val) -> bool {
+        hasKey = false;
+        val = false;
+        if (opts && opts->existsKey(key)) {
+            QoreValue n = opts->getKeyValue(key);
+            if (n.getType() != NT_BOOLEAN) {
+                xsink->raiseException("PROCESS-OPTION-ERROR", "Process option '%s' requires a 'bool' argument; "
+                    "type '%s' instead", key, n.getTypeName());
+                return false;
+            }
+            hasKey = true;
+            val = n.getAsBool();
+        }
+        return true;
+    };
+
+    bool hasStreamAll = false, streamAll = false;
+    bool hasOutStream = false, outStream = false;
+    bool hasErrStream = false, errStream = false;
+    bool hasInStream = false, inStream = false;
+    if (!parseBoolOpt("stream", hasStreamAll, streamAll)
+            || !parseBoolOpt("stdout_stream", hasOutStream, outStream)
+            || !parseBoolOpt("stderr_stream", hasErrStream, errStream)
+            || !parseBoolOpt("stdin_stream", hasInStream, inStream)) {
+        return;
+    }
+
+    bool hasStdoutOpt = opts && opts->existsKey("stdout");
+    bool hasStderrOpt = opts && opts->existsKey("stderr");
+    bool hasStdinOpt = opts && opts->existsKey("stdin") && !opts->getKeyValue("stdin").isNothing();
+
+    if (hasOutStream && outStream && hasStdoutOpt) {
+        xsink->raiseException("PROCESS-OPTION-ERROR",
+            "Process options 'stdout' and 'stdout_stream' cannot be combined");
+        return;
+    }
+    if (hasErrStream && errStream && hasStderrOpt) {
+        xsink->raiseException("PROCESS-OPTION-ERROR",
+            "Process options 'stderr' and 'stderr_stream' cannot be combined");
+        return;
+    }
+    if (hasInStream && inStream && hasStdinOpt) {
+        xsink->raiseException("PROCESS-OPTION-ERROR",
+            "Process options 'stdin' and 'stdin_stream' cannot be combined");
+        return;
+    }
+
+    m_out_stream_enabled = hasOutStream ? outStream : (streamAll && !hasStdoutOpt);
+    m_err_stream_enabled = hasErrStream ? errStream : (streamAll && !hasStderrOpt);
+    m_in_stream_enabled = hasInStream ? inStream : (streamAll && !hasStdinOpt);
 
     // duplicates of the descriptors of the File objects given; they are closed when the constructor returns, since
     // the child has its own copies once it has been launched
+    int stdinFD = optsStdin(opts, xsink);
+    ON_BLOCK_EXIT(close_output_fd, stdinFD);
+    if (stdinFD != -1) {
+        m_stdin_redirected = true;
+    } else if (m_in_buf.hasStream()) {
+        m_stdin_stream_opt = true;
+    }
     int stdoutFD = optsStdout("stdout", opts, xsink);
     ON_BLOCK_EXIT(close_output_fd, stdoutFD);
     int stderrFD = optsStdout("stderr", opts, xsink);
     ON_BLOCK_EXIT(close_output_fd, stderrFD);
     if (xsink->isException()) {
+        // restore any already-unassigned streams on option error before returning
+        finalizeStreams(xsink);
         return;
     }
 
@@ -623,6 +681,7 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
     if (check_sandbox_access(effectivePath.string().c_str(), QSEC_EXECUTE, xsink)
             || (opts && opts->existsKey("cwd") && check_sandbox_read(cwd.c_str(), xsink))
             || qore_check_cancel(xsink, "Process::constructor")) {
+        finalizeStreams(xsink);
         return;
     }
 
@@ -631,8 +690,8 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
 
     // launch child process
     try {
-        launchChild(xsink, effectivePath, exeArgs, env, cwd.c_str(), stdoutFD, stderrFD, opts, setNice, niceValue,
-            limits, killOnParentExit);
+        launchChild(xsink, effectivePath, exeArgs, env, cwd.c_str(), stdinFD, stdoutFD, stderrFD, opts, setNice,
+            niceValue, limits, killOnParentExit);
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
     }
@@ -648,12 +707,36 @@ ProcessPriv::~ProcessPriv() {
     // process object.  Members are destroyed in reverse order of declaration, which destroys all of them before the
     // future that joins the thread, so the thread must be stopped and joined here, before anything it uses is
     // destroyed.
+    stopStdinFeeder();
+    if (m_stdin_feeder_future.valid()) {
+        m_stdin_feeder_future.wait();
+    }
     if (m_asio_ctx_run_future.valid()) {
         m_asio_ctx.stop();
         m_asio_ctx_run_future.wait();
     }
     // in case the object is obliterated (exception in constructor), the destructor is not run
     releaseProcess();
+    if (m_stdin_stop_pipe[0] != -1) {
+        ::close(m_stdin_stop_pipe[0]);
+        m_stdin_stop_pipe[0] = -1;
+    }
+    if (m_stdin_stop_pipe[1] != -1) {
+        ::close(m_stdin_stop_pipe[1]);
+        m_stdin_stop_pipe[1] = -1;
+    }
+    if (m_out_stream_fd != -1) {
+        ::close(m_out_stream_fd);
+        m_out_stream_fd = -1;
+    }
+    if (m_err_stream_fd != -1) {
+        ::close(m_err_stream_fd);
+        m_err_stream_fd = -1;
+    }
+    if (m_in_stream_fd != -1) {
+        ::close(m_in_stream_fd);
+        m_in_stream_fd = -1;
+    }
     if (end_fd != -1) {
         ::close(end_fd);
     }
@@ -792,42 +875,72 @@ std::string ProcessPriv::optsCwd(const QoreHashNode* opts, ExceptionSink* xsink)
     return ret;
 }
 
-void ProcessPriv::optsStdin(const QoreHashNode* opts, ExceptionSink* xsink) {
+int ProcessPriv::optsStdin(const QoreHashNode* opts, ExceptionSink* xsink) {
+    int ret = -1;
     if (!opts || !opts->existsKey("stdin")) {
-        return;
+        return ret;
     }
     QoreValue n = opts->getKeyValue("stdin");
+    if (n.isNothing()) {
+        return ret;
+    }
     if (n.getType() != NT_OBJECT) {
         xsink->raiseException("PROCESS-OPTION-ERROR",
-            "Process constructor option 'stdin' must be an "
-            "InputStream object; got type '%s' instead",
+            "Process constructor option 'stdin' must be a "
+            "File or InputStream object; got type '%s' instead",
             n.getTypeName()
         );
-        return;
+        return ret;
     }
 
-    // if the above returns NT_OBJECT, then the following line must succeed
     QoreObject* obj = n.get<QoreObject>();
 
-    // see if a usable class is accessible in this call
+    // check for InputStream first
     ClassAccess access;
     bool in_hierarchy = obj->getClass()->inHierarchy(*QC_INPUTSTREAM, access);
-    if (!in_hierarchy || access != Public) {
-        xsink->raiseException("PROCESS-OPTION-ERROR", "Process constructor option 'stdin' expecting an object "
-            "of class 'OutputStream'; got an object of class '%s' instead",
-            obj->getClassName());
-        return;
+    if (in_hierarchy && access == Public) {
+        PrivateDataRefHolder<InputStream> stream(obj, CID_INPUTSTREAM, xsink);
+        if (*xsink) {
+            xsink->appendLastDescription(" (while processing Process constructor option 'stdin' expecting "
+                "a valid InputStream object)");
+            return ret;
+        }
+        stream->unassignThread(xsink);
+        if (*xsink) {
+            return ret;
+        }
+        m_in_buf.setStream(stream.release(), obj);
+        return ret;
     }
 
-    PrivateDataRefHolder<InputStream> stream(obj, CID_INPUTSTREAM, xsink);
-    if (*xsink) {
-        // an exception has already been thrown here
-        xsink->appendLastDescription(" (while processing Process constructor option 'stdin' expecting "
-            "a valid Inputstream object)");
-        return;
+    // check for File
+    in_hierarchy = obj->getClass()->inHierarchy(*QC_FILE, access);
+    if (!in_hierarchy || access != Public) {
+        xsink->raiseException("PROCESS-OPTION-ERROR", "Process constructor option 'stdin' expecting an object "
+            "of class 'File' or 'InputStream'; got an object of class '%s' instead",
+            obj->getClassName());
+        return ret;
     }
-    stream->unassignThread(xsink);
-    m_in_buf.setStream(stream.release());
+
+    PrivateDataRefHolder<File> file(obj, CID_FILE, xsink);
+    if (*xsink) {
+        xsink->appendLastDescription(" (while processing Process constructor option 'stdin' expecting "
+            "a valid File object)");
+        return ret;
+    }
+    if (!file->isOpen()) {
+        xsink->raiseException("PROCESS-OPTION-ERROR", "File object given with Process constructor option "
+            "'stdin' is not open");
+        return ret;
+    }
+    // duplicate descriptor with FD_CLOEXEC so caller keeps File open and owned
+    ret = fcntl(file->getFD(), F_DUPFD_CLOEXEC, 3);
+    if (ret == -1) {
+        xsink->raiseErrnoException("PROCESS-OPTION-ERROR", errno, "cannot use the File object given with "
+            "Process constructor option 'stdin'");
+        return -1;
+    }
+    return ret;
 }
 
 int ProcessPriv::optsStdout(const char* keyName, const QoreHashNode* opts, ExceptionSink* xsink) {
@@ -999,10 +1112,10 @@ bool ProcessPriv::processReadStdoutCheck(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
     }
-    if (m_out_buf.hasStream()) {
+    if (m_out_buf.hasStream() || m_out_stream_enabled) {
         if (xsink) {
-            xsink->raiseException("PROCESS-STREAM-ERROR", "stdout cannot be read from the process as it's attached " \
-                "to an output stream");
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stdout cannot be read from the process as it is "
+                "attached to a stream");
         }
         return false;
     }
@@ -1013,10 +1126,24 @@ bool ProcessPriv::processReadStderrCheck(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
     }
-    if (m_err_buf.hasStream()) {
+    if (m_err_buf.hasStream() || m_err_stream_enabled) {
         if (xsink) {
-            xsink->raiseException("PROCESS-STREAM-ERROR", "stderr cannot be read from the process as it's attached " \
-                "to an output stream");
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stderr cannot be read from the process as it is "
+                "attached to a stream");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool ProcessPriv::processWriteStdinCheck(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return false;
+    }
+    if (m_stdin_stream_opt || m_in_stream_enabled || m_stdin_redirected) {
+        if (xsink) {
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stdin cannot be written directly as it is "
+                "attached to a stream or file");
         }
         return false;
     }
@@ -1076,14 +1203,16 @@ void ProcessPriv::prepareClosures() {
 
     // stdin setup
     m_on_stdin_complete = [this](const boost::system::error_code& ec, size_t n) {
-        std::lock_guard<std::mutex> lock(m_async_write_mtx);
+        AutoLocker al(m_async_write_lck);
 
         // delete already written data from stdin vector
         m_in_vec.erase(m_in_vec.begin(), m_in_vec.begin() + n);
 
         // check error
         if (ec) {
-            --m_async_write_running;
+            if (--m_async_write_running == 0) {
+                m_async_write_cond.broadcast();
+            }
             return;
         }
 
@@ -1101,7 +1230,9 @@ void ProcessPriv::prepareClosures() {
             return;
         }
 
-        --m_async_write_running;
+        if (--m_async_write_running == 0) {
+            m_async_write_cond.broadcast();
+        }
     };
 }
 
@@ -1122,6 +1253,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         std::vector<std::string>& args,
         env_t env,
         const char* cwd,
+        int stdinFd,
         int stdoutFd,
         int stderrFd,
         const QoreHashNode* opts,
@@ -1172,31 +1304,71 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 
     bp::process_environment penv = bp::process_environment(env);
 
-    if (stdoutFd != -1 && stderrFd != -1) {
-        m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
-            bp::process_stdio{m_in_pipe, stdoutFd, stderrFd},
-            bp::process_start_dir(cwd),
-            penv
-        );
-    } else if (stdoutFd != -1) {
-        m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
-            bp::process_stdio{m_in_pipe, stdoutFd, m_err_pipe},
-            bp::process_start_dir(cwd),
-            penv
-        );
-    } else if (stderrFd != -1) {
-        m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
-            bp::process_stdio{m_in_pipe, m_out_pipe, stderrFd},
-            bp::process_start_dir(cwd),
-            penv
-        );
-    } else {
-        m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
-            bp::process_stdio{m_in_pipe, m_out_pipe, m_err_pipe},
-            bp::process_start_dir(cwd),
-            penv
-        );
+    auto make_stdio = [&]() -> bp::process_stdio {
+        if (stdinFd != -1) {
+            if (stdoutFd != -1 && stderrFd != -1) {
+                return bp::process_stdio{stdinFd, stdoutFd, stderrFd};
+            } else if (stdoutFd != -1) {
+                return bp::process_stdio{stdinFd, stdoutFd, m_err_pipe};
+            } else if (stderrFd != -1) {
+                return bp::process_stdio{stdinFd, m_out_pipe, stderrFd};
+            }
+            return bp::process_stdio{stdinFd, m_out_pipe, m_err_pipe};
+        }
+        if (stdoutFd != -1 && stderrFd != -1) {
+            return bp::process_stdio{m_in_pipe, stdoutFd, stderrFd};
+        } else if (stdoutFd != -1) {
+            return bp::process_stdio{m_in_pipe, stdoutFd, m_err_pipe};
+        } else if (stderrFd != -1) {
+            return bp::process_stdio{m_in_pipe, m_out_pipe, stderrFd};
+        }
+        return bp::process_stdio{m_in_pipe, m_out_pipe, m_err_pipe};
+    };
+
+    // Create the stdin feeder wakeup pipe BEFORE spawning the child so a pipe failure does not leave an
+    // orphaned child and the descriptors are already FD_CLOEXEC and O_NONBLOCK before any concurrent fork.
+    if (m_stdin_stream_opt) {
+#ifdef HAVE_PIPE2
+        if (::pipe2(m_stdin_stop_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                "cannot create wakeup pipe for stdin InputStream feeder");
+            return;
+        }
+#else
+        if (::pipe(m_stdin_stop_pipe) != 0) {
+            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                "cannot create wakeup pipe for stdin InputStream feeder");
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (::fcntl(m_stdin_stop_pipe[i], F_SETFD, FD_CLOEXEC) < 0) {
+                int err = errno;
+                ::close(m_stdin_stop_pipe[0]);
+                ::close(m_stdin_stop_pipe[1]);
+                m_stdin_stop_pipe[0] = m_stdin_stop_pipe[1] = -1;
+                xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", err,
+                    "cannot set FD_CLOEXEC on wakeup pipe for stdin InputStream feeder");
+                return;
+            }
+            int fl = ::fcntl(m_stdin_stop_pipe[i], F_GETFL, 0);
+            if (fl < 0 || ::fcntl(m_stdin_stop_pipe[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+                int err = errno;
+                ::close(m_stdin_stop_pipe[0]);
+                ::close(m_stdin_stop_pipe[1]);
+                m_stdin_stop_pipe[0] = m_stdin_stop_pipe[1] = -1;
+                xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", err,
+                    "cannot set O_NONBLOCK on wakeup pipe for stdin InputStream feeder");
+                return;
+            }
+        }
+#endif
     }
+
+    m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
+        make_stdio(),
+        bp::process_start_dir(cwd),
+        penv
+    );
 
     // the child cannot have been reaped yet: it is reaped by the asynchronous wait, which runs in the I/O thread
     child_pid = m_process->id();
@@ -1208,26 +1380,68 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         }
     );
 
+    // Release OS pipe fds directly for construction-time streaming pipes before setting io_running and starting
+    // the I/O thread, so a failure here never leaves io_running set without a running I/O thread.
+    boost::system::error_code release_ec;
+    if (m_out_stream_enabled) {
+        m_out_stream_fd = m_out_pipe.release(release_ec);
+        if (release_ec) {
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot detach stdout pipe for streaming: %s",
+                release_ec.message().c_str());
+            return;
+        }
+        m_out_buf.setEnded();
+    } else if (stdoutFd == -1) {
+        boost::asio::async_read(m_out_pipe, m_out_asiobuf, boost::asio::transfer_at_least(1),
+            m_on_stdout_complete);
+    } else {
+        m_out_buf.setEnded();
+    }
+
+    if (m_err_stream_enabled) {
+        m_err_stream_fd = m_err_pipe.release(release_ec);
+        if (release_ec) {
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot detach stderr pipe for streaming: %s",
+                release_ec.message().c_str());
+            return;
+        }
+        m_err_buf.setEnded();
+    } else if (stderrFd == -1) {
+        boost::asio::async_read(m_err_pipe, m_err_asiobuf, boost::asio::transfer_at_least(1),
+            m_on_stderr_complete);
+    } else {
+        m_err_buf.setEnded();
+    }
+
+    int stdin_feeder_fd = -1;
+    ON_BLOCK_EXIT([&stdin_feeder_fd]() {
+        if (stdin_feeder_fd >= 0) {
+            ::close(stdin_feeder_fd);
+            stdin_feeder_fd = -1;
+        }
+    });
+    if (m_in_stream_enabled) {
+        m_in_stream_fd = m_in_pipe.release(release_ec);
+        if (release_ec) {
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot detach stdin pipe for streaming: %s",
+                release_ec.message().c_str());
+            return;
+        }
+    } else if (m_stdin_stream_opt) {
+        stdin_feeder_fd = m_in_pipe.release(release_ec);
+        if (release_ec) {
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot detach stdin pipe for InputStream: %s",
+                release_ec.message().c_str());
+            return;
+        }
+    }
+
     {
         std::unique_lock<std::mutex> lock(mtx_process_status);
         assert(!running_flag);
         running_flag = true;
         // the I/O thread, started below, reaps the child
         io_running = true;
-    }
-
-    // create async read operations; output redirected to a file is never read into the buffer
-    if (stdoutFd == -1) {
-        boost::asio::async_read(m_out_pipe, m_out_asiobuf, boost::asio::transfer_at_least(1),
-            m_on_stdout_complete);
-    } else {
-        m_out_buf.setEnded();
-    }
-    if (stderrFd == -1) {
-        boost::asio::async_read(m_err_pipe, m_err_asiobuf, boost::asio::transfer_at_least(1),
-            m_on_stderr_complete);
-    } else {
-        m_err_buf.setEnded();
     }
 
     // the output streams given run Qore code on the I/O thread, which serves only this object: they are governed by
@@ -1299,6 +1513,12 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 m_out_buf.setEnded();
                 m_err_buf.setEnded();
             }
+            // wake any closeStdin() waiter if the I/O thread ended with a pending async write
+            {
+                AutoLocker al(m_async_write_lck);
+                m_async_write_stopped = true;
+                m_async_write_cond.broadcast();
+            }
             // the child is no longer waited for here
             setIoEnded();
             signal_started();
@@ -1324,6 +1544,338 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     if (unregistered) {
         xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot register the thread that writes the output of the "
             "process to the output streams given with Qore");
+        return;
+    }
+
+    if (m_stdin_stream_opt) {
+        int feed_fd = stdin_feeder_fd;
+        stdin_feeder_fd = -1;
+        QoreProgram* caller_pgm = getProgram();
+        if (caller_pgm) {
+            caller_pgm->depRef();
+        }
+        stream_cnt.inc();
+        QoreCounter stdin_started(1);
+        bool stdin_unregistered = false;
+        try {
+            m_stdin_feeder_future = std::async(std::launch::async,
+                [this, feed_fd, caller_pgm, &stdin_started, &stdin_unregistered] {
+                    int wfd = feed_fd;
+                    bool signaled = false;
+                    auto signal_started = [&stdin_started, &signaled]() {
+                        if (!signaled) {
+                            signaled = true;
+                            stdin_started.dec(nullptr);
+                        }
+                    };
+                    // Guarantee cleanup on every exit path, including unexpected C++ exceptions.
+                    ON_BLOCK_EXIT([this, &wfd, caller_pgm, &signal_started]() {
+                        if (wfd >= 0) {
+                            ::close(wfd);
+                            wfd = -1;
+                        }
+                        if (caller_pgm) {
+                            caller_pgm->depDeref();
+                        }
+                        signal_started();
+                        stream_cnt.dec(nullptr);
+                    });
+
+                    bool registered = q_register_foreign_thread() == QFT_OK;
+                    if (!registered) {
+                        stdin_unregistered = true;
+                        return;
+                    }
+                    ON_BLOCK_EXIT([registered]() {
+                        if (registered) {
+                            q_deregister_foreign_thread();
+                        }
+                    });
+
+                    try {
+                        ExceptionSink pgm_xs;
+                        std::unique_ptr<QoreExternalProgramContextHelper> pch;
+                        if (caller_pgm) {
+                            pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, caller_pgm));
+                            if (pgm_xs) {
+                                pgm_xs.clear();
+                                return;
+                            }
+                        }
+                        QoreSandboxCaptureHelper sch(*m_sandbox);
+                        m_in_buf.reassignThread();
+                        ON_BLOCK_EXIT([this]() {
+                            // First cleanup step: clear m_stdin_feeder_tid under m_stdin_feeder_mtx so no
+                            // concurrent stopStdinFeeder() can call qore_cancel_thread() on this TID after
+                            // we finish or deregister (preventing stale-TID cancellation on a reused TID).
+                            {
+                                std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+                                m_stdin_feeder_tid = -1;
+                            }
+                            // Clear any stop-induced cancel flag that arrived before m_stdin_feeder_tid was
+                            // cleared, so unassignThread() and teardown complete cleanly.
+                            if (m_stdin_stop.load(std::memory_order_acquire)) {
+                                qore_clear_thread_cancel();
+                            }
+                            m_in_buf.unassignThread();
+                        });
+
+                        {
+                            std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+                            if (m_stdin_stop.load(std::memory_order_acquire)) {
+                                signal_started();
+                                return;
+                            }
+                            m_stdin_feeder_tid = q_gettid();
+                        }
+                        signal_started();
+
+                        auto is_stop_cancel = [this](ExceptionSink& xs) -> bool {
+                            if (!m_stdin_stop.load(std::memory_order_acquire)) {
+                                return false;
+                            }
+                            QoreValue err = xs.getExceptionErr();
+                            if (err.getType() == NT_STRING) {
+                                return !strcmp(err.get<const QoreStringNode>()->c_str(), "THREAD-CANCELLED");
+                            }
+                            return false;
+                        };
+
+                        std::vector<char> buf(16384);
+                        InputStream* s = m_in_buf.getStreamPtr();
+                        while (s && !m_stdin_stop.load(std::memory_order_acquire)) {
+                            int64 n = 0;
+                            int sfd = s->supportsNonBlockingIo() ? s->getPollableDescriptor() : -1;
+                            if (sfd >= 0) {
+                                // Pollable stream: try immediate non-blocking read first (drains any peeked byte or
+                                // already-buffered data), then multiplex {sfd, m_stdin_stop_pipe[0]} so shutdown
+                                // wakes immediately without blocking in user read().
+                                ExceptionSink xs;
+                                n = s->readNonBlock(buf.data(), buf.size(), &xs);
+                                if (xs) {
+                                    if (is_stop_cancel(xs)) {
+                                        xs.clear();
+                                        qore_clear_thread_cancel();
+                                    } else {
+                                        bg_xsink.take(xs);
+                                    }
+                                    break;
+                                }
+                                if (n < 0) {
+                                    // Guard against a C++ InputStream returning < 0 without setting xsink
+                                    // (Qore InputStream subclasses return *binary via InputStreamWrapper
+                                    // and cannot return a negative byte count).
+                                    ExceptionSink pxs;
+                                    pxs.raiseException("PROCESS-IO-ERROR",
+                                        "stdin InputStream::readNonBlock() returned " QLLD
+                                        " without raising an exception", n);
+                                    bg_xsink.take(pxs);
+                                    break;
+                                }
+                                if (n == 0) {
+                                    struct pollfd spfds[2] = {
+                                        {sfd, POLLIN, 0},
+                                        {m_stdin_stop_pipe[0], POLLIN, 0}
+                                    };
+                                    int sprc;
+                                    while ((sprc = ::poll(spfds, 2, -1)) < 0 && errno == EINTR) {
+                                    }
+                                    if (sprc < 0) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                            "error polling stdin InputStream");
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    if ((spfds[1].revents & POLLIN) || m_stdin_stop.load(std::memory_order_acquire)) {
+                                        break;
+                                    }
+                                    if (spfds[0].revents & POLLNVAL) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseException("PROCESS-IO-ERROR",
+                                            "invalid descriptor on stdin InputStream");
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    n = s->readNonBlock(buf.data(), buf.size(), &xs);
+                                    if (xs) {
+                                        if (is_stop_cancel(xs)) {
+                                            xs.clear();
+                                            qore_clear_thread_cancel();
+                                        } else {
+                                            bg_xsink.take(xs);
+                                        }
+                                        break;
+                                    }
+                                    if (n < 0) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseException("PROCESS-IO-ERROR",
+                                            "stdin InputStream::readNonBlock() returned " QLLD
+                                            " without raising an exception", n);
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    if (n == 0) {
+                                        // Defensive re-poll: no current pollable InputStream (FileInputStream,
+                                        // ProcessInputStream) returns 0 after poll() readiness except at EOF.
+                                        // Limitation: this zero-timeout re-poll is not a sound EOF detector for
+                                        // hypothetical byte-consuming/framing streams (where a partial record could
+                                        // return 0 and the remaining bytes arrive before the re-poll, firing POLLIN
+                                        // and causing a false EOF).
+                                        struct pollfd check_pfd = {sfd, POLLIN, 0};
+                                        int crc;
+                                        while ((crc = ::poll(&check_pfd, 1, 0)) < 0 && errno == EINTR) {
+                                        }
+                                        if (crc < 0) {
+                                            ExceptionSink pxs;
+                                            pxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                                "error polling stdin InputStream");
+                                            bg_xsink.take(pxs);
+                                            break;
+                                        }
+                                        if (crc == 0) {
+                                            continue;
+                                        }
+                                        if (check_pfd.revents & POLLNVAL) {
+                                            ExceptionSink pxs;
+                                            pxs.raiseException("PROCESS-IO-ERROR",
+                                                "invalid descriptor on stdin InputStream");
+                                            bg_xsink.take(pxs);
+                                            break;
+                                        }
+                                        if ((check_pfd.revents & POLLERR) && !(check_pfd.revents & POLLHUP)) {
+                                            // Raise only on POLLERR without POLLHUP: some transports report
+                                            // POLLERR|POLLHUP together after a clean EOF, which must end as
+                                            // EOF rather than PROCESS-IO-ERROR. (Standard pipes report POLLHUP
+                                            // alone on writer close, so POLLERR|POLLHUP after a 0-byte read is
+                                            // not deterministically reproducible via FileInputStream or
+                                            // ProcessInputStream.)
+                                            ExceptionSink pxs;
+                                            pxs.raiseException("PROCESS-IO-ERROR",
+                                                "poll error on stdin InputStream");
+                                            bg_xsink.take(pxs);
+                                            break;
+                                        }
+                                        // POLLHUP (including POLLERR|POLLHUP) or POLLIN still ready after
+                                        // readNonBlock() returned 0 => EOF
+                                        break;
+                                    }
+                                }
+                            } else {
+                                // Non-pollable stream (memory-backed, PipeInputStream, or Qore subclass):
+                                // stopStdinFeeder() interrupts blocking waits via qore_cancel_thread().
+                                ExceptionSink xs;
+                                n = m_in_buf.readStream(buf.data(), buf.size(), &xs);
+                                if (xs) {
+                                    if (is_stop_cancel(xs)) {
+                                        xs.clear();
+                                        qore_clear_thread_cancel();
+                                    } else {
+                                        bg_xsink.take(xs);
+                                    }
+                                    break;
+                                }
+                                if (n < 0) {
+                                    ExceptionSink pxs;
+                                    pxs.raiseException("PROCESS-IO-ERROR",
+                                        "stdin InputStream::read() returned " QLLD
+                                        " without raising an exception", n);
+                                    bg_xsink.take(pxs);
+                                    break;
+                                }
+                                if (n == 0) {
+                                    break;
+                                }
+                            }
+
+                            int64 written = 0;
+                            bool stop = false;
+                            while (written < n && !m_stdin_stop.load(std::memory_order_acquire)) {
+                                struct pollfd pfds[2] = {
+                                    {wfd, POLLOUT, 0},
+                                    {m_stdin_stop_pipe[0], POLLIN, 0}
+                                };
+                                int prc;
+                                while ((prc = ::poll(pfds, 2, -1)) < 0 && errno == EINTR) {
+                                }
+                                if (prc < 0) {
+                                    ExceptionSink wxs;
+                                    wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                        "error polling child stdin pipe");
+                                    bg_xsink.take(wxs);
+                                    stop = true;
+                                    break;
+                                }
+                                if ((pfds[1].revents & POLLIN) || m_stdin_stop.load(std::memory_order_acquire)) {
+                                    stop = true;
+                                    break;
+                                }
+                                if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                                    // child closed stdin or exited early
+                                    stop = true;
+                                    break;
+                                }
+                                size_t chunk = std::min<size_t>(static_cast<size_t>(n - written),
+                                    static_cast<size_t>(PIPE_BUF));
+                                ssize_t w;
+                                while ((w = ::write(wfd, buf.data() + written, chunk)) < 0 && errno == EINTR) {
+                                }
+                                if (w < 0) {
+                                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                                        continue;
+                                    }
+                                    if (errno == EPIPE) {
+                                        // child closed stdin or exited early
+                                        stop = true;
+                                        break;
+                                    }
+                                    ExceptionSink wxs;
+                                    wxs.raiseErrnoException("PROCESS-IO-ERROR", errno,
+                                        "error writing to child stdin pipe");
+                                    bg_xsink.take(wxs);
+                                    stop = true;
+                                    break;
+                                }
+                                written += w;
+                            }
+                            if (stop) {
+                                break;
+                            }
+                        }
+                        // Close pipe write end before unassigning so child sees EOF promptly
+                        if (wfd >= 0) {
+                            ::close(wfd);
+                            wfd = -1;
+                        }
+                    } catch (const std::exception& ex) {
+                        ExceptionSink exs;
+                        exs.raiseException("PROCESS-IO-ERROR",
+                            "unexpected error in stdin InputStream feeder: %s", ex.what());
+                        bg_xsink.take(exs);
+                    } catch (...) {
+                        ExceptionSink exs;
+                        exs.raiseException("PROCESS-IO-ERROR",
+                            "unexpected unknown error in stdin InputStream feeder");
+                        bg_xsink.take(exs);
+                    }
+                });
+        } catch (const std::exception& ex) {
+            if (feed_fd >= 0) {
+                ::close(feed_fd);
+            }
+            if (caller_pgm) {
+                caller_pgm->depDeref();
+            }
+            stream_cnt.dec(nullptr);
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR",
+                "cannot start the thread that feeds the stdin InputStream to the process: %s", ex.what());
+            return;
+        }
+        stdin_started.waitForZero(nullptr);
+        if (stdin_unregistered) {
+            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR",
+                "cannot register the thread that feeds the stdin InputStream with Qore");
+        }
     }
 }
 
@@ -1387,6 +1939,7 @@ void ProcessPriv::setExitCode(boost::system::error_code ec, int e) {
         m_out_pipe.cancel(cancel_ec);
         m_err_pipe.cancel(cancel_ec);
     }
+    stopStdinFeeder();
     if (process_status_waiting) {
         cond_process_status.notify_all();
     }
@@ -1625,7 +2178,33 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     return rc;
 }
 
+void ProcessPriv::stopStdinFeeder() {
+    {
+        // Hold m_stdin_feeder_mtx across qore_cancel_thread() so the feeder cannot clear its TID and
+        // deregister (allowing TID reuse) between reading m_stdin_feeder_tid and delivering the cancel.
+        std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
+        m_stdin_stop.store(true, std::memory_order_release);
+        if (m_stdin_feeder_tid >= 0) {
+            // Holding m_stdin_feeder_mtx prevents the stale-TID race (the feeder clears
+            // m_stdin_feeder_tid under this mutex before deregistering). The assert only catches
+            // a regression that cancels a deregistered, not-yet-reused TID; a reused TID still
+            // returns 0 and is not caught by the assert.
+            int rc = qore_cancel_thread(m_stdin_feeder_tid, "process stdin feeder stopped");
+            assert(!rc);
+            (void)rc;
+        }
+    }
+    int wake_fd = m_stdin_stop_pipe[1];
+    if (wake_fd != -1) {
+        char b = 1;
+        ssize_t ignored = ::write(wake_fd, &b, 1);
+        (void)ignored;
+    }
+}
+
 void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
+    stopStdinFeeder();
+
     // the asio context is stopped in the process handler unless the process has been detached
     if (detached_pid) {
         m_asio_ctx.stop();
@@ -1636,27 +2215,32 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
         }
     }
 
-    // wait for future
+    // wait for futures
+    if (m_stdin_feeder_future.valid()) {
+        m_stdin_feeder_future.get();
+    }
     if (!m_out_vec.empty() && m_asio_ctx_run_future.valid()) {
         m_asio_ctx_run_future.get();
     }
 
     stream_cnt.waitForZero(xsink);
 
+    ReferenceHolder<InputStream> in(xsink);
     ReferenceHolder<OutputStream> out(xsink);
     ReferenceHolder<OutputStream> err(xsink);
     // the objects of the streams are released outside the lock, since their destructors can run Qore code
+    ReferenceHolder<QoreObject> in_obj(xsink);
     ReferenceHolder<QoreObject> out_obj(xsink);
     ReferenceHolder<QoreObject> err_obj(xsink);
 
     {
         AutoLocker al(bg_lck);
-        if (bg_xsink) {
-            xsink->assimilate(bg_xsink);
-        }
+        bg_xsink.drainInto(xsink);
 
+        in = m_in_buf.finalize(xsink);
         out = m_out_buf.finalize(xsink);
         err = m_err_buf.finalize(xsink);
+        in_obj = m_in_buf.takeStreamObject();
         out_obj = m_out_buf.takeStreamObject();
         err_obj = m_err_buf.takeStreamObject();
     }
@@ -2380,7 +2964,7 @@ BinaryNode* ProcessPriv::readStdoutBinaryTimeout(size_t n, int64 millis, Excepti
 }
 
 void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
-    if (!processCheck(xsink)) {
+    if (!processWriteStdinCheck(xsink)) {
         return;
     }
 
@@ -2391,7 +2975,7 @@ void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
     m_in_buf.write(val, n);
 
     // check if there is async_write operation running
-    std::lock_guard<std::mutex> lock(m_async_write_mtx);
+    AutoLocker al(m_async_write_lck);
     if (m_async_write_running)
         return;
 
@@ -2402,18 +2986,17 @@ void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
 }
 
 void ProcessPriv::closeStdin(ExceptionSink* xsink) {
-    if (!processCheck(xsink)) {
+    if (!processWriteStdinCheck(xsink)) {
         return;
     }
 
-    // wait for any pending writes to complete
+    // wait (interruptibly) for any pending async writes to complete
     {
-        std::unique_lock<std::mutex> lock(m_async_write_mtx);
-        // wait for pending writes to complete (simple spin with sleep)
-        while (m_async_write_running > 0) {
-            lock.unlock();
-            usleep(1000);  // 1ms
-            lock.lock();
+        AutoLocker al(m_async_write_lck);
+        while (m_async_write_running > 0 && !m_async_write_stopped) {
+            if (m_async_write_cond.waitWithInterrupt(m_async_write_lck, xsink) == QORE_COND_RESULT_INTERRUPTED) {
+                return;
+            }
         }
     }
 
@@ -2423,6 +3006,72 @@ void ProcessPriv::closeStdin(ExceptionSink* xsink) {
     if (ec) {
         xsink->raiseException("PROCESS-CLOSESTDIN-ERROR", "failed to close stdin pipe: %s", ec.message().c_str());
     }
+}
+
+QoreObject* ProcessPriv::getStdoutStream(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return nullptr;
+    }
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_stream_mtx);
+        if (!m_out_stream_enabled) {
+            xsink->raiseException("PROCESS-STREAM-ERROR",
+                "stdout streaming was not enabled; pass 'stdout_stream': True or 'stream': True to Process::constructor()");
+            return nullptr;
+        }
+        if (m_out_stream_fd < 0) {
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stdout stream has already been retrieved");
+            return nullptr;
+        }
+        fd = m_out_stream_fd;
+        m_out_stream_fd = -1;
+    }
+    return new QoreObject(QC_PROCESSINPUTSTREAM, getProgram(), new ProcessInputStream(fd));
+}
+
+QoreObject* ProcessPriv::getStderrStream(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return nullptr;
+    }
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_stream_mtx);
+        if (!m_err_stream_enabled) {
+            xsink->raiseException("PROCESS-STREAM-ERROR",
+                "stderr streaming was not enabled; pass 'stderr_stream': True or 'stream': True to Process::constructor()");
+            return nullptr;
+        }
+        if (m_err_stream_fd < 0) {
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stderr stream has already been retrieved");
+            return nullptr;
+        }
+        fd = m_err_stream_fd;
+        m_err_stream_fd = -1;
+    }
+    return new QoreObject(QC_PROCESSINPUTSTREAM, getProgram(), new ProcessInputStream(fd));
+}
+
+QoreObject* ProcessPriv::getStdinStream(ExceptionSink* xsink) {
+    if (!processCheck(xsink)) {
+        return nullptr;
+    }
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(m_stream_mtx);
+        if (!m_in_stream_enabled) {
+            xsink->raiseException("PROCESS-STREAM-ERROR",
+                "stdin streaming was not enabled; pass 'stdin_stream': True or 'stream': True to Process::constructor()");
+            return nullptr;
+        }
+        if (m_in_stream_fd < 0) {
+            xsink->raiseException("PROCESS-STREAM-ERROR", "stdin stream has already been retrieved");
+            return nullptr;
+        }
+        fd = m_in_stream_fd;
+        m_in_stream_fd = -1;
+    }
+    return new QoreObject(QC_PROCESSOUTPUTSTREAM, getProgram(), new ProcessOutputStream(fd));
 }
 
 #ifdef __linux__
