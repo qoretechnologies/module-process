@@ -1697,11 +1697,12 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                         break;
                                     }
                                     if (n <= 0) {
-                                        // Re-check sfd with a zero-timeout poll before concluding EOF: a stream whose
-                                        // readNonBlock() consumed raw kernel bytes and returned 0 for would-block
-                                        // (e.g. a TLS-backed stream awaiting the rest of a record) will no longer be
-                                        // readable, so continue polling; at true EOF (POLLHUP, regular file, or TCP
-                                        // FIN) sfd remains immediately ready.
+                                        // Defensive re-poll: no current pollable InputStream (FileInputStream,
+                                        // ProcessInputStream) returns 0 after poll() readiness except at EOF.
+                                        // Limitation: this zero-timeout re-poll is not a sound EOF detector for
+                                        // hypothetical byte-consuming/framing streams (where a partial record could
+                                        // return 0 and the remaining bytes arrive before the re-poll, firing POLLIN
+                                        // and causing a false EOF).
                                         struct pollfd check_pfd = {sfd, POLLIN, 0};
                                         int crc;
                                         while ((crc = ::poll(&check_pfd, 1, 0)) < 0 && errno == EINTR) {
@@ -1716,10 +1717,22 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                         if (crc == 0) {
                                             continue;
                                         }
-                                        if (check_pfd.revents & (POLLHUP | POLLIN | POLLERR | POLLNVAL)) {
+                                        if (check_pfd.revents & POLLNVAL) {
+                                            ExceptionSink pxs;
+                                            pxs.raiseException("PROCESS-IO-ERROR",
+                                                "invalid descriptor on stdin InputStream");
+                                            bg_xsink.take(pxs);
                                             break;
                                         }
-                                        continue;
+                                        if (check_pfd.revents & POLLERR) {
+                                            ExceptionSink pxs;
+                                            pxs.raiseException("PROCESS-IO-ERROR",
+                                                "poll error on stdin InputStream");
+                                            bg_xsink.take(pxs);
+                                            break;
+                                        }
+                                        // POLLHUP or POLLIN still ready after readNonBlock() returned 0 => EOF
+                                        break;
                                     }
                                 }
                             } else {
@@ -2138,7 +2151,11 @@ void ProcessPriv::stopStdinFeeder() {
         std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
         m_stdin_stop.store(true, std::memory_order_release);
         if (m_stdin_feeder_tid >= 0) {
-            qore_cancel_thread(m_stdin_feeder_tid, "process stdin feeder stopped");
+            // Because m_stdin_feeder_mtx is held here and the feeder clears m_stdin_feeder_tid under this
+            // mutex before deregistering, the feeder thread is guaranteed to still be registered.
+            int rc = qore_cancel_thread(m_stdin_feeder_tid, "process stdin feeder stopped");
+            assert(!rc);
+            (void)rc;
         }
     }
     int wake_fd = m_stdin_stop_pipe[1];

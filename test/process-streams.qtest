@@ -148,7 +148,7 @@ public class ProcessStreamsTest inherits QUnit::Test {
         addTestCase("opts.stdin with InputStream, Qore subclass, early exit, exception, and File", \optsStdinTest());
         addTestCase("opts.stdin idle blocking streams do not hang wait() or destructor (H1)", \optsStdinBlockingShutdownTest());
         addTestCase("opts.stdin + opts.stdout concurrent exceptions (M1)", \concurrentStreamExceptionsTest());
-        addTestCase("concurrent short-lived opts.stdin processes never leak THREAD-CANCELLED (M1-new)", \concurrentShortLivedOptsStdinTest());
+        addTestCase("concurrent short-lived opts.stdin smoke test and ProcessInputStream chaining", \concurrentShortLivedOptsStdinTest());
         addTestCase("opts.stdin runs Qore InputStream under caller sandbox", \optsStdinSandboxTest());
         addTestCase("restricted Program without EXTERNAL_PROCESS cannot obtain streams", \restrictedProgramTest());
         addTestCase("negative tests and mutual exclusion rules", \negativeAndMutualExclusionTest());
@@ -800,9 +800,10 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
     }
 
     concurrentShortLivedOptsStdinTest() {
-        # Stress the TID reuse window: many concurrent short-lived processes whose InputStream stdin hits EOF
-        # right as the child exits, running alongside sibling Process + OutputStream workers, must never deliver
-        # a stale THREAD-CANCELLED to an unrelated thread.
+        # Concurrency smoke test: run many short-lived processes concurrently, each with an InputStream stdin
+        # that reaches EOF and an OutputStream stdout, verifying clean completion under load.  (M1-new's
+        # stale-TID invariant is enforced deterministically in DEBUG builds by assert(!rc) on
+        # qore_cancel_thread() while holding m_stdin_feeder_mtx in ProcessPriv::stopStdinFeeder().)
         int numWorkers = 6;
         int itersPerWorker = 25;
         Queue results();
@@ -838,8 +839,8 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
             assertEq("OK", results.get(), sprintf("concurrent worker %d completed without spurious cancellation", w));
         }
 
-        # Intermittent pollable ProcessInputStream chained into opts.stdin: pauses between writes must not
-        # close downstream stdin early before upstream actually reaches EOF (L-c).
+        # Process-to-process ProcessInputStream chaining test: verify an upstream ProcessInputStream passed
+        # to a downstream Process's opts.stdin delivers all chunks across an idle pause until upstream EOF.
         {
             Process upstream("sh", ("-c", "printf 'PART1:'; read dummy; printf 'PART2'"), {"stream": True});
             on_exit {
