@@ -75,7 +75,17 @@ class ThrowingInputStream inherits InputStream {
     }
 }
 
-#! Custom Qore InputStream that touches a file path (for sandbox testing on the feeder thread)
+#! Custom Qore InputStream that returns an empty binary (violates InputStream::read() contract)
+class EmptyBinaryInputStream inherits InputStream {
+    *binary read(int limit) {
+        return binary();
+    }
+
+    int peek() {
+        return -1;
+    }
+}
+
 #! Custom Qore InputStream that blocks in Queue::get() until cancelled
 class BlockingQueueInputStream inherits InputStream {
     private {
@@ -148,7 +158,8 @@ public class ProcessStreamsTest inherits QUnit::Test {
         addTestCase("opts.stdin with InputStream, Qore subclass, early exit, exception, and File", \optsStdinTest());
         addTestCase("opts.stdin idle blocking streams do not hang wait() or destructor (H1)", \optsStdinBlockingShutdownTest());
         addTestCase("opts.stdin + opts.stdout concurrent exceptions (M1)", \concurrentStreamExceptionsTest());
-        addTestCase("concurrent short-lived opts.stdin smoke test and ProcessInputStream chaining", \concurrentShortLivedOptsStdinTest());
+        addTestCase("concurrent short-lived opts.stdin smoke test", \concurrentShortLivedOptsStdinTest());
+        addTestCase("opts.stdin chained ProcessInputStream across pause", \chainedProcessInputStreamTest());
         addTestCase("opts.stdin runs Qore InputStream under caller sandbox", \optsStdinSandboxTest());
         addTestCase("restricted Program without EXTERNAL_PROCESS cannot obtain streams", \restrictedProgramTest());
         addTestCase("negative tests and mutual exclusion rules", \negativeAndMutualExclusionTest());
@@ -684,6 +695,20 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
             assertThrows("TEST-INPUT-STREAM-ERROR", \p.wait());
         }
 
+        # 5b. Invalid empty binary return from Qore InputStream raises INPUT-STREAM-ERROR in Process::wait()
+        # (Note: Qore InputStream::read() returns *binary via InputStreamWrapper, which is non-pollable and
+        # cannot return a negative C++ byte count without an exception; the n < 0 guard in processpriv.cpp
+        # protects against buggy C++ InputStream::readNonBlock()/read() implementations.)
+        {
+            Process p("cat", NOTHING, {
+                "stdin": new EmptyBinaryInputStream(),
+                "stdout_stream": True,
+            });
+            ProcessInputStream sout = p.getStdoutStream();
+            assertEq(binary(), readAllStream(sout));
+            assertThrows("INPUT-STREAM-ERROR", \p.wait());
+        }
+
         # 6. opts.stdin with a File object (caller retains ownership and File stays open)
         {
             string tmp = tmp_location() + DirSep + "process-stdin-file-" + getpid() + "-" + get_random_string(8) + ".txt";
@@ -801,9 +826,10 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
 
     concurrentShortLivedOptsStdinTest() {
         # Concurrency smoke test: run many short-lived processes concurrently, each with an InputStream stdin
-        # that reaches EOF and an OutputStream stdout, verifying clean completion under load.  (M1-new's
-        # stale-TID invariant is enforced deterministically in DEBUG builds by assert(!rc) on
-        # qore_cancel_thread() while holding m_stdin_feeder_mtx in ProcessPriv::stopStdinFeeder().)
+        # that reaches EOF and an OutputStream stdout, verifying clean completion under load.  (In
+        # ProcessPriv::stopStdinFeeder(), holding m_stdin_feeder_mtx across qore_cancel_thread() prevents
+        # the stale-TID race; the DEBUG assert(!rc) only catches a regression that cancels a deregistered,
+        # not-yet-reused TID, since a reused TID still returns 0.)
         int numWorkers = 6;
         int itersPerWorker = 25;
         Queue results();
@@ -838,49 +864,49 @@ string sub blocked_read(ProcessInputStream is, Queue ready) {
         for (int w = 0; w < numWorkers; ++w) {
             assertEq("OK", results.get(), sprintf("concurrent worker %d completed without spurious cancellation", w));
         }
+    }
 
+    chainedProcessInputStreamTest() {
         # Process-to-process ProcessInputStream chaining test: verify an upstream ProcessInputStream passed
         # to a downstream Process's opts.stdin delivers all chunks across an idle pause until upstream EOF.
-        {
-            Process upstream("sh", ("-c", "printf 'PART1:'; read dummy; printf 'PART2'"), {"stream": True});
-            on_exit {
-                if (upstream.running()) {
-                    upstream.terminate();
-                }
-                upstream.wait();
+        Process upstream("sh", ("-c", "printf 'PART1:'; read dummy; printf 'PART2'"), {"stream": True});
+        on_exit {
+            if (upstream.running()) {
+                upstream.terminate();
             }
-            ProcessOutputStream upIn = upstream.getStdinStream();
-            ProcessInputStream upOut = upstream.getStdoutStream();
-
-            Process downstream("cat", NOTHING, {"stdin": upOut, "stdout_stream": True});
-            on_exit {
-                if (downstream.running()) {
-                    downstream.terminate();
-                }
-                downstream.wait();
-            }
-            ProcessInputStream downOut = downstream.getStdoutStream();
-
-            # Read PART1: through downstream, confirming upstream is paused waiting on dummy
-            binary part1 = binary();
-            while (part1.size() < 6) {
-                *binary c = downOut.read(6 - part1.size());
-                assertTrue(exists c);
-                part1 += c;
-            }
-            assertEq(binary("PART1:"), part1);
-
-            # Release upstream to write PART2 and exit (EOF)
-            upIn.write(binary("go\n"));
-            upIn.close();
-
-            binary part2 = readAllStream(downOut);
-            assertEq(binary("PART2"), part2, "chained pollable stream delivered both parts across pause");
-            assertTrue(downstream.wait(5000));
-            assertEq(0, downstream.exitCode());
-            assertTrue(upstream.wait(5000));
-            assertEq(0, upstream.exitCode());
+            upstream.wait();
         }
+        ProcessOutputStream upIn = upstream.getStdinStream();
+        ProcessInputStream upOut = upstream.getStdoutStream();
+
+        Process downstream("cat", NOTHING, {"stdin": upOut, "stdout_stream": True});
+        on_exit {
+            if (downstream.running()) {
+                downstream.terminate();
+            }
+            downstream.wait();
+        }
+        ProcessInputStream downOut = downstream.getStdoutStream();
+
+        # Read PART1: through downstream, confirming upstream is paused waiting on dummy
+        binary part1 = binary();
+        while (part1.size() < 6) {
+            *binary c = downOut.read(6 - part1.size());
+            assertTrue(exists c);
+            part1 += c;
+        }
+        assertEq(binary("PART1:"), part1);
+
+        # Release upstream to write PART2 and exit (EOF)
+        upIn.write(binary("go\n"));
+        upIn.close();
+
+        binary part2 = readAllStream(downOut);
+        assertEq(binary("PART2"), part2, "chained pollable stream delivered both parts across pause");
+        assertTrue(downstream.wait(5000));
+        assertEq(0, downstream.exitCode());
+        assertTrue(upstream.wait(5000));
+        assertEq(0, upstream.exitCode());
     }
 
     optsStdinSandboxTest() {

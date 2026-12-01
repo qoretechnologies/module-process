@@ -1661,6 +1661,17 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                     }
                                     break;
                                 }
+                                if (n < 0) {
+                                    // Guard against a C++ InputStream returning < 0 without setting xsink
+                                    // (Qore InputStream subclasses return *binary via InputStreamWrapper
+                                    // and cannot return a negative byte count).
+                                    ExceptionSink pxs;
+                                    pxs.raiseException("PROCESS-IO-ERROR",
+                                        "stdin InputStream::readNonBlock() returned " QLLD
+                                        " without raising an exception", n);
+                                    bg_xsink.take(pxs);
+                                    break;
+                                }
                                 if (n == 0) {
                                     struct pollfd spfds[2] = {
                                         {sfd, POLLIN, 0},
@@ -1696,7 +1707,15 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                         }
                                         break;
                                     }
-                                    if (n <= 0) {
+                                    if (n < 0) {
+                                        ExceptionSink pxs;
+                                        pxs.raiseException("PROCESS-IO-ERROR",
+                                            "stdin InputStream::readNonBlock() returned " QLLD
+                                            " without raising an exception", n);
+                                        bg_xsink.take(pxs);
+                                        break;
+                                    }
+                                    if (n == 0) {
                                         // Defensive re-poll: no current pollable InputStream (FileInputStream,
                                         // ProcessInputStream) returns 0 after poll() readiness except at EOF.
                                         // Limitation: this zero-timeout re-poll is not a sound EOF detector for
@@ -1724,14 +1743,21 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                             bg_xsink.take(pxs);
                                             break;
                                         }
-                                        if (check_pfd.revents & POLLERR) {
+                                        if ((check_pfd.revents & POLLERR) && !(check_pfd.revents & POLLHUP)) {
+                                            // Raise only on POLLERR without POLLHUP: some transports report
+                                            // POLLERR|POLLHUP together after a clean EOF, which must end as
+                                            // EOF rather than PROCESS-IO-ERROR. (Standard pipes report POLLHUP
+                                            // alone on writer close, so POLLERR|POLLHUP after a 0-byte read is
+                                            // not deterministically reproducible via FileInputStream or
+                                            // ProcessInputStream.)
                                             ExceptionSink pxs;
                                             pxs.raiseException("PROCESS-IO-ERROR",
                                                 "poll error on stdin InputStream");
                                             bg_xsink.take(pxs);
                                             break;
                                         }
-                                        // POLLHUP or POLLIN still ready after readNonBlock() returned 0 => EOF
+                                        // POLLHUP (including POLLERR|POLLHUP) or POLLIN still ready after
+                                        // readNonBlock() returned 0 => EOF
                                         break;
                                     }
                                 }
@@ -1749,7 +1775,15 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                     }
                                     break;
                                 }
-                                if (n <= 0) {
+                                if (n < 0) {
+                                    ExceptionSink pxs;
+                                    pxs.raiseException("PROCESS-IO-ERROR",
+                                        "stdin InputStream::read() returned " QLLD
+                                        " without raising an exception", n);
+                                    bg_xsink.take(pxs);
+                                    break;
+                                }
+                                if (n == 0) {
                                     break;
                                 }
                             }
@@ -2151,8 +2185,10 @@ void ProcessPriv::stopStdinFeeder() {
         std::lock_guard<std::mutex> lock(m_stdin_feeder_mtx);
         m_stdin_stop.store(true, std::memory_order_release);
         if (m_stdin_feeder_tid >= 0) {
-            // Because m_stdin_feeder_mtx is held here and the feeder clears m_stdin_feeder_tid under this
-            // mutex before deregistering, the feeder thread is guaranteed to still be registered.
+            // Holding m_stdin_feeder_mtx prevents the stale-TID race (the feeder clears
+            // m_stdin_feeder_tid under this mutex before deregistering). The assert only catches
+            // a regression that cancels a deregistered, not-yet-reused TID; a reused TID still
+            // returns 0 and is not caught by the assert.
             int rc = qore_cancel_thread(m_stdin_feeder_tid, "process stdin feeder stopped");
             assert(!rc);
             (void)rc;
