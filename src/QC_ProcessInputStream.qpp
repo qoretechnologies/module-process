@@ -1,0 +1,115 @@
+/* -*- mode: c++; indent-tabs-mode: nil -*- */
+/** @file QC_ProcessInputStream.qpp ProcessInputStream class definition */
+/*
+    Qore Programming Language process Module
+
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+#include <qore/Qore.h>
+#include "ProcessStreams.h"
+
+//! An @ref Qore::InputStream "InputStream" reading directly from a child process's standard output or standard error pipe
+/** This class cannot be instantiated directly; obtain instances from
+    @ref Qore::Process::Process::getStdoutStream() "Process::getStdoutStream()" or
+    @ref Qore::Process::Process::getStderrStream() "Process::getStderrStream()" on a @ref Process created with
+    the \c stdout_stream, \c stderr_stream, or \c stream option.
+
+    Reading directly from the OS pipe descriptor provides natural kernel pipe backpressure without buffering
+    unbounded output in memory.  The stream owns its pipe descriptor independently of the @ref Process object:
+    destroying the @ref Process object or letting the child exit mid-read does not invalidate the stream, and
+    any bytes already written to the pipe remain readable until EOF.
+
+    All blocking waits are interruptible and end immediately when the thread is cancelled or its
+    @ref Qore::Program "Program" is interrupted via
+    @ref Qore::SandboxManager::requestInterrupt() "SandboxManager::requestInterrupt()".
+
+    @par Example:
+    @code{.py}
+%modern
+%requires process
+
+Process p("sh", ("-c", "printf 'line1\\nline2\\n'"), {"stdout_stream": True});
+StreamReader sr(p.getStdoutStream());
+while (*string line = sr.readLine()) {
+    printf("%s\n", line);
+}
+p.wait();
+    @endcode
+
+    @note Like all @ref Qore::StreamBase "StreamBase" subclasses, this stream has single-thread affinity.
+    To use it from another thread, call @ref Qore::StreamBase::unassignThread() "unassignThread()" on the
+    owning thread and @ref Qore::StreamBase::reassignThread() "reassignThread()" on the target thread.
+
+    @see
+    - @ref Qore::Process::Process::getStdoutStream() "Process::getStdoutStream()"
+    - @ref Qore::Process::Process::getStderrStream() "Process::getStderrStream()"
+    - @ref Qore::Process::ProcessOutputStream "ProcessOutputStream"
+    - @ref Qore::StreamReader "StreamReader"
+
+    @since process 2.2
+ */
+qclass ProcessInputStream [dom=EXTERNAL_PROCESS; arg=ProcessInputStream* is; ns=Qore::Process; vparent=InputStream; flags=final];
+
+//! Cannot be called directly; throws \c PROCESS-STREAM-ERROR
+/** @throw PROCESS-STREAM-ERROR always thrown; obtain instances via @ref Process::getStdoutStream() or
+    @ref Process::getStderrStream()
+ */
+ProcessInputStream::constructor() {
+    xsink->raiseException("PROCESS-STREAM-ERROR",
+        "ProcessInputStream cannot be instantiated directly; use Process::getStdoutStream() or "
+        "Process::getStderrStream()");
+}
+
+//! Copying a ProcessInputStream is not supported
+/** @throw PROCESS-STREAM-COPY-ERROR always thrown
+ */
+ProcessInputStream::copy() {
+    xsink->raiseException("PROCESS-STREAM-COPY-ERROR", "ProcessInputStream objects cannot be copied");
+}
+
+//! Reads up to \a limit bytes from the child process output pipe
+/** Blocks (interruptibly) until at least 1 byte is available or EOF is reached.
+
+    @param limit the maximum number of bytes to read; must be positive
+
+    @return the bytes read, or @ref nothing if EOF has been reached
+
+    @throw INPUT-STREAM-ERROR \a limit is not positive or an I/O error occurred while reading from the pipe
+    @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data
+ */
+*binary ProcessInputStream::read(int limit) [flags=NAMED_ARGS] {
+    return is->readHelper(limit, xsink);
+}
+
+//! Peeks at the next byte available from the child process output pipe without consuming it
+/** @return the next byte value (0-255), or -1 if EOF has been reached
+
+    @throw INPUT-STREAM-ERROR an I/O error occurred while reading from the pipe
+    @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data
+ */
+int ProcessInputStream::peek() {
+    return is->peekHelper(xsink);
+}
