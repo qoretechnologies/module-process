@@ -37,6 +37,22 @@ descendant still runs (stopped) when terminateTree() would otherwise take ESRCH 
 runs in a second run in each mode, where the registration for the end of a child of the test is not
 changed, as a Process constructor would otherwise return only once its child had ended.
 
+On Linux and macOS, check that Process::terminateTree() leaves no descendant stopped when the parent
+of a descendant ends after the descendant has been stopped (qoretechnologies/qore#7987), in every
+execution mode:
+
+    python3 -B -W error test/run-tree-reparent.py --module build/process-api-$(qore --latest-module-api).qmod
+    python3 -B -W error test/run-tree-reparent.py --module build-debug/process-api-$(qore --latest-module-api).qmod --valgrind
+
+The test interposer (tree-reparent-fixture.c, preloaded) kills the intermediate process P of the tree
+when terminateTree() stops its child G, and waits for its end, so that G has another parent when
+terminateTree() ends it: G is then continued, not killed or left stopped.  On Linux, the interposer also
+makes pidfd_open() fail for G once, so that G is signaled by its PID, which is checked against its start
+time; in a second run in each mode, G keeps its process descriptor, and P is killed when G is stopped
+through it.  On Linux, a second case makes the process a subreaper (PR_SET_CHILD_SUBREAPER, with python3),
+so that G is given to the process, a member of the tree, when P ends: G is then killed.  Without the
+interposer, tree-reparent.qtest checks that G is killed with the tree.
+
 On macOS and the BSDs, check that no SIGCHLD handler is installed, so that a handler that writes after the last
 signal set was destroyed cannot write the signal number to a descriptor that the process has opened since
 (qoretechnologies/qore#7971: the launcher read SIGCHLD from its reused error pipe as the errno of its child, on

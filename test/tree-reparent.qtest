@@ -1,0 +1,159 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::terminateTree() leaves no descendant stopped (qoretechnologies/qore#7987).  The process has a child P, and
+# P a child G in a session of its own.  Run by run-tree-reparent.py on Linux and macOS with tree-reparent-fixture.c
+# preloaded, P is killed after terminateTree() has stopped G and before it ends G, so that G has another parent then:
+# G is no longer part of the tree and is continued, not left stopped.  In the second case (Linux), the process is a
+# subreaper (PR_SET_CHILD_SUBREAPER, set by python3 before it executes the shell), so the kernel gives G to the
+# process when P ends: G is still part of the tree and is killed.  The runner runs one case at a time
+# (TREE_REPARENT_CASE), as the fixture acts once in a process.  Without the fixture, G is killed with the tree in both
+# cases.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class TreeReparentTest
+
+class TreeReparentTest inherits QUnit::Test {
+    public {
+        #! a bound for the output of the processes, which they write at once
+        const Bound = 60s;
+
+        #! the code of G: it starts a session of its own, so that it is neither in the process group of the process,
+        #! which terminateTree() kills, nor stopped in a process group that the end of P orphans (which would make the
+        #! kernel send it SIGHUP and SIGCONT), then prints its PID and waits to be ended
+        const GCode = "setsid(); printf(\"G %d\\n\", getpid()); flush(); exec(\"sleep 1000\");";
+
+        #! the script of the process: P is a shell that waits for G; the process prints the PID of P
+        const Script = "/bin/sh -c '\"$0\" -e \"$1\" & wait' \"$TREE_REPARENT_QORE\" \"$TREE_REPARENT_G\" & "
+            "echo \"P $!\"; wait";
+
+        #! the code that makes the process a subreaper (PR_SET_CHILD_SUBREAPER = 36, which is kept across execve())
+        #! before it executes the shell with the script
+        const SubreaperCode = "import ctypes, os, sys\n"
+            "if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):\n"
+            "    sys.exit('prctl: ' + os.strerror(ctypes.get_errno()))\n"
+            "os.execv('/bin/sh', ['/bin/sh', '-c', sys.argv[1]])\n";
+    }
+
+    constructor() : QUnit::Test("TreeReparent", "1.0") {
+        addTestCase("reparented descendant", \reparentedTest());
+        addTestCase("descendant adopted by a member", \adoptedTest());
+        set_return_value(main());
+    }
+
+    #! G is given a parent outside the tree, and is continued
+    reparentedTest() {
+        runTree("reparented", False);
+    }
+
+    #! G is given to the process itself, a subreaper, and is killed
+    adoptedTest() {
+        if (Qore::PlatformOS != "Linux") {
+            testSkip("PR_SET_CHILD_SUBREAPER is Linux-only");
+        }
+        if (!Process::searchPath("python3")) {
+            testSkip("python3 is needed to make the process a subreaper");
+        }
+        runTree("adopted", True);
+    }
+
+    #! runs a case: the process is a subreaper if @p subreaper is True
+    runTree(string name, bool subreaper) {
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            testSkip("descendants are only collected on Linux and macOS");
+        }
+        *string pids_file = ENV.TREE_REPARENT_PIDS;
+        if (pids_file && ENV.TREE_REPARENT_CASE != name) {
+            testSkip(sprintf("the runner runs case %y in this process", ENV.TREE_REPARENT_CASE));
+        }
+        string command = subreaper ? "python3" : "/bin/sh";
+        list<string> args = subreaper ? ("-c", SubreaperCode, Script) : ("-c", Script);
+        # the processes started here do not load the fixture (see the fixture)
+        Process p(command, args, {
+            "env": (ENV - ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES")) + {
+                "TREE_REPARENT_QORE": QORE_ARGV[0],
+                "TREE_REPARENT_G": GCode,
+            },
+        });
+        on_exit {
+            # a failure before terminateTree() does not leave the tree running
+            if (p.running()) {
+                p.terminateTree();
+            }
+        }
+        # the output of the two processes, which the process reads until it has the two PIDs
+        string out = "";
+        *string pstr;
+        *string gstr;
+        while (!exists pstr || !exists gstr) {
+            *string data = p.readStdout(256, Bound);
+            if (!exists data) {
+                break;
+            }
+            out += data;
+            pstr = (out =~ x/P ([0-9]+)\n/)[0];
+            gstr = (out =~ x/G ([0-9]+)\n/)[0];
+        }
+        # the error output of the process (ex: python3's, if the process cannot be made a subreaper) is shown with a
+        # failure; the process has ended then (its output was read to the end)
+        assertNeq(NOTHING, pstr, sprintf("the PID of P has been printed: %y (error output: %y)", out,
+            exists pstr ? NOTHING : p.readStderr(4096, 0)));
+        assertNeq(NOTHING, gstr, sprintf("the PID of G has been printed: %y", out));
+        if (!exists pstr || !exists gstr) {
+            return;
+        }
+        int ppid = pstr.toInt();
+        int gpid = gstr.toInt();
+        # the start time of G tells it from a process that reuses its PID once it has ended
+        *int gstart = TreeReparentTest::getInfo(gpid).start_time;
+        assertNeq(NOTHING, gstart, "the start time of G has been read");
+        on_exit {
+            # G, if it still exists, is ended (and waited for); it was continued as expected, or it was left stopped
+            *hash<auto> info = TreeReparentTest::getInfo(gpid);
+            if (info && info.state !~ /^[ZX]/ && info.start_time == gstart) {
+                Process g(gpid);
+                g.terminate();
+            }
+        }
+        assertEq(ppid, Process::getParentPid(gpid), "G is a child of P");
+        assertEq((ppid,), Process::getChildPids(p.id()), "P is the child of the process");
+        if (pids_file) {
+            File f();
+            f.open2(pids_file, O_CREAT | O_TRUNC | O_WRONLY);
+            # the process is the third PID: the fixture reports whether G was given to it (see the fixture)
+            f.write(sprintf("%d %d %d\n", ppid, gpid, p.id()));
+            f.close();
+        }
+
+        assertTrue(p.terminateTree());
+        assertFalse(p.running(), "the process has ended");
+
+        *hash<auto> info = TreeReparentTest::getInfo(gpid);
+        string state = info.state ?? "";
+        assertTrue(state !~ /^T/, sprintf("G (PID %d) has not been left stopped (state: %y)", gpid, state));
+        if (pids_file && !subreaper) {
+            # P ended after G was stopped: G was given another parent, and was continued
+            assertTrue(state != "" && state !~ /^Z/, sprintf("G (PID %d) runs (state: %y)", gpid, state));
+            assertNeq(ppid, info.ppid, "G has another parent");
+        } else {
+            # G was killed with the tree (also when P ended after G was stopped and G was given to the process, a
+            # subreaper and a member of the tree), and terminateTree() returned once it had ended, also without a
+            # process descriptor for G (the fixture's pid mode, where terminateTree() checks its state again until
+            # it has ended; qoretechnologies/qore#7987); its new parent may not have reaped it yet (Z), or may be
+            # reaping it (X)
+            assertTrue(state == "" || state =~ /^[ZX]/, sprintf("G (PID %d) has ended (state: %y)", gpid, state));
+        }
+    }
+
+    #! returns the information of the process, or nothing if it does not exist
+    static *hash<auto> getInfo(int pid) {
+        try {
+            return Process::getInfo(pid);
+        } catch (hash<ExceptionInfo> ex) {
+            return;
+        }
+    }
+}
