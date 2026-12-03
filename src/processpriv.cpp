@@ -34,6 +34,7 @@
 #include <poll.h>
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/event.h>
+#include <libproc.h>
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -209,6 +210,126 @@ struct resource_limits {
     rlim_t processes = 0;
 };
 
+#if defined(__APPLE__) && defined(__MACH__)
+// The kill_on_parent_exit option on macOS, which has no parent-death signal: the child forks a watcher before it runs
+// the command.  The parent made a pipe before it forked the child and keeps its write end, which is close-on-exec, so
+// the commands of other launches do not keep it: the pipe ends when the parent process ends, however it ends.  The
+// watcher holds the read end and waits with a kqueue for the end of the pipe or the end of the child: at the end of
+// the pipe, it kills the child's process group while the child runs (it is then the watcher's parent), and at the end
+// of the child, it ends.  The child runs the command only once the watcher waits, which tells it so over a second
+// pipe, so a parent that ends at any time before or after kills the child.  Everything here runs between fork() and
+// exec(), so only async-signal-safe calls are made.
+
+//! Closes the descriptors of the watcher except the given ones, so that it holds no pipe of the child or the parent
+static void q_close_other_descriptors(int keep1, int keep2) {
+    struct proc_fdinfo fds[256];
+    while (true) {
+        int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, sizeof fds);
+        if (bytes <= 0) {
+            return;
+        }
+        int count = bytes / (int)PROC_PIDLISTFD_SIZE;
+        int closed = 0;
+        for (int i = 0; i < count; ++i) {
+            int fd = fds[i].proc_fd;
+            if (fd != keep1 && fd != keep2) {
+                ::close(fd);
+                ++closed;
+            }
+        }
+        // a full list may not have listed every descriptor
+        if (!closed || count < (int)(sizeof fds / sizeof fds[0])) {
+            return;
+        }
+    }
+}
+
+//! The watcher: never returns
+[[noreturn]] static void q_parent_exit_watcher(int parent_pipe, int ready, pid_t child) {
+    q_close_other_descriptors(parent_pipe, ready);
+    int kq = kqueue();
+    if (kq < 0) {
+        _exit(1);
+    }
+    struct kevent ev[2];
+    EV_SET(&ev[0], parent_pipe, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    // the child waits for the ready byte below, so it runs, and the PID is its own
+    EV_SET(&ev[1], child, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
+    if (kevent(kq, ev, 2, nullptr, 0, nullptr) < 0) {
+        _exit(1);
+    }
+    char c = 0;
+    ssize_t rc;
+    do {
+        rc = ::write(ready, &c, 1);
+    } while (rc < 0 && errno == EINTR);
+    if (rc != 1) {
+        _exit(1);
+    }
+    ::close(ready);
+    while (true) {
+        struct kevent out;
+        int n = kevent(kq, nullptr, 0, &out, 1, nullptr);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            _exit(1);
+        }
+        if (!n) {
+            continue;
+        }
+        if (out.filter == EVFILT_PROC) {
+            // the child (the command) ended
+            _exit(0);
+        }
+        // nothing is written to the pipe: a read returns its end
+        char buf[16];
+        rc = ::read(parent_pipe, buf, sizeof buf);
+        if (rc > 0 || (rc < 0 && errno == EINTR)) {
+            continue;
+        }
+        // the parent ended: the child, if it still runs (the watcher's parent changes when it ends), is killed with
+        // its process group, which the watcher is a member of
+        if (getppid() == child) {
+            kill(-child, SIGKILL);
+        }
+        _exit(0);
+    }
+}
+
+//! Starts the watcher in the child and waits until it watches; returns 0 or an errno value
+static int q_start_parent_exit_watcher(int parent_pipe_read, int parent_pipe_write) {
+    // only the parent may hold the write end, so that the pipe ends when the parent ends
+    ::close(parent_pipe_write);
+    int ready[2];
+    if (::pipe(ready)) {
+        return errno;
+    }
+    pid_t child = getpid();
+    pid_t watcher = ::fork();
+    if (watcher < 0) {
+        int err = errno;
+        ::close(ready[0]);
+        ::close(ready[1]);
+        return err;
+    }
+    if (!watcher) {
+        q_parent_exit_watcher(parent_pipe_read, ready[1], child);
+    }
+    ::close(ready[1]);
+    char c;
+    ssize_t rc;
+    do {
+        rc = ::read(ready[0], &c, 1);
+    } while (rc < 0 && errno == EINTR);
+    int err = rc == 1 ? 0 : (rc < 0 ? errno : ECHILD);
+    ::close(ready[0]);
+    ::close(parent_pipe_read);
+    return err;
+}
+#endif
+
 struct callback_initializer {
     ResolvedCallReferenceNode* f_on_success;
     ResolvedCallReferenceNode* f_on_setup;
@@ -222,6 +343,11 @@ struct callback_initializer {
     resource_limits limits;
     bool killOnParentExit = false;
     pid_t parentPid = 0;
+#if defined(__APPLE__) && defined(__MACH__)
+    //! the pipe that ends when the parent ends (see q_start_parent_exit_watcher()), when killOnParentExit is set
+    int parentPipeRead = -1;
+    int parentPipeWrite = -1;
+#endif
 
     template<typename Launcher = bp::posix::default_launcher>
     DLLLOCAL void on_success(Launcher& launcher, const bp::filesystem::path& executable,
@@ -280,6 +406,16 @@ struct callback_initializer {
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
         sigaction(SIGPIPE, &dfl, nullptr);
+
+#if defined(__APPLE__) && defined(__MACH__)
+        // in the child's process group, and before the priority and limits of the command are set
+        if (killOnParentExit) {
+            int err = q_start_parent_exit_watcher(parentPipeRead, parentPipeWrite);
+            if (err) {
+                return bp::error_code(err, boost::system::system_category());
+            }
+        }
+#endif
 
         // Set process priority if requested
         if (setNice) {
@@ -517,7 +653,7 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
             return;
         }
         killOnParentExit = n.getAsBool();
-#ifndef __linux__
+#if !defined(__linux__) && !(defined(__APPLE__) && defined(__MACH__))
         if (killOnParentExit) {
             xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'kill_on_parent_exit' is not supported "
                 "on this platform");
@@ -742,6 +878,11 @@ ProcessPriv::~ProcessPriv() {
     }
     if (signal_fd != -1) {
         ::close(signal_fd);
+    }
+    // the write end of the pipe of the kill_on_parent_exit option: the child is killed when the object is deleted,
+    // unless it was detached; then the descriptor is kept until this process ends, so that the child is killed then
+    if (parent_exit_fd != -1 && !detached_pid) {
+        ::close(parent_exit_fd);
     }
     assert(!bg_xsink);
 }
@@ -1364,11 +1505,48 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 #endif
     }
 
+#if defined(__APPLE__) && defined(__MACH__)
+    // the pipe that ends when this process ends, made before the child is forked (see q_start_parent_exit_watcher());
+    // the read end is only the child's, and the write end, which is kept, is close-on-exec
+    int parent_pipe[2] = {-1, -1};
+    ON_BLOCK_EXIT([&parent_pipe]() {
+        for (int i = 0; i < 2; ++i) {
+            if (parent_pipe[i] != -1) {
+                ::close(parent_pipe[i]);
+            }
+        }
+    });
+    if (killOnParentExit) {
+        if (::pipe(parent_pipe)) {
+            xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                "cannot create the pipe of the kill_on_parent_exit option");
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (::fcntl(parent_pipe[i], F_SETFD, FD_CLOEXEC) < 0) {
+                xsink->raiseErrnoException("PROCESS-CONSTRUCTOR-ERROR", errno,
+                    "cannot set FD_CLOEXEC on the pipe of the kill_on_parent_exit option");
+                return;
+            }
+        }
+        cbi.parentPipeRead = parent_pipe[0];
+        cbi.parentPipeWrite = parent_pipe[1];
+    }
+#endif
+
     m_process = new bp::process(m_asio_ctx, p.string(), args, cbi,
         make_stdio(),
         bp::process_start_dir(cwd),
         penv
     );
+
+#if defined(__APPLE__) && defined(__MACH__)
+    // the write end is kept as long as the object, or, for a child that runs detached, as long as this process
+    if (parent_pipe[1] != -1) {
+        parent_exit_fd = parent_pipe[1];
+        parent_pipe[1] = -1;
+    }
+#endif
 
     // the child cannot have been reaped yet: it is reaped by the asynchronous wait, which runs in the I/O thread
     child_pid = m_process->id();

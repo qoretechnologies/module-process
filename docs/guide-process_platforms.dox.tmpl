@@ -11,6 +11,7 @@
     - File descriptor counting via \c /proc/PID/fd
     - Signal sending via kill()
     - All executor callbacks
+    - The \c kill_on_parent_exit option via \c PR_SET_PDEATHSIG (the child is killed when its launching thread ends)
     - @ref Qore::Process::Process::getCommandLine() "Process::getCommandLine()" via \c /proc/PID/cmdline
     - @ref Qore::Process::Process::getPidsForPort() "Process::getPidsForPort()" via \c /proc/net/tcp + \c /proc/PID/fd
     - @ref Qore::Process::Process::getPidsForUnixSocket() "Process::getPidsForUnixSocket()" via \c /proc/net/unix + \c /proc/PID/fd
@@ -24,6 +25,8 @@
         the \c "com.apple.system-task-ports" entitlement
     - File descriptor counting: fully supported via \c libproc
     - Signal sending: fully supported
+    - The \c kill_on_parent_exit option via a watcher process in the child's process group, which kills the group
+      when the parent process ends (a pipe of the parent ends, which the watcher waits for with a kqueue)
     - @ref Qore::Process::Process::getCommandLine() "Process::getCommandLine()" via \c KERN_PROCARGS sysctl (returns full command line with arguments)
     - @ref Qore::Process::Process::getPidsForPort() "Process::getPidsForPort()" via native \c libproc APIs (only LISTEN-state TCP sockets)
     - @ref Qore::Process::Process::getPidsForUnixSocket() "Process::getPidsForUnixSocket()" via native \c libproc APIs

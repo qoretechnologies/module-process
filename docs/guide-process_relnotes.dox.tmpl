@@ -134,6 +134,9 @@
     - Added the opt-in \c kill_on_parent_exit option on Linux. A child can now be bound to its launching
       thread's lifetime so it cannot continue running after that thread or its process exits abruptly.
       Existing launches retain their previous behavior unless the option is enabled.
+    - The \c kill_on_parent_exit option is supported on macOS too: a watcher process that the child starts
+      before it runs the command kills the child's process group when the parent process ends, however it ends
+      (<a href="https://github.com/qoretechnologies/qore/issues/8398">issue 8398</a>)
 
     - Documentation builds use public Qore declarations with current CMake and Doxygen.
 

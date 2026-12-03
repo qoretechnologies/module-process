@@ -980,6 +980,8 @@ private:
         attached by its PID, so that a PID reused after the process ended is never taken for it; -1 otherwise
     */
     int end_fd = -1;
+    //! the write end of the pipe of the kill_on_parent_exit option on macOS (see launchChild()), or -1
+    int parent_exit_fd = -1;
 
     //! Opens @ref end_fd for the given process if the platform supports it
     DLLLOCAL void openEndFd(int pid);

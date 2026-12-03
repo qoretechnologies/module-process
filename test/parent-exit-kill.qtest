@@ -1,0 +1,38 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Runs run-parent-exit-kill.py with the loaded module and this qore: no process of a child started with the
+# kill_on_parent_exit option survives a SIGKILL of its parent before, while and after the child binds itself to it
+# (Linux and macOS; the runner builds its interposer with cc)
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class ParentExitKillTest
+
+class ParentExitKillTest inherits QUnit::Test {
+    constructor() : QUnit::Test("ParentExitKill", "1.0") {
+        addTestCase("kill_on_parent_exit and a killed parent", \killTest());
+        set_return_value(main());
+    }
+
+    killTest() {
+        if (!HAVE_PROCESS_KILL_ON_PARENT_EXIT) {
+            testSkip("the kill_on_parent_exit option is not supported on this platform");
+        }
+        *string python = Process::searchPath("python3");
+        *string cc = Process::searchPath("cc");
+        if (!python || !cc) {
+            testSkip(sprintf("python3 and cc are needed (python3: %y, cc: %y)", python, cc));
+        }
+        hash<ProcessResult> res = Process::run(python, ("-B", "-W", "error",
+            get_script_dir() + "run-parent-exit-kill.py", "--module", get_module_hash().process.filename,
+            "--qore", Process::getExecutablePath()));
+        if (m_options.verbose) {
+            printf("%s%s", res.stdout, res.stderr);
+        }
+        assertEq(0, res.exit_code, res.stdout + res.stderr);
+        assertRegex("All parent-exit kill checks passed", res.stdout);
+    }
+}
