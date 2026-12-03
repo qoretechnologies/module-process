@@ -84,7 +84,7 @@
 // getExecutablePath: supported wherever Boost ext::exe works (the same platforms as ext::cmd)
 #define HAVE_PROCESS_GETEXECUTABLEPATH HAVE_PROCESS_GETCOMMANDLINE
 
-#ifdef __linux__
+#if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
 #define HAVE_PROCESS_KILL_ON_PARENT_EXIT 1
 #else
 #define HAVE_PROCESS_KILL_ON_PARENT_EXIT 0
@@ -227,7 +227,7 @@ const HAVE_PROCESS_GETSTARTTIME = bool(HAVE_PROCESS_GETSTARTTIME);
 */
 const HAVE_PROCESS_GETEXECUTABLEPATH = bool(HAVE_PROCESS_GETEXECUTABLEPATH);
 
-//! Defines whether the \c kill_on_parent_exit process option is supported (Linux)
+//! Defines whether the \c kill_on_parent_exit process option is supported (Linux and macOS)
 /** @since process 2.2 */
 const HAVE_PROCESS_KILL_ON_PARENT_EXIT = bool(HAVE_PROCESS_KILL_ON_PARENT_EXIT);
 
@@ -451,7 +451,12 @@ p.wait();
       The binding is established before the command runs and remains active after @ref detach(). It is not
       inherited by grandchildren: each launch must opt in. Executing a set-user-ID, set-group-ID or
       file-capability executable, or changing certain credentials, can clear the kernel binding; use this
-      option with ordinary executables that retain their credentials. Setting it to @ref Qore::True "True"
+      option with ordinary executables that retain their credentials.  On macOS, which has no such kernel
+      binding, the child starts a watcher process in its process group before it runs the command, and runs the
+      command only once the watcher waits: when the parent process ends, however it ends, the watcher kills the
+      child's process group (the child and the descendants that stayed in its group) with \c SIGKILL; the watcher
+      ends with the child.  On macOS the binding is to the process, not to the launching thread, and it remains
+      active after @ref detach(), as long as the parent process runs.  Setting it to @ref Qore::True "True"
       on an unsupported platform raises \c PROCESS-OPTION-ERROR. Available since process 2.2; see
       @ref HAVE_PROCESS_KILL_ON_PARENT_EXIT.
     - \c limits: a hash of resource limits to set for the child process (POSIX only).  Supported keys:

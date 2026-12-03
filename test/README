@@ -76,3 +76,14 @@ The runners run-sigchld-lost.py, run-exit-watch-esrch.py and run-stale-signal-wr
 the BSDs; they are not part of CI, which runs only the *.qtest files on Linux.
 
 The other *.q files are supporting helpers for I/O and environment handling.
+
+On Linux and macOS, check that no process of a child started with the kill_on_parent_exit option survives a SIGKILL
+of its parent before the child binds itself to the parent, while it does, and after it runs its command, and that a
+child started without the option survives (parent-exit-kill.qtest runs it in CI):
+
+    python3 -B -W error test/run-parent-exit-kill.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (parent-exit-kill-fixture.c, preloaded) kills the parent from the child at prctl(PR_SET_PDEATHSIG)
+("before") and at setpgid() ("during") on Linux, and on macOS from the child at the fork() of its watcher ("before")
+and from the watcher at its kqueue() ("during").  The ends of the processes are waited for with a process descriptor
+(Linux) or a kqueue (macOS).
