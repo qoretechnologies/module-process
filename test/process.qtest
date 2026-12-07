@@ -44,6 +44,30 @@ class ThrowingOutputStream inherits OutputStream {
     }
 }
 
+#! an input stream that optionally returns one chunk and then throws
+class ThrowingInputStream inherits InputStream {
+    private {
+        *binary initial;
+        bool sent = False;
+    }
+
+    constructor(*binary initial) {
+        self.initial = initial;
+    }
+
+    *binary read(int limit) {
+        if (initial.size() && !sent) {
+            sent = True;
+            return initial.size() > limit ? initial.substr(0, limit) : initial;
+        }
+        throw "STDIN-STREAM-TEST-ERROR", "stdin read failed";
+    }
+
+    int peek() {
+        return exists initial && !sent && initial.size() ? initial[0] : -1;
+    }
+}
+
 #! an output stream that appends what is written to a file; defined in the unrestricted test program
 class FileAppendOutputStream inherits OutputStream {
     private {
@@ -168,6 +192,7 @@ public class Main inherits QUnit::Test {
         addTestCase("a wait on a detached or attached process ends with a cancellation", \waitUnwatchedCancelTest());
         addTestCase("an output File stays open and owned by the caller", \outputFileOwnershipTest());
         addTestCase("an exception of an output stream is rethrown by wait()", \outputStreamExceptionTest());
+        addTestCase("opts.stdin InputStream with buffered stdout and Process::run()", \stdinInputStreamTest());
         addTestCase("an output stream object given only in the options is written", \outputStreamObjectTest());
         addTestCase("an output stream is written under the sandbox of the code that started the process",
             \sandboxOutputStreamTest());
@@ -2445,6 +2470,135 @@ auto sub descriptors() { return Process::getDescriptorCount(getpid()); }
             Process p("sh", ("-c", "echo out; echo err >&2"), {"stderr": stream});
             assertThrows("STREAM-TEST-ERROR", "write refused", \p.wait());
             assertEq("out\n", p.readStdout(100));
+        }
+    }
+
+    # regression coverage for qore#8818 (fixed by PR #73): opts.stdin InputStream must be drained and
+    # closed by the stdin feeder thread with buffered readStdout()/readStdoutBinary() and Process::run(),
+    # including payloads larger than a pipe buffer, truly empty streams, and throwing streams
+    stdinInputStreamTest() {
+        # 1. Exact qore#8818 repro: opts.stdin BinaryInputStream with buffered readStdout() (no stdout_stream)
+        {
+            Process p("cat", (), {"stdin": new BinaryInputStream(binary("hello\n"))});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(5s);
+            }
+            assertTrue(p.wait(10s), "opts.stdin BinaryInputStream: child exits after EOF");
+            assertEq(0, p.exitCode(), "opts.stdin BinaryInputStream: exit code 0");
+            assertEq("hello\n", p.readStdout(100), "opts.stdin BinaryInputStream: buffered stdout matches");
+            assertNothing(p.readStdout(100), "opts.stdin BinaryInputStream: no trailing stdout");
+            # Direct write()/closeStdin() remain rejected when opts.stdin is attached to an InputStream
+            assertThrows("PROCESS-STREAM-ERROR", \p.write(), "x");
+            assertThrows("PROCESS-STREAM-ERROR", \p.closeStdin());
+        }
+
+        # 2. Process::run() with opts.stdin InputStream (small and > pipe buffer)
+        {
+            hash<auto> res = Process::run("cat", (), {"stdin": new BinaryInputStream(binary("hello\n"))}, 10s);
+            assertTrue(res.ok, "Process::run() small opts.stdin completes");
+            assertEq(0, res.exit_code, "Process::run() small opts.stdin exit code 0");
+            assertEq("hello\n", res.stdout, "Process::run() small opts.stdin stdout matches");
+            assertEq("", res.stderr, "Process::run() small opts.stdin stderr empty");
+        }
+        {
+            string big_str = strmul("0123456789abcdef", 32768); # 512 KiB (> pipe buffer)
+            hash<auto> res = Process::run("cat", (), {"stdin": new BinaryInputStream(binary(big_str))}, 15s);
+            assertTrue(res.ok, "Process::run() 512 KiB opts.stdin completes");
+            assertEq(0, res.exit_code, "Process::run() 512 KiB opts.stdin exit code 0");
+            assertEq(big_str.size(), res.stdout.size(), "Process::run() 512 KiB stdout size");
+            assertEq(big_str, res.stdout, "Process::run() 512 KiB stdout matches");
+            assertEq("", res.stderr, "Process::run() 512 KiB stderr empty");
+        }
+
+        # 3. Large binary payload (> pipe buffer, with embedded NULs) via buffered readStdoutBinary()
+        {
+            binary chunk = <000102030405060708090a0b0c0d0e0f> + binary("hello") + <00> + binary("world") + <ff>;
+            binary big_bin = binary();
+            while (big_bin.size() < 512 * 1024) {
+                big_bin += chunk;
+            }
+            Process p("cat", (), {"stdin": new BinaryInputStream(big_bin)});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(5s);
+            }
+            assertTrue(p.wait(15s), "512 KiB binary opts.stdin: child exits after EOF");
+            assertEq(0, p.exitCode(), "512 KiB binary opts.stdin: exit code 0");
+            binary out = binary();
+            while (*binary b = p.readStdoutBinary(65536)) {
+                out += b;
+            }
+            assertEq(big_bin.size(), out.size(), "512 KiB binary opts.stdin: size matches");
+            assertEq(big_bin, out, "512 KiB binary opts.stdin: payload matches byte-for-byte");
+        }
+
+        # 4. Truly empty streams returning NOTHING immediately at EOF
+        {
+            Process p("cat", (), {"stdin": new BinaryInputStream(binary())});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(5s);
+            }
+            assertTrue(p.wait(10s), "empty BinaryInputStream: child exits immediately");
+            assertEq(0, p.exitCode(), "empty BinaryInputStream: exit code 0");
+            assertNothing(p.readStdout(100), "empty BinaryInputStream: no stdout");
+        }
+        {
+            Process p("cat", (), {"stdin": new StringInputStream("")});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(5s);
+            }
+            assertTrue(p.wait(10s), "empty StringInputStream: child exits immediately");
+            assertEq(0, p.exitCode(), "empty StringInputStream: exit code 0");
+            assertNothing(p.readStdout(100), "empty StringInputStream: no stdout");
+        }
+        {
+            hash<auto> r1 = Process::run("cat", (), {"stdin": new BinaryInputStream(binary())}, 10s);
+            assertTrue(r1.ok, "Process::run() empty BinaryInputStream completes");
+            assertEq(0, r1.exit_code);
+            assertEq("", r1.stdout);
+            assertEq("", r1.stderr);
+
+            hash<auto> r2 = Process::run("cat", (), {"stdin": new StringInputStream("")}, 10s);
+            assertTrue(r2.ok, "Process::run() empty StringInputStream completes");
+            assertEq(0, r2.exit_code);
+            assertEq("", r2.stdout);
+            assertEq("", r2.stderr);
+        }
+
+        # 5. Stream that throws: exact error propagated, stdin pipe closed (no hang), partial stdout preserved
+        {
+            Process p("cat", (), {"stdin": new ThrowingInputStream(binary("before-error\n"))});
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(5s);
+            }
+            *hash<ExceptionInfo> caught;
+            try {
+                p.wait(10s);
+            } catch (hash<ExceptionInfo> ex) {
+                caught = ex;
+            }
+            assertTrue(exists caught, "throwing opts.stdin rethrows from wait()");
+            assertEq("STDIN-STREAM-TEST-ERROR", caught.err, "throwing opts.stdin exact error code");
+            assertEq("stdin read failed", caught.desc, "throwing opts.stdin exact error desc");
+            # Exception is rethrown only once and child has exited cleanly after pipe close
+            assertTrue(p.wait(10s), "throwing opts.stdin: second wait() returns True without hanging");
+            assertEq(0, p.exitCode(), "throwing opts.stdin: child exited cleanly after EOF");
+            assertEq("before-error\n", p.readStdout(100), "throwing opts.stdin: partial buffered stdout preserved");
+        }
+        {
+            *hash<ExceptionInfo> caught;
+            try {
+                Process::run("cat", (), {"stdin": new ThrowingInputStream()}, 10s);
+            } catch (hash<ExceptionInfo> ex) {
+                caught = ex;
+            }
+            assertTrue(exists caught, "throwing opts.stdin rethrows from Process::run()");
+            assertEq("STDIN-STREAM-TEST-ERROR", caught.err, "Process::run() throwing opts.stdin exact error code");
+            assertEq("stdin read failed", caught.desc, "Process::run() throwing opts.stdin exact error desc");
         }
     }
 
