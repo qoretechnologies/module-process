@@ -435,32 +435,23 @@ private:
 
         //! Extract data from the input buffer.
         DLLLOCAL size_t extract(std::vector<char>& dest, size_t n) {
+            // cannot be called if an input stream has been set already;
+            // opts.stdin InputStreams are drained by the dedicated stdin feeder thread
+            assert(!stream);
+
             if (!n)
                 return 0;
 
-            if (stream) {
-                // FIXME: need support for async I/O with streams
-                dest.resize(n);
-                ExceptionSink xs;
-                int64 size = stream->read(dest.data(), n, &xs);
-                bg_xsink->take(xs);
-                if (size < 0) {
-                    size = 0;
-                }
-                dest.resize(size);
-                return (size_t) size;
-            } else {
-                std::lock_guard<std::mutex> lock(m_mtx);
+            std::lock_guard<std::mutex> lock(m_mtx);
 
-                // fix the read size
-                if (m_buf.size() < n)
-                    n = m_buf.size();
+            // fix the read size
+            if (m_buf.size() < n)
+                n = m_buf.size();
 
-                dest.resize(n);
-                m_buf.copy(dest.data(), n, 0);
-                m_buf.erase(0, n);
-                return n;
-            }
+            dest.resize(n);
+            m_buf.copy(dest.data(), n, 0);
+            m_buf.erase(0, n);
+            return n;
         }
 
     private:
