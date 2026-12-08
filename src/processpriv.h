@@ -892,6 +892,49 @@ private:
     //! The PID of a child started by this object, saved when it is started; 0 for a process attached by its PID
     int child_pid = 0;
 
+    //! The start time of a child started by this object, read when it is started (see checkChildPidLocked())
+    /** On Linux, the start time in clock ticks after the boot (/proc/<pid>/stat); on macOS, the seconds of
+        \c p_starttime (sysctl(KERN_PROC_PID))
+    */
+    uint64_t child_start_sec = 0;
+    //! On macOS, the microseconds of the start time of the child; 0 on Linux
+    uint64_t child_start_usec = 0;
+    //! True if the start time of a child started by this object could be read when it was started
+    bool child_start_known = false;
+
+    //! Checks that the PID of a child started by this object still belongs to it; mtx_process_status must be held
+    /** Called before the PID is signaled or waited for (with a wait that collects the end) for a child started by this
+        object that has not been found reaped: the object collects its end only under the lock, but anything else in
+        this process can reap the child (ex: the static Process::terminate(int), or \c waitpid(-1)), and its PID can
+        then be taken by another child of this process, whose end status a \c waitpid() for the PID would collect,
+        and which a \c kill() would signal.
+
+        With a process descriptor (@ref signal_fd), the descriptor tells whether the child has been reaped (a signal
+        0 through it fails with \c ESRCH).  Without one (macOS, Linux before 5.3), the child is checked with
+        \c waitid() (\c WNOWAIT, \c ECHILD if it is not a child any more), and then its start time is compared
+        with the one read when it was started (@ref child_start_sec): a zombie keeps its start time until it is
+        reaped, and a process that has reused the PID has started later.  On Linux, the start time has the resolution
+        of a clock tick (typically 10 ms): a process that reuses the PID within the tick in which the child started
+        cannot be told from it.  A child that has been reaped between the check and the signal or wait that follows
+        it (by a thread that reaps it without the lock), and whose PID has been reused in that time, cannot be told
+        from it either.
+
+        A child found reaped elsewhere is marked so (setReapedElsewhere(), or setReaped() when the process descriptor
+        tells it), and its PID is never signaled or waited for again.  Without a start time read when the child was
+        started, and without a process descriptor, the PID is not checked (1 is returned); sendVerifiedSignal() then
+        reports PSR_UNVERIFIABLE.
+
+        @return 1 if the PID still belongs to the child (or it cannot be checked, see above), 0 if the child has been
+        found reaped elsewhere now (it is marked so), or -1 with \c errno set if it cannot be checked (ex: its start
+        time cannot be read, or /proc hides the process): no signal is sent then, but its end is still collected by
+        its PID (see reapLocked()), as the PID most likely still belongs to the child, whose end would otherwise
+        never be collected
+    */
+    DLLLOCAL int checkChildPidLocked(int pid);
+
+    //! Reads the start time of a child started by this object when it is started (see @ref child_start_sec)
+    DLLLOCAL void readChildStart(int pid);
+
     //! Tells whether a child started by this object has ended without its end status being collected
     /** mtx_process_status must be held
 
@@ -914,9 +957,11 @@ private:
 
     //! True while sendVerifiedSignal() can tell that the PID belongs to the process; lock: mtx_process_status
     /** Set for a child started by this object, whose end is collected only under mtx_process_status: a signal sent
-        under the lock before the end was collected reaches the child, or its zombie, which keeps its PID.  Cleared
-        when the child is found reaped elsewhere (ECHILD).  For a process attached by its PID, set only if a process
-        descriptor (@ref signal_fd) could be opened and used for it.
+        under the lock before the end was collected reaches the child, or its zombie, which keeps its PID; set only if
+        the child has a process descriptor (@ref signal_fd) or its start time could be read when it was started, with
+        which a child reaped elsewhere is told from a process that has reused its PID (see checkChildPidLocked()).
+        Cleared when the child is found reaped elsewhere without a process descriptor.  For a process attached by its
+        PID, set only if a process descriptor could be opened and used for it.
     */
     bool verified_signals = false;
 
@@ -987,9 +1032,13 @@ private:
     */
     DLLLOCAL int reapLocked(int pid);
 
-    //! Waits until a child started by this object ends and collects it under mtx_process_status
-    /** The end is waited for without the lock and without collecting it (\c waitid() with \c WNOWAIT); it is
-        collected with reapLocked().  Called only when the I/O thread does not watch the child.
+    //! Waits until a child of this process ends and collects it under mtx_process_status
+    /** For a process attached by its PID, the end is waited for without the lock and without collecting it
+        (\c waitid() with \c WNOWAIT); it is collected with reapLocked().  For a child started by this object, whose
+        PID may be taken by another child once it has been reaped elsewhere, the wait is not made by its PID: its
+        process descriptor is polled, or without one, the child is checked at intervals with reapLocked(), which
+        checks that the PID is still its own (see checkChildPidLocked()).  Called only when the I/O thread does not
+        watch the child.
 
         @return true if the end has been collected, or the child was found reaped elsewhere; false if an exception
         was raised

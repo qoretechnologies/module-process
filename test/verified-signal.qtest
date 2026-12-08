@@ -55,6 +55,7 @@ class VerifiedSignalTest inherits QUnit::Test {
         addTestCase("a process attached with a process descriptor", \attachedPidfdTest());
         addTestCase("a process attached without a process descriptor", \attachedNoPidfdTest());
         addTestCase("a child reaped elsewhere", \reapedElsewhereTest());
+        addTestCase("a child reaped elsewhere whose PID is reused", \reusedPidTest());
         addTestCase("errors", \errorTest());
         addTestCase("terminate() on an attached process that is not a child", \attachedTerminateTest());
         addTestCase("an attached process whose process descriptor is refused", \attachedPidfdEpermTest());
@@ -63,6 +64,15 @@ class VerifiedSignalTest inherits QUnit::Test {
         addTestCase("terminate() on a stopped child", \terminateStoppedTest());
         addTestCase("terminate() on a child in an uninterruptible wait", \terminateUninterruptibleTest());
         set_return_value(main());
+    }
+
+    #! skips the case where a child started by a Process object has no verified signals: on the platforms other than
+    #! Linux and macOS, the object reads no start time of the child, with which it would tell the child from a process
+    #! that has reused its PID
+    requireVerifiedStarted() {
+        if (PlatformOS != "Linux" && PlatformOS != "Darwin") {
+            testSkip("a started child has verified signals only on Linux and macOS");
+        }
     }
 
     #! makes a Process object with the given test settings
@@ -133,6 +143,7 @@ class VerifiedSignalTest inherits QUnit::Test {
 
     #! a running child is signaled; the end that the signal causes is reported
     startedSentTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             foreach bool detached in ((False, True)) {
                 string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
@@ -157,6 +168,7 @@ class VerifiedSignalTest inherits QUnit::Test {
 
     #! a child whose end has been collected by wait() is not signaled; its end status is unchanged
     endedCollectedTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             foreach bool detached in ((False, True)) {
                 string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
@@ -180,6 +192,7 @@ class VerifiedSignalTest inherits QUnit::Test {
     #! which signals are sent: held at the latch, the child is a zombie that is signaled (it keeps its PID); once the
     #! I/O thread has collected the end, no signal is sent
     zombieLatchTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             TmpDir td("verified-signal-latch-");
             string latch = td.path + DirSep + "latch";
@@ -240,6 +253,7 @@ class VerifiedSignalTest inherits QUnit::Test {
 
     #! a detached child that has ended is a zombie until running() or wait() collects it
     detachedZombieTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             # the child runs until it is detached, so that its end is not collected by the I/O thread
             Process p = VerifiedSignalTest::start(mode.value, "sleep", 60);
@@ -265,22 +279,30 @@ class VerifiedSignalTest inherits QUnit::Test {
     #! one thread signals the child while it ends and another thread waits for it: each signal is sent or finds the
     #! end, and once the wait has returned, only the end is found
     raceTest() {
+        requireVerifiedStarted();
         int iterations = (ENV.VERIFIED_SIGNAL_RACE_ITERATIONS ?? 100).toInt();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             foreach bool detached in ((False, True)) {
                 string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
-                hash<string, int> counts = {"sent": 0, "ended": 0};
+                hash<string, int> counts = {"sent": 0, "ended": 0, "ended_after_wait": 0};
+                int completed = 0;
                 for (int i = 0; i < iterations; ++i) {
                     *string error = raceOnce(mode.value, detached, \counts);
                     if (error) {
                         assertEq(NOTHING, error, sprintf("%s: iteration %d", label, i));
                         break;
                     }
+                    ++completed;
                 }
                 if (m_options.verbose) {
                     printf("%s: %d iterations: %y\n", label, iterations, counts);
                 }
-                assertTrue(True, label + ": no signal was sent after the end had been collected");
+                # the signaling thread of each iteration ends only once a signal made after wait() returned has found
+                # the end (Ended); a Sent after the wait or after an Ended, another result, or an exception ends it
+                # with an error instead
+                assertEq(iterations, completed, label + ": every iteration ended without an error");
+                assertEq(iterations, counts.ended_after_wait, label + ": every iteration found the end after wait() "
+                    "returned, and no signal was sent then");
             }
         }
     }
@@ -297,6 +319,7 @@ class VerifiedSignalTest inherits QUnit::Test {
         *string error;
         int sent;
         int ended;
+        bool ended_after_wait;
         background sub () {
             on_exit done.dec();
             try {
@@ -309,6 +332,7 @@ class VerifiedSignalTest inherits QUnit::Test {
                         seen_ended = True;
                         ++ended;
                         if (after_wait) {
+                            ended_after_wait = True;
                             break;
                         }
                         continue;
@@ -348,6 +372,9 @@ class VerifiedSignalTest inherits QUnit::Test {
         done.waitForZero();
         counts.sent += sent;
         counts.ended += ended;
+        if (ended_after_wait) {
+            ++counts.ended_after_wait;
+        }
         if (!error && p.exitCode()) {
             error = sprintf("exit code %d", p.exitCode());
         }
@@ -389,6 +416,7 @@ class VerifiedSignalTest inherits QUnit::Test {
     #! without a process descriptor (macOS, or on Linux with the test setting), a process attached by its PID is not
     #! signaled: the signals that the shell traps show that none reached it
     attachedNoPidfdTest() {
+        requireVerifiedStarted();
         # SIGHUP and SIGKILL must not arrive; SIGUSR1, sent through the object that started the shell, ends it
         Process h("sh", ("-c", "trap 'echo hup' HUP; trap 'echo usr1; exit 0' USR1; echo ready; "
             "while :; do sleep 0.1; done"));
@@ -415,6 +443,7 @@ class VerifiedSignalTest inherits QUnit::Test {
 
     #! a child reaped with the static Process::terminate(int) is never signaled by the object
     reapedElsewhereTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             # the I/O thread is held at the latch once the child has ended, so that the child is reaped elsewhere
             # before the I/O thread can collect its end
@@ -480,6 +509,69 @@ class VerifiedSignalTest inherits QUnit::Test {
             if (r == ProcessSignalResult::Unverifiable) {
                 assertFalse(p.hasVerifiedSignals(), mode.key + ": no verified signals after a reap elsewhere");
             }
+        }
+    }
+
+    #! a child reaped elsewhere (with the static Process::terminate(int)) whose PID is taken by another child of this
+    #! process: the object neither reports a verified signal as sent, nor signals the other child, nor collects its end
+    #! status, nor waits for it (qoretechnologies/qore#8835).  The PID is reused in a new user and PID namespace with
+    #! a /proc of its own, where /proc/sys/kernel/ns_last_pid chooses the next PID (verified-signal-reuse.q), with and
+    #! without process descriptors.  Without them, the object tells the child from the process that has reused its
+    #! PID by its start time; macOS, which has no PID namespaces, makes the same check with the start time from
+    #! sysctl(KERN_PROC_PID) (microsecond resolution), and is covered by the no-pidfd run here, which takes the same
+    #! code path with the start time from /proc (clock ticks).
+    #! Where unprivileged user namespaces are refused to unshare (ex: Ubuntu's AppArmor restriction,
+    #! kernel.apparmor_restrict_unprivileged_userns), buildah or podman, whose AppArmor profiles allow them, make the
+    #! user namespace; the case is skipped if none can make one
+    reusedPidTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("PID namespaces are only available on Linux; macOS takes the code path of the no-pidfd run");
+        }
+        if (!HAVE_PROCESS_GETEXECUTABLEPATH) {
+            testSkip("the path of the Qore binary cannot be found");
+        }
+        # the commands that make a user and PID namespace with a /proc of its own; --kill-child: the processes of the
+        # namespace are killed with unshare if the test does not end in time
+        list<list<string>> launchers = (
+            ("unshare", "-Urpf", "--mount-proc", "--kill-child"),
+            ("buildah", "unshare", "unshare", "-pf", "--mount-proc", "--kill-child"),
+            ("podman", "unshare", "unshare", "-pf", "--mount-proc", "--kill-child"),
+        );
+        *list<string> launcher;
+        list<string> refused = ();
+        foreach list<string> l in (launchers) {
+            if (!haveCommand(l[0])) {
+                continue;
+            }
+            # the namespace works if the next PID can be chosen in it
+            hash<ProcessResult> r = Process::run(l[0], l[1..] + ("sh", "-c",
+                "echo 100 > /proc/sys/kernel/ns_last_pid && echo ok"), NOTHING, Bound);
+            if (r.ok && trim(r.stdout) == "ok") {
+                launcher = l;
+                break;
+            }
+            refused += sprintf("%s: %s", l[0], trim(r.stderr) ?: sprintf("exit code %d", r.exit_code));
+        }
+        if (!launcher) {
+            testSkip(sprintf("no user and PID namespace can be made here: %s", refused ? refused.join("; ")
+                : "neither unshare, buildah nor podman is available"));
+        }
+        string script = get_script_dir() + DirSep + "verified-signal-reuse.q";
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            TmpDir td("verified-signal-reuse-");
+            # the first process of the namespace is ended by timeout before Process::run() ends the launcher, which does
+            # not take the processes of the namespace with it (buildah, podman): they end with that first process
+            hash<ProcessResult> r = Process::run(launcher[0], launcher[1..] + ("timeout", "-s", "KILL", "120",
+                Process::getExecutablePath(), script, mode.key, td.path), NOTHING, 150s);
+            string label = sprintf("%s (%s)", mode.key, launcher[0]);
+            list<string> lines = trim(r.stdout).split("\n");
+            assertEq("START", lines[0], sprintf("%s: the namespace test started (exit code %d): %s", label,
+                r.exit_code, trim(r.stderr)));
+            foreach string c in (("detached", "not-detached", "detached-later")) {
+                *string line = (select lines, regex($1, "^(OK|FAIL) " + c + "[ :]"))[0];
+                assertRegex("^OK ", line ?? "", sprintf("%s %s: %y: %s", label, c, lines, trim(r.stderr)));
+            }
+            assertTrue(r.ok, sprintf("%s: the namespace test ended in time with exit code 0", label));
         }
     }
 
@@ -624,6 +716,7 @@ class VerifiedSignalTest inherits QUnit::Test {
 
     #! terminate() and terminateVerified() return at once for a stopped child; its end is collected by wait()
     terminateStoppedTest() {
+        requireVerifiedStarted();
         foreach hash<auto> mode in (Modes.pairIterator()) {
             foreach bool verified in ((False, True)) {
                 string label = sprintf("%s %s", mode.key, verified ? "terminateVerified()" : "terminate()");
@@ -716,7 +809,8 @@ class VerifiedSignalTest inherits QUnit::Test {
             if (verified) {
                 assertEq(ProcessSignalResult::Sent, result, label + ": SIGKILL was sent");
             }
-            # the killed reader waits uninterruptibly for the answer to its read
+            # the killed reader waits uninterruptibly for the answer to its read; its state is polled, as nothing
+            # reports the entry into an uninterruptible wait, and the poll is bounded
             date deadline = now_us() + milliseconds(Bound);
             while (VerifiedSignalTest::state(r.id()) != "D" && now_us() < deadline) {
                 usleep(10ms);
