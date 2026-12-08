@@ -51,6 +51,7 @@ class ZombieInfoTest inherits QUnit::Test {
     constructor() : QUnit::Test("ZombieInfo", "1.0") {
         addTestCase("a live process, a zombie and a reaped process", \zombieTest());
         addTestCase("a PID that no process has", \noSuchPidTest());
+        addTestCase("terminateTree() of a tree with a zombie", \terminateTreeZombieTest());
         set_return_value(main());
     }
 
@@ -157,6 +158,39 @@ class ZombieInfoTest inherits QUnit::Test {
         assertFalse(inlist(pid, Process::getChildPids(helper)), "reaped: getChildPids() of the helper");
         h.closeStdin();
         assertTrue(h.wait(Bound), "the helper ended");
+    }
+
+    #! terminateTree() of a process that has a zombie child returns at once and ends the process
+    /** On macOS the zombie is read with sysctl() into the tree, as proc_pidinfo() refuses it; it can neither be
+        watched nor signaled, and the tree is still ended (qoretechnologies/qore#8976).
+    */
+    terminateTreeZombieTest() {
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            testSkip("descendants are only collected on Linux and macOS");
+        }
+        if (!ZombieInfoTest::haveCommand("python3")) {
+            testSkip("python3 is not available");
+        }
+        Process h("python3", ("-c", HelperScript));
+        on_exit if (h.running()) {
+            h.terminate();
+            h.wait(Bound);
+        }
+        *string pidstr = ZombieInfoTest::readUntil(h, "^pid ([0-9]+)$");
+        assertNeq(NOTHING, pidstr, "the helper printed the PID of its child");
+        if (!pidstr) {
+            return;
+        }
+        int pid = pidstr.toInt();
+        h.write("\n");
+        assertEq("zombie", ZombieInfoTest::readUntil(h, "^(zombie)$"), "the helper reported its child a zombie");
+        assertTrue(inlist(pid, Process::getChildPids(h.id())), "the zombie is a child of the helper");
+
+        date start = now_us();
+        assertTrue(h.terminateTree(), "terminateTree()");
+        date elapsed = now_us() - start;
+        assertTrue(elapsed < Bound, sprintf("terminateTree() returned in %y", elapsed));
+        assertFalse(h.running(), "the helper has ended");
     }
 
     noSuchPidTest() {

@@ -4836,7 +4836,8 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
         } else {
-            // proc_pidinfo() fails with ESRCH for a zombie, which sysctl() still reports (qore#8976)
+            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, which sysctl() still reports
+            // (qoretechnologies/qore#8976)
             struct kinfo_proc kp;
             if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
                 parents[pids[i]] = kp.kp_eproc.e_ppid;
