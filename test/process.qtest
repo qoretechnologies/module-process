@@ -585,7 +585,9 @@ public class Main inherits QUnit::Test {
         {
             Process p(getTestValue("testSleep"), 5, ("path" : (m_prefix,)));
             assertTrue(p.running());
+            # terminate() does not wait for the end of the process (qoretechnologies/qore#8835)
             p.terminate();
+            assertTrue(p.wait(5s));
             assertFalse(p.running());
 
             assertEq(NOTHING, p.readStdout(1000));
@@ -838,6 +840,8 @@ public class Main inherits QUnit::Test {
             Process p(pid);
             assertTrue(p.running(), "Detached process is still running");
             p.terminate();
+            # terminate() does not wait for the end of the process (qoretechnologies/qore#8835)
+            assertTrue(p.wait(5s), "the end of a child attached by its PID after terminate()");
             # the process is a child of this process, so its end status is known; previously it was lost (-1)
             assertEq(SIGKILL, p.exitCode(), "the exit code of a child attached by its PID after terminate()");
             assertEq(SIGKILL, p.termSignal(), "the signal of a child attached by its PID after terminate()");
@@ -916,11 +920,13 @@ public class Main inherits QUnit::Test {
     # Process::running() and Process::terminate() wait for its report or check the child without reaping it.
     # Previously they reaped the child themselves, racing with the I/O thread (a data race on the exit status reported
     # by ThreadSanitizer in Process::wait()), and terminate() could report 128 + SIGKILL instead of SIGKILL.
+    # terminate() no longer waits for the end (qoretechnologies/qore#8835): wait() with a timeout collects it.
     endReportTest() {
         for (int i = 0; i < 20; ++i) {
             Process p(getTestValue("testSleep"), 5, {"path": (m_prefix,)});
             assertTrue(p.running(), "the process runs");
             p.terminate();
+            assertTrue(p.wait(5s), "the end of the killed process is reported");
             assertFalse(p.running(), "the process has ended");
             assertEq(SIGKILL, p.exitCode(), "the exit code of a killed process");
             p.wait();
@@ -1202,6 +1208,8 @@ public class Main inherits QUnit::Test {
             assertEq(NOTHING, p.termSignal(), "no signal for a running process");
             assertFalse(p.signalled(), "a running process was not signalled");
             p.terminate();
+            # terminate() does not wait for the end of the process (qoretechnologies/qore#8835)
+            assertTrue(p.wait(5s), "the end after terminate()");
             assertEq(SIGKILL, p.exitCode(), "the exit code after terminate()");
             assertEq(SIGKILL, p.termSignal(), "the signal after terminate()");
             assertTrue(p.signalled(), "a terminated process was signalled");
@@ -1247,10 +1255,11 @@ public class Main inherits QUnit::Test {
             assertThrows("PROCESS-SIGNAL-ERROR", "has ended", \p.sendSignal(), SIGKILL);
             assertEq(SIGTERM, p.termSignal(), "the signal is unchanged after sendSignal() on a reaped process");
         }
-        # killed with terminate(), which reaps it; a second terminate() sends no signal
+        # killed with terminate(), whose end wait() collects; a second terminate() sends no signal
         {
             Process p("cat");
             p.terminate();
+            assertTrue(p.wait(5s));
             assertEq(SIGKILL, p.termSignal());
             p.terminate();
             assertEq(SIGKILL, p.termSignal(), "the signal after a second terminate()");

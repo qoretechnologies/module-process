@@ -137,6 +137,41 @@
     - The \c kill_on_parent_exit option is supported on macOS too: a watcher process that the child starts
       before it runs the command kills the child's process group when the parent process ends, however it ends
       (<a href="https://github.com/qoretechnologies/qore/issues/8398">issue 8398</a>)
+    - Added @ref Qore::Process::Process::sendVerifiedSignal() "Process::sendVerifiedSignal()",
+      @ref Qore::Process::Process::terminateVerified() "Process::terminateVerified()" and
+      @ref Qore::Process::Process::hasVerifiedSignals() "Process::hasVerifiedSignals()": a signal is sent only if it
+      can only reach the process that the object refers to, and the
+      @ref Qore::Process::ProcessSignalResult "ProcessSignalResult" returned tells whether it was sent, the process
+      has ended, or the identity of the process cannot be verified (a process attached by its PID without a process
+      descriptor, as on macOS, or a child reaped elsewhere); the background thread of a process now collects the end
+      of the child under the lock under which the child is signaled, so that no signal can reach a reused PID, and
+      without a process descriptor (macOS, Linux before 5.3), a child reaped elsewhere is told from a process that
+      has taken its PID by its start time, to the resolution of a clock tick on Linux (see
+      @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" for the limits); when
+      @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is returned, a caller that accepts the
+      risk of a reused PID can still use \c terminate(), \c sendSignal() or the static
+      <tt>Process::terminate(int pid)</tt>
+      (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
+    - <b>Behaviour change:</b> @ref Qore::Process::Process::terminate() "Process::terminate()" no longer blocks: it
+      sends \c SIGKILL and returns, and the end of the process is collected by
+      @ref Qore::Process::Process::wait() "wait()" and @ref Qore::Process::Process::running() "running()"; until
+      then @ref Qore::Process::Process::exitCode() "exitCode()" returns -1 and
+      @ref Qore::Process::Process::running() "running()" may return @ref Qore::True "True" (an attached process
+      that is not a child reports \c SIGKILL at once).  Process 2.x callers that read \c exitCode() or \c running()
+      right after \c terminate() must call \c wait() first (or \c wait(timeout) for a process that may not end at
+      once, ex: in an uninterruptible wait).
+      Previously, for a process that was not detached, \c terminate() returned only once the end of the process had
+      been collected, and a process that could not end (ex: in an uninterruptible wait) blocked the caller
+      indefinitely (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
+    - <b>Behaviour change:</b> for a process attached by its PID that is not a child of the current process,
+      @ref Qore::Process::Process::terminate() "terminate()" and
+      @ref Qore::Process::Process::terminateTree() "terminateTree()" no longer take the process to have ended (they
+      do not wait for it): @ref Qore::Process::Process::running() "running()" and
+      @ref Qore::Process::Process::wait() "wait()" find its end, after which
+      @ref Qore::Process::Process::running() "running()" stays @ref Qore::False "False" and, without a process
+      descriptor (as on macOS), @ref Qore::Process::Process::sendSignal() "sendSignal()" raises
+      \c PROCESS-SIGNAL-ERROR instead of signaling its PID, which may be reused
+      (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
 
     - Documentation builds use public Qore declarations with current CMake and Doxygen.
 

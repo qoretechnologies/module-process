@@ -87,3 +87,46 @@ The test interposer (parent-exit-kill-fixture.c, preloaded) kills the parent fro
 ("before") and at setpgid() ("during") on Linux, and on macOS from the child at the fork() of its watcher ("before")
 and from the watcher at its kqueue() ("during").  The ends of the processes are waited for with a process descriptor
 (Linux) or a kqueue (macOS).
+
+verified-signal.qtest checks Process::sendVerifiedSignal(), Process::terminateVerified() and
+Process::hasVerifiedSignals(), and that Process::terminate() does not wait for the end of the process
+(qoretechnologies/qore#8835).  Three environment variables, read when a Process object is made, are for tests only:
+
+- QORE_PROCESS_TEST_NO_PIDFD (any non-empty value): the object opens no process descriptor (pidfd_open()), so that
+  the paths used without one (macOS, Linux before 5.3) are checked on Linux too: a child started by the object is
+  signaled by its PID, its end is polled by the background I/O thread, and a process attached by its PID cannot be
+  verified
+- QORE_PROCESS_TEST_REAP_LATCH (the path of a FIFO): once the child started by the object has ended, its background
+  I/O thread opens the FIFO for reading and reads it to its end before it collects the end of the child, so that a
+  test can check the child while it is a zombie whose end has not been collected, without timing; the I/O thread
+  waits there without a bound, by design (a path that is not a FIFO is ignored)
+- QORE_PROCESS_TEST_PIDFD_EPERM (any value): pidfd_send_signal() fails with EPERM for the object, as under a seccomp
+  filter that refuses it, so that a process attached by its PID is found unverifiable; with the value "late", only
+  after the check made when the process is attached, so that the EPERM is found at the first verified signal
+
+The children started by the module do not inherit these settings (unless they are given with the "env" option).
+
+On Linux, the case of a child that cannot end once it has been killed mounts a FUSE file system that never answers a
+read (fuse-blocked-read.py, with fusermount3 or fusermount, which need no root where /dev/fuse can be opened); a
+reader of it that is killed waits uninterruptibly (D state) until the file system aborts the read.  The case is
+skipped where /dev/fuse, fusermount or python3 is not available.  Set VERIFIED_SIGNAL_RACE_ITERATIONS to change the
+number of iterations of the race case in each mode (default 100), for example under valgrind or ThreadSanitizer.
+
+On Linux, the case of a child reaped elsewhere whose PID is reused runs verified-signal-reuse.q as the first process
+of a new user and PID namespace with a /proc of its own, where /proc/sys/kernel/ns_last_pid gives the PID of the
+reaped child to another child (the bystander), with and without process descriptors.  The namespace is made with
+"unshare -Urpf --mount-proc", or, where unprivileged user namespaces are refused to unshare (Ubuntu's
+kernel.apparmor_restrict_unprivileged_userns), with "buildah unshare" or "podman unshare", whose AppArmor profiles
+allow them; the case is skipped if none of them can make one.  macOS, which has no PID namespaces, takes the code path
+of the no-pidfd run, with the start time from sysctl(KERN_PROC_PID).
+
+On Linux, macOS and the BSDs, check that Process::sendVerifiedSignal() returns Ended and collects the real end status
+of a child for which kill() finds no process because it has exited (as on macOS while a child exits, before it is a
+zombie), in every execution mode:
+
+    python3 -B -W error test/run-kill-esrch.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (kill-esrch-fixture.c, preloaded) makes the first kill() with a signal to an exited child of the
+process fail with ESRCH; kill-esrch.qtest makes its child without a process descriptor, so that it is signaled by its
+PID on Linux too, and holds the end of the child with QORE_PROCESS_TEST_REAP_LATCH.  Without the fixture (in CI),
+kill-esrch.qtest accepts Sent too.

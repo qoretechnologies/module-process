@@ -28,4 +28,18 @@ The %process module provides an API to manage system processes. It can be used t
     - @anchor process_license @subpage process_licenseguide
     - @anchor process_relnotes @subpage process_relnotesguide
 
+    @section process_test_settings Test-Only Environment Variables
+
+The module's own tests read the following environment variables when a
+@ref Qore::Process::Process "Process" object is made, to reach code paths that the platform would not take
+otherwise.  They are for these tests only: they must not be set in production, where they change how processes are
+watched and signaled.  The children started by the module do not inherit them from the environment of the current
+process (only an explicit \c "env" option passes them on).
+- \c QORE_PROCESS_TEST_NO_PIDFD: the object opens no process descriptor (Linux), as on platforms without them
+- \c QORE_PROCESS_TEST_PIDFD_EPERM: \c pidfd_send_signal() fails with \c EPERM for the object, as under a seccomp
+  filter that refuses it (with the value \c late, only after the check made when a process is attached)
+- \c QORE_PROCESS_TEST_REAP_LATCH: the path of a FIFO that the background thread of the object opens and reads to
+  its end once the child has ended, before it collects the end; the thread waits until a writer has opened and closed
+  the FIFO (a path that is not a FIFO is ignored)
+
 */

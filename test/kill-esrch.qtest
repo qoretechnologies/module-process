@@ -1,0 +1,95 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Run by run-kill-esrch.py with kill-esrch-fixture.c preloaded: kill() fails with ESRCH for a child that has exited,
+# as on macOS while a child exits, before it is a zombie (see the fixture).  Process::sendVerifiedSignal() then
+# collects the end of the child and returns Ended, and exitCode() reports its real end (qoretechnologies/qore#8835).
+# The child is signaled by its PID: it is made without a process descriptor (QORE_PROCESS_TEST_NO_PIDFD).  Without
+# the fixture, the signal reaches the zombie, and Sent is accepted too.
+
+%modern
+
+%requires process
+%requires QUnit
+%requires FsUtil
+
+%exec-class KillEsrchTest
+
+class KillEsrchTest inherits QUnit::Test {
+    public {
+        #! a bound for a wait for a child that ends by itself at once
+        const Bound = 60s;
+        const NoPidfdEnv = "QORE_PROCESS_TEST_NO_PIDFD";
+        const ReapLatchEnv = "QORE_PROCESS_TEST_REAP_LATCH";
+    }
+
+    constructor() : QUnit::Test("KillEsrch", "1.0") {
+        addTestCase("kill() finds no exited child", \esrchTest());
+        set_return_value(main());
+    }
+
+    #! the end of a child that has exited is collected when kill() finds no process for it
+    esrchTest() {
+        bool fixture = exists ENV.KILL_ESRCH_FIXTURE_REPORT;
+        # the background I/O thread of the object is held at the latch once the child has ended, so that the child is
+        # a zombie whose end has not been collected when it is signaled
+        TmpDir td("kill-esrch-");
+        string latch = td.path + DirSep + "latch";
+        assertEq(0, mkfifo(latch), "mkfifo");
+        Process p;
+        {
+            setenv(NoPidfdEnv, "1");
+            setenv(ReapLatchEnv, latch);
+            on_exit {
+                unsetenv(NoPidfdEnv);
+                unsetenv(ReapLatchEnv);
+            }
+            # the child exits when its standard input is closed, so it cannot end before the I/O thread watches it
+            p = new Process("sh", ("-c", "read x; exit 3"));
+        }
+        File f();
+        Counter opened(1);
+        *string error;
+        background sub () {
+            on_exit opened.dec();
+            try {
+                f.open2(latch, O_WRONLY);
+            } catch (hash<ExceptionInfo> ex) {
+                error = sprintf("%s: %s", ex.err, ex.desc);
+            }
+        }();
+        on_exit {
+            # releases the writer if the I/O thread never opened the latch, and removes the latch, so that the I/O
+            # thread cannot wait later for a writer that never comes
+            if (opened.getCount()) {
+                File r();
+                r.open2(latch, O_RDONLY | O_NONBLOCK);
+                opened.waitForZero();
+                unlink(latch);
+            }
+            f.close();
+            p.wait(Bound);
+        }
+        p.closeStdin();
+        if (opened.waitForZero(Bound)) {
+            assertTrue(False, "the I/O thread holds the end of the child at the latch");
+            return;
+        }
+        assertEq(NOTHING, error, "the latch is opened");
+        ProcessSignalResult r = p.sendVerifiedSignal(SIGTERM);
+        if (fixture) {
+            assertEq(ProcessSignalResult::Ended, r, "kill() finds no process: the end is collected");
+            # the end has been collected by the call: its real end status is known
+            assertEq(3, p.exitCode(), "the exit code of the child");
+            assertEq(NOTHING, p.termSignal(), "no signal ended the child");
+        } else {
+            assertTrue(r == ProcessSignalResult::Sent || r == ProcessSignalResult::Ended, sprintf("result: %y", r));
+        }
+        # the I/O thread goes on
+        f.close();
+        assertTrue(p.wait(Bound), "the end is reported");
+        assertEq(3, p.exitCode(), "the exit code after the wait");
+        assertFalse(p.signalled(), "the child was not signalled");
+        assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(SIGTERM), "after the end");
+        assertTrue(p.hasVerifiedSignals(), "verified signals");
+    }
+}
