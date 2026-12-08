@@ -35,6 +35,7 @@
 #include <poll.h>
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #include <libproc.h>
 #endif
 #ifdef __linux__
@@ -550,6 +551,29 @@ private:
 static bool pid_exists(int pid) {
     return !kill(pid, 0) || errno != ESRCH;
 }
+
+#if defined(__APPLE__) && defined(__MACH__)
+//! Reads a process with sysctl(KERN_PROC_PID), which also finds a zombie (qoretechnologies/qore#8976)
+/** proc_pidinfo() fails with ESRCH for a zombie and for a process that is exiting and is not a zombie yet; sysctl()
+    reports both, with the parent, group, credentials, short name and start time that the process had.
+
+    @return 1 if the process was read, 0 if no process has the PID, -1 on error (errno is set)
+*/
+static int darwin_read_kinfo(pid_t pid, struct kinfo_proc& kp) {
+    size_t len = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1) {
+        return -1;
+    }
+    return len ? 1 : 0;
+}
+
+//! Returns true if the process is a zombie
+static bool darwin_is_zombie(pid_t pid) {
+    struct kinfo_proc kp;
+    return darwin_read_kinfo(pid, kp) > 0 && kp.kp_proc.p_stat == SZOMB;
+}
+#endif
 
 #if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
 //! The start time of a process can be read (see process_tree_read_proc())
@@ -4188,8 +4212,17 @@ QoreHashNode* ProcessPriv::getMemorySummaryInfoDarwin(int pid, ExceptionSink* xs
     // we use proc_taskinfo() to get VSZ and RSS, but only PRIV is interesting for us
     struct proc_taskinfo taskinfo;
 
+    errno = 0;
     int rc = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskinfo, sizeof(taskinfo));
     if (rc <= 0) {
+        // a zombie, which proc_pidinfo() refuses, has no memory, as on Linux (qoretechnologies/qore#8976)
+        if (errno == ESRCH && darwin_is_zombie(pid)) {
+            ReferenceHolder<QoreHashNode> rv(new QoreHashNode(hashdeclMemorySummaryInfo, xsink), xsink);
+            rv->setKeyValue("vsz", (int64)0, xsink);
+            rv->setKeyValue("rss", (int64)0, xsink);
+            rv->setKeyValue("priv", (int64)0, xsink);
+            return rv.release();
+        }
         xsink->raiseException("PROCESS-GETMEMORYINFO-ERROR", "proc_pidinfo() returned %d", rc);
         return nullptr;
     }
@@ -4407,13 +4440,7 @@ static bool hasExited(int pid) {
 
 //! Check if a process is a zombie via sysctl (macOS/Darwin)
 static bool hasExited(int pid) {
-    struct kinfo_proc kp;
-    size_t len = sizeof(kp);
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    if (sysctl(mib, 4, &kp, &len, nullptr, 0) == -1 || len == 0) {
-        return false;
-    }
-    return kp.kp_proc.p_stat == SZOMB;
+    return darwin_is_zombie(pid);
 }
 
 #elif defined(__FreeBSD__) || defined(__DragonFly__)
@@ -4616,9 +4643,15 @@ int64 ProcessPriv::getDescriptorCount(ExceptionSink* xsink, int pid) {
 int64 ProcessPriv::getDescriptorCount(ExceptionSink* xsink, int pid) {
     int count;
     while (true) {
+        errno = 0;
         int bufsize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nullptr, 0);
         if (bufsize <= 0) {
-            xsink->raiseErrnoException("PROCESS-GETDESCRIPTORCOUNT-ERROR", errno, "could not read file descriptor "
+            int err = errno;
+            // a zombie, which proc_pidinfo() refuses, has no descriptors, as on Linux (qoretechnologies/qore#8976)
+            if (err == ESRCH && darwin_is_zombie(pid)) {
+                return 0;
+            }
+            xsink->raiseErrnoException("PROCESS-GETDESCRIPTORCOUNT-ERROR", err, "could not read file descriptor "
                 "count for PID %d", pid);
             return -1;
         }
@@ -4630,9 +4663,15 @@ int64 ProcessPriv::getDescriptorCount(ExceptionSink* xsink, int pid) {
             return -1;
         }
         ON_BLOCK_EXIT(free, buf);
+        errno = 0;
         count = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf, bufsize);
         if (count <= 0) {
-            xsink->raiseErrnoException("PROCESS-GETDESCRIPTORCOUNT-ERROR", errno, "could not read file descriptor "
+            int err = errno;
+            // the process has ended meanwhile
+            if (err == ESRCH && darwin_is_zombie(pid)) {
+                return 0;
+            }
+            xsink->raiseErrnoException("PROCESS-GETDESCRIPTORCOUNT-ERROR", err, "could not read file descriptor "
                 "count for PID %d", pid);
             return -1;
         }
@@ -4939,8 +4978,18 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
 
     for (int i = 0; i < numPids; i++) {
         struct proc_bsdinfo info;
+        errno = 0;
         int size = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info));
-        if (size == sizeof(info) && info.pbi_ppid == pid) {
+        if (size == sizeof(info)) {
+            if (static_cast<pid_t>(info.pbi_ppid) == pid) {
+                rv->push((int64)pids[i], xsink);
+            }
+            continue;
+        }
+        // proc_pidinfo() refuses a zombie and an exiting process with ESRCH; a child that has ended and has not been
+        // reaped is listed, as on Linux (qoretechnologies/qore#8976)
+        struct kinfo_proc kp;
+        if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0 && kp.kp_eproc.e_ppid == pid) {
             rv->push((int64)pids[i], xsink);
         }
     }
@@ -5052,8 +5101,16 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
             continue;
         }
         struct proc_bsdinfo info;
+        errno = 0;
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
+        } else {
+            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, which sysctl() still reports
+            // (qoretechnologies/qore#8976)
+            struct kinfo_proc kp;
+            if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
+                parents[pids[i]] = kp.kp_eproc.e_ppid;
+            }
         }
     }
 #endif
@@ -5760,11 +5817,32 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
     if (check_sandbox_read(path.c_str(), xsink)) {
         return false;
     }
-    FILE* f = fopen(path.c_str(), "r");
-    if (!f) {
-        xsink->raiseErrnoException(err_name.c_str(), errno, "cannot read %s", path.c_str());
+    // the file is opened in the directory of the process, whose owner is the effective user of the process: the
+    // owner of the file is root for a zombie, which has no memory (qoretechnologies/qore#8976), and for a process
+    // that is not dumpable; the directory refers to the process that the file is read from
+    QoreStringMaker dir("/proc/%d", pid);
+    if (check_sandbox_read(dir.c_str(), xsink)) {
         return false;
     }
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd == -1) {
+        xsink->raiseErrnoException(err_name.c_str(), errno, "cannot open %s", dir.c_str());
+        return false;
+    }
+    int fd = ::openat(dfd, "stat", O_RDONLY | O_CLOEXEC);
+    FILE* f = fd == -1 ? nullptr : fdopen(fd, "r");
+    if (!f) {
+        int err = errno;
+        if (fd != -1) {
+            ::close(fd);
+        }
+        ::close(dfd);
+        xsink->raiseErrnoException(err_name.c_str(), err, "cannot read %s", path.c_str());
+        return false;
+    }
+    struct stat st;
+    int stat_rc = fstat(dfd, &st);
+    ::close(dfd);
     // the command name can contain any characters; the line is read whole
     std::string buf;
     char chunk[1024];
@@ -5773,9 +5851,6 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
         buf.append(chunk, n);
     }
     int read_error = ferror(f) ? errno : 0;
-    struct stat st;
-    // the owner of /proc/<pid> is the process's real user
-    int stat_rc = fstat(fileno(f), &st);
     fclose(f);
     if (read_error) {
         xsink->raiseErrnoException(err_name.c_str(), read_error, "cannot read %s", path.c_str());
@@ -5818,11 +5893,36 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
     rec.start = (int64)start;
     return true;
 #elif defined(__APPLE__) && defined(__MACH__)
+    auto state_letter = [](unsigned status) -> char {
+        switch (status) {
+            case SIDL: return 'I';
+            case SRUN: return 'R';
+            case SSLEEP: return 'S';
+            case SSTOP: return 'T';
+            case SZOMB: return 'Z';
+            default: return '?';
+        }
+    };
     struct proc_bsdinfo info;
     errno = 0;
     int rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info));
     if (rc != (int)sizeof(info)) {
-        xsink->raiseErrnoException(err_name.c_str(), errno ? errno : ESRCH, "cannot get information on PID %d", pid);
+        int err = errno ? errno : ESRCH;
+        // proc_pidinfo() refuses a zombie, and a process that is exiting and is not a zombie yet, with ESRCH;
+        // sysctl() reports them, so that a zombie is reported as on Linux (qoretechnologies/qore#8976)
+        struct kinfo_proc kp;
+        if (err == ESRCH && darwin_read_kinfo(pid, kp) > 0) {
+            rec.ppid = (int)kp.kp_eproc.e_ppid;
+            rec.pgid = (int)kp.kp_eproc.e_pgid;
+            // the effective user ID, as pbi_uid
+            rec.uid = (int)kp.kp_eproc.e_ucred.cr_uid;
+            // only the short name (at most MAXCOMLEN bytes) is known
+            rec.name = std::string(kp.kp_proc.p_comm, strnlen(kp.kp_proc.p_comm, sizeof(kp.kp_proc.p_comm)));
+            rec.state = state_letter((unsigned char)kp.kp_proc.p_stat);
+            rec.start = (int64)kp.kp_proc.p_starttime.tv_sec * 1000000 + (int64)kp.kp_proc.p_starttime.tv_usec;
+            return true;
+        }
+        xsink->raiseErrnoException(err_name.c_str(), err, "cannot get information on PID %d", pid);
         return false;
     }
     rec.ppid = (int)info.pbi_ppid;
@@ -5831,14 +5931,7 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
     // pbi_name holds the longer name when the kernel recorded one
     rec.name = info.pbi_name[0] ? std::string(info.pbi_name, strnlen(info.pbi_name, sizeof(info.pbi_name)))
         : std::string(info.pbi_comm, strnlen(info.pbi_comm, sizeof(info.pbi_comm)));
-    switch (info.pbi_status) {
-        case SIDL: rec.state = 'I'; break;
-        case SRUN: rec.state = 'R'; break;
-        case SSLEEP: rec.state = 'S'; break;
-        case SSTOP: rec.state = 'T'; break;
-        case SZOMB: rec.state = 'Z'; break;
-        default: rec.state = '?'; break;
-    }
+    rec.state = state_letter(info.pbi_status);
     rec.start = (int64)info.pbi_start_tvsec * 1000000 + (int64)info.pbi_start_tvusec;
     return true;
 #else

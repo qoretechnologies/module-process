@@ -115,7 +115,6 @@ class VerifiedSignalTest inherits QUnit::Test {
         return NOTHING;
     }
 
-    #! the state of a process (its first letter: "Z" for a zombie), or NOTHING if it cannot be read
     #! True if the command is found in PATH; Process::searchPath() raises PROCESS-SEARCH-PATH-ERROR when it is not
     static bool haveCommand(string cmd) {
         try {
@@ -125,16 +124,9 @@ class VerifiedSignalTest inherits QUnit::Test {
         }
     }
 
+    #! the state of a process ("Z" for a zombie, on every platform: qoretechnologies/qore#8976), or NOTHING if it
+    #! cannot be read
     static *string state(int pid) {
-        if (PlatformOS == "Darwin") {
-            # Process::getInfo() cannot read a zombie on macOS (proc_pidinfo() refuses it); ps reports it
-            try {
-                string stat = trim(backquote("ps -o stat= -p " + pid));
-                return stat ? stat[0] : NOTHING;
-            } catch (hash<ExceptionInfo> ex) {
-                return NOTHING;
-            }
-        }
         try {
             return Process::getInfo(pid).state;
         } catch (hash<ExceptionInfo> ex) {

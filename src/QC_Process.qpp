@@ -263,9 +263,9 @@ hashdecl Qore::Process::ProcessInfo {
     int ppid;
     //! the process group ID
     int pgid;
-    //! the real user ID of the process, if known
+    //! the effective user ID of the process, if known
     *int uid;
-    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32)
+    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie or a process that is exiting)
     string name;
     //! the state: \c R running, \c S sleeping, \c T stopped, \c Z zombie, \c I being created (macOS); on Linux also \c D (uninterruptible wait) and the other letters of <tt>/proc/<pid>/stat</tt>; \c ? if unknown
     string state;
@@ -1623,6 +1623,7 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo() {
       \c PROCESS-GETMEMORYINFO-UNSUPPORTED-ERROR exception is thrown
     - on MacOS the memory of another process cannot be read unless the calling process has root privileges or the
       process has the \c "com.apple.system-task-ports" entitlement
+    - a zombie has no memory: every value is 0
 
     @see HAVE_PROCESS_GETMEMORYINFO
 */
@@ -1724,7 +1725,7 @@ static list<float> Process::getLoadAvg() [flags=RET_VALUE_ONLY] {
 
 //! Returns the number of file descriptors open for the given PID
 /** @param pid the PID of the process
-    @return the number of file descriptors open for the given PID
+    @return the number of file descriptors open for the given PID; 0 for a zombie
 
     @throw PROCESS-GETDESCRIPTORCOUNT-ERROR an error occurred getting the descriptor count (PID does not exist or no
     permission to read the process's file descriptor table)
@@ -1907,7 +1908,7 @@ printf("My child processes: %y\n", children);
 
     @param pid the PID to get children for
 
-    @return a list of child PIDs
+    @return a list of child PIDs, including children that have ended and whose end has not been collected (zombies)
 
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
@@ -2152,7 +2153,12 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
 
-    @note implemented on Linux (<tt>/proc</tt>) and macOS (<tt>proc_pidinfo()</tt>)
+    @note
+    - implemented on Linux (<tt>/proc</tt>) and macOS (<tt>proc_pidinfo()</tt>, and <tt>sysctl()</tt> for a process
+      that has ended or is exiting)
+    - a zombie (a process that has ended and whose parent has not collected its end yet) is reported with the state
+      \c Z and the parent, group, user and start time that it had; on macOS its name is its short name (at most 16
+      bytes), as the kernel keeps no other for it
 
     @see HAVE_PROCESS_GETINFO
 
@@ -2213,7 +2219,8 @@ bool codex = Process::getName(pid) == "codex";
 
     @param pid the PID of the process
 
-    @return the process name: on Linux the \c comm field (at most 15 bytes), on macOS the process name (up to 32 bytes)
+    @return the process name: on Linux the \c comm field (at most 15 bytes), on macOS the process name (up to 32 bytes;
+    at most 16 for a zombie or a process that is exiting)
 
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
