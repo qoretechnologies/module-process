@@ -1899,8 +1899,10 @@ static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     killed as well, so that a descendant whose parent has ended is not left running.  A descendant whose parent
     ends after the descendant has been stopped, and which the system gives to a process outside the tree, is no
     longer a descendant: it is continued (\c SIGCONT) instead of killed, so that no process is left stopped; one that
-    is given to the process or to another descendant (a subreaper on Linux) is killed.  The method returns when the
-    descendants that were killed have ended.  On Linux, a descendant is signaled through a process descriptor
+    is given to the process or to another descendant (a subreaper on Linux) is killed.  A descendant that the current
+    process may not signal (ex: the child of \c sudo, which runs as \c root, or another process of another user) is
+    neither stopped nor killed, and it is not waited for; its own descendants are still ended where they may be
+    signaled.  The method returns when the descendants that were killed have ended.  On Linux, a descendant is signaled through a process descriptor
     (\c pidfd_open()), so that a PID that is reused by an unrelated process is never signaled, and its end is waited
     for through it; a descendant for which no descriptor can be opened (ex: no descriptor is free, a seccomp filter
     refuses \c pidfd_open(), or the kernel is older than Linux 5.3) is signaled by its PID, which is checked against

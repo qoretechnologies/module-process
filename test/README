@@ -122,3 +122,14 @@ The test interposer (kill-esrch-fixture.c, preloaded) makes the first kill() wit
 process fail with ESRCH; kill-esrch.qtest makes its child without a process descriptor, so that it is signaled by its
 PID on Linux too, and holds the end of the child with QORE_PROCESS_TEST_REAP_LATCH.  Without the fixture (in CI),
 kill-esrch.qtest accepts Sent too.
+
+On Linux and macOS, check that Process::terminateTree() does not wait for a descendant that it may not signal (as the
+root child of sudo may not be by a normal user; qoretechnologies/qore#8983), in every execution mode:
+
+    python3 -B -W error test/run-tree-eperm.py --module build/process-api-$(qore --latest-module-api).qmod
+    python3 -B -W error test/run-tree-eperm.py --module build-debug/process-api-$(qore --latest-module-api).qmod --valgrind
+
+The test interposer (tree-eperm-fixture.c, preloaded) makes every kill() of a descendant D, and on Linux every
+pidfd_send_signal() through a process descriptor of D, fail with EPERM in the test process: terminateTree() returns,
+the descendants of D are killed and D is left running.  tree-eperm.qtest runs the runner itself (it needs python3 and
+cc, and skips without them), so CI runs it.
