@@ -1881,6 +1881,7 @@ printf("My child processes: %y\n", children);
     @param pid the PID to get children for
 
     @return a list of child PIDs, including children that have ended and whose end has not been collected (zombies)
+    and children of other users
 
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform

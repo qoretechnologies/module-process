@@ -52,6 +52,10 @@ class OtherUserInfoTest inherits QUnit::Test {
         if (owner == getuid()) {
             t.testSkip("PID 1 belongs to the user of the test");
         }
+        # /proc mounted with hidepid shows the directory of a process of another user but not its files
+        if (Qore::PlatformOS == "Linux" && !is_readable("/proc/1/stat")) {
+            t.testSkip("/proc/1/stat cannot be read (hidepid)");
+        }
     }
 
     otherUserTest() {
@@ -71,8 +75,8 @@ class OtherUserInfoTest inherits QUnit::Test {
         assertTrue(Process::checkPid(1), "checkPid()");
     }
 
-    #! lists the processes without the module: PID -> parent PID and effective user, from /proc on Linux and from ps
-    #! on macOS
+    #! lists the processes without the module: PID -> parent PID, effective user and number of threads (1 on macOS),
+    #! from /proc on Linux and from ps on macOS
     static hash<string, list<int>> listProcesses() {
         hash<string, list<int>> rv = {};
         if (Qore::PlatformOS == "Linux") {
@@ -81,11 +85,11 @@ class OtherUserInfoTest inherits QUnit::Test {
             foreach string pid in (d.list("^[0-9]+$")) {
                 try {
                     string stat = ReadOnlyFile::readTextFile(sprintf("/proc/%s/stat", pid));
-                    # "pid (comm) state ppid ...": comm may contain ')' and spaces
-                    *string ppid = (stat =~ x/\)\s+\S+\s+([0-9]+)\s[^)]*$/)[0];
+                    # "pid (comm) state ppid ...": comm may contain ')' and spaces; the number of threads is field 20
+                    list<string> f = stat.substr(stat.rfind(")") + 2).split(" ");
                     *int uid = OtherUserInfoTest::ownerOf(pid.toInt());
-                    if (exists ppid && exists uid) {
-                        rv{pid} = (ppid.toInt(), uid);
+                    if (f.size() > 17 && exists uid) {
+                        rv{pid} = (f[1].toInt(), uid, f[17].toInt());
                     }
                 } catch (hash<ExceptionInfo> ex) {
                     # a process that has ended meanwhile
@@ -96,7 +100,7 @@ class OtherUserInfoTest inherits QUnit::Test {
         foreach string line in (backquote("ps -axo pid=,ppid=,uid= 2>/dev/null").split("\n")) {
             *list<*string> f = line =~ x/^\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*$/;
             if (f) {
-                rv{f[0]} = (f[1].toInt(), f[2].toInt());
+                rv{f[0]} = (f[1].toInt(), f[2].toInt(), 1);
             }
         }
         return rv;
@@ -104,11 +108,14 @@ class OtherUserInfoTest inherits QUnit::Test {
 
     #! returns the children of other users than the one of the test, by their parent (not PID 1, whose children
     #! Process::getChildPids() does not read)
+    /** Only the children of parents with one thread are returned: on Linux, Process::getChildPids() reads the children
+        of the main thread only (qoretechnologies/qore#8985).
+    */
     static hash<string, list<int>> otherUserChildren(hash<string, list<int>> procs) {
         hash<string, list<int>> rv = {};
         foreach hash<auto> i in (procs.pairIterator()) {
             int ppid = i.value[0];
-            if (ppid > 1 && i.value[1] != getuid() && procs{ppid}) {
+            if (ppid > 1 && i.value[1] != getuid() && procs{ppid} && procs{ppid}[2] == 1) {
                 rv{ppid} += (i.key.toInt(),);
             }
         }
