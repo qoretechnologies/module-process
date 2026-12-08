@@ -4990,6 +4990,27 @@ static bool process_tree_signal(const process_tree_member& m, int sig) {
     return false;
 }
 
+//! Returns true if a member that may not be signaled, and so runs, is still the process that was found
+/** Such a member can end and be reaped, and its PID be reused, while the tree is collected (ex: under a parent that
+    may not be signaled either, or that ignores SIGCHLD); a process that was found under its PID is its child only if
+    it is still the member after the child has been read (qoretechnologies/qore#8983).  On Linux, the process
+    descriptor of the member is readable once it has ended; without one, the start time is read again.
+*/
+static bool process_tree_same(const process_tree_member& m) {
+#if defined(__linux__)
+    if (m.fd != -1) {
+        struct pollfd pfd = {m.fd, POLLIN, 0};
+        int rc;
+        while ((rc = ::poll(&pfd, 1, 0)) < 0 && errno == EINTR) {
+        }
+        return !rc;
+    }
+#endif
+    pid_t ppid;
+    process_tree_start start;
+    return process_tree_read_proc(m.pid, ppid, start) == PTR_FOUND && start == m.start;
+}
+
 //! Ends a stopped member of the tree (not the first; qoretechnologies/qore#7987)
 /** The member is killed if its parent is a member of the tree: the parent it was found under, or another member that
     adopted it when that parent ended (a subreaper on Linux, ex: the process itself).  If its parent has changed to a
@@ -5089,11 +5110,12 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             }
 #endif
             // the process (and the descriptor) is the one found only if it still has the parent it was found under:
-            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile (except under
-            // a parent that may not be signaled, which runs: then the start time read here is the one of the process
-            // that has the PID, which is a child of that parent, and the descriptor refers to that process on Linux)
+            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile; a parent
+            // that may not be signaled runs, and the process is its child only if the parent is still the member
+            // after the process has been read (see process_tree_same())
             pid_t ppid;
-            if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid) {
+            if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid
+                || (tree[i].refused && !process_tree_same(tree[i]))) {
                 if (m.fd != -1) {
                     ::close(m.fd);
                 }
@@ -5251,6 +5273,10 @@ public:
         ::fcntl(kq, F_SETFD, FD_CLOEXEC);
         for (size_t i = 1; i < tree.size(); ++i) {
             const process_tree_member& m = tree[i];
+            // a member that may not be signaled is not waited for (see process_tree_end())
+            if (m.refused) {
+                continue;
+            }
             struct kevent kev;
             EV_SET(&kev, m.pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
             int rc;
@@ -5485,7 +5511,10 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     ON_BLOCK_EXIT([this, pid, &tree, &stopped, &resume] () {
         if (resume) {
             for (size_t i = 1; i < tree.size(); ++i) {
-                process_tree_signal(tree[i], SIGCONT);
+                // a member that may not be signaled was not stopped, and its PID may have been reused
+                if (!tree[i].refused) {
+                    process_tree_signal(tree[i], SIGCONT);
+                }
             }
             if (stopped) {
                 signalChild(pid, SIGCONT);
