@@ -106,6 +106,15 @@ class VerifiedSignalTest inherits QUnit::Test {
     }
 
     #! the state of a process (its first letter: "Z" for a zombie), or NOTHING if it cannot be read
+    #! True if the command is found in PATH; Process::searchPath() raises PROCESS-SEARCH-PATH-ERROR when it is not
+    static bool haveCommand(string cmd) {
+        try {
+            return exists Process::searchPath(cmd);
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
     static *string state(int pid) {
         if (PlatformOS == "Darwin") {
             # Process::getInfo() cannot read a zombie on macOS (proc_pidinfo() refuses it); ps reports it
@@ -478,7 +487,7 @@ class VerifiedSignalTest inherits QUnit::Test {
     #! ended: until its parent reaps it, it is signaled through its process descriptor, or Unverifiable without one,
     #! and never Ended; once its end has been seen, it is not checked by its PID any more
     attachedTerminateTest() {
-        if (!Process::searchPath("python3")) {
+        if (!haveCommand("python3")) {
             testSkip("python3 is not available");
         }
         foreach hash<auto> mode in (Modes.pairIterator()) {
@@ -646,10 +655,10 @@ class VerifiedSignalTest inherits QUnit::Test {
         if (!is_readable("/dev/fuse") || !is_writable("/dev/fuse")) {
             testSkip("/dev/fuse cannot be opened");
         }
-        if (!Process::searchPath("fusermount3") && !Process::searchPath("fusermount")) {
+        if (!haveCommand("fusermount3") && !haveCommand("fusermount")) {
             testSkip("fusermount3 and fusermount are not available");
         }
-        if (!Process::searchPath("python3")) {
+        if (!haveCommand("python3")) {
             testSkip("python3 is not available");
         }
         TmpDir td("verified-signal-fuse-");
