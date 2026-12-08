@@ -4700,7 +4700,7 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
         errno = 0;
         int size = proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info));
         if (size == sizeof(info)) {
-            if (info.pbi_ppid == pid) {
+            if (static_cast<pid_t>(info.pbi_ppid) == pid) {
                 rv->push((int64)pids[i], xsink);
             }
             continue;
@@ -4832,8 +4832,15 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
             continue;
         }
         struct proc_bsdinfo info;
+        errno = 0;
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
+        } else {
+            // proc_pidinfo() fails with ESRCH for a zombie, which sysctl() still reports (qore#8976)
+            struct kinfo_proc kp;
+            if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
+                parents[pids[i]] = kp.kp_eproc.e_ppid;
+            }
         }
     }
 #endif
@@ -5546,9 +5553,12 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
     // owner of the file is root for a zombie, which has no memory (qoretechnologies/qore#8976), and for a process
     // that is not dumpable; the directory refers to the process that the file is read from
     QoreStringMaker dir("/proc/%d", pid);
+    if (check_sandbox_read(dir.c_str(), xsink)) {
+        return false;
+    }
     int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd == -1) {
-        xsink->raiseErrnoException(err_name.c_str(), errno, "cannot read %s", path.c_str());
+        xsink->raiseErrnoException(err_name.c_str(), errno, "cannot open %s", dir.c_str());
         return false;
     }
     int fd = ::openat(dfd, "stat", O_RDONLY | O_CLOEXEC);

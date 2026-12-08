@@ -263,7 +263,7 @@ hashdecl Qore::Process::ProcessInfo {
     int ppid;
     //! the process group ID
     int pgid;
-    //! the effective user ID of the process (on Linux the owner of <tt>/proc/<pid></tt>), if known
+    //! the effective user ID of the process, if known
     *int uid;
     //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie or a process that is exiting)
     string name;
