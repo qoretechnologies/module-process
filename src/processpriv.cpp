@@ -30,6 +30,7 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <sched.h>
 #include <poll.h>
 #if defined(__APPLE__) && defined(__MACH__)
@@ -574,6 +575,43 @@ static bool darwin_is_zombie(pid_t pid) {
 }
 #endif
 
+#if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
+//! The start time of a process can be read (see process_tree_read_proc())
+#define HAVE_PROCESS_START_TIME 1
+
+//! The start time of a process, which tells it from a process that has reused its PID
+/** On Linux, the resolution is one clock tick (\c sysconf(_SC_CLK_TCK), typically 10 ms): a process that reuses the
+    PID of a process that started in the same tick cannot be told from it.  On macOS, it is one microsecond.
+*/
+struct process_tree_start {
+    //! on Linux, the start time in clock ticks after the boot (/proc/<pid>/stat); on macOS, the seconds
+    uint64_t sec;
+    //! on macOS, the microseconds; 0 on Linux
+    uint64_t usec;
+
+    bool operator==(const process_tree_start& other) const {
+        return sec == other.sec && usec == other.usec;
+    }
+};
+
+//! The result of process_tree_read_proc()
+enum process_tree_read {
+    //! the process has been read
+    PTR_FOUND,
+    //! no process has the PID
+    PTR_GONE,
+    //! the process cannot be read (ex: no descriptor is free)
+    PTR_ERROR,
+};
+
+//! Reads the parent and the start time of a process, and its state if @p state is not null; defined below
+/** For a zombie, the start time is that of the process when it ran (Linux: /proc/<pid>/stat stays readable until it
+    is reaped; macOS: sysctl(KERN_PROC_PID) also finds zombies and exiting processes).  On PTR_ERROR, \c errno is set.
+*/
+static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start,
+        char* state = nullptr, long long* threads = nullptr);
+#endif
+
 //! Test setting: if set when an object is made, it opens no process descriptor
 #define TEST_NO_PIDFD_ENV "QORE_PROCESS_TEST_NO_PIDFD"
 //! Test setting: if set when an object is made, pidfd_send_signal() fails with EPERM for it, as under a seccomp
@@ -955,7 +993,11 @@ void ProcessPriv::releaseProcess() {
     bool is_reaped;
     try {
         std::lock_guard<std::mutex> lock(mtx_process_status);
-        is_reaped = reaped;
+        // a child started by this object that has been reaped elsewhere is found here (see checkChildPidLocked()); if
+        // it cannot be checked (-1), the object is detached too: deleting it may signal the PID, and no PID is
+        // signaled that is not known to be the child's (an unreaped child is then left to the process's own reaping)
+        is_reaped = reaped || (!from_pid && !detached_pid && child_pid > 0
+            && checkChildPidLocked(child_pid) != 1);
     } catch (const std::exception&) {
         // called from the destructor: the process is taken for reaped, so that no PID is signaled
         is_reaped = true;
@@ -1617,7 +1659,10 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     // under the lock before the end was collected reaches the child (qoretechnologies/qore#8835)
     child_pid = m_process->id();
     openSignalFd(child_pid);
-    verified_signals = true;
+    // the start time tells the child from a process that reuses its PID once it has been reaped elsewhere; without it
+    // and without a process descriptor, no signal is verified
+    readChildStart(child_pid);
+    verified_signals = signal_fd != -1 || child_start_known;
 
     startEndWatch();
 
@@ -2264,6 +2309,12 @@ bool ProcessPriv::holdReapLatch() {
     // the latch is used once
     std::string path;
     path.swap(test_reap_latch);
+    // a test setting: only a FIFO is waited for, which the test opens and closes for writing; any other path (ex: a
+    // device that never reaches its end, such as /dev/zero) is ignored
+    struct stat st;
+    if (::stat(path.c_str(), &st) || !S_ISFIFO(st.st_mode)) {
+        return true;
+    }
     int fd;
     // the open returns when the test opens the FIFO for writing
     while ((fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC)) == -1 && errno == EINTR) {
@@ -2343,6 +2394,114 @@ void ProcessPriv::reportEndLocked() {
     }
 }
 
+void ProcessPriv::readChildStart(int pid) {
+#ifdef HAVE_PROCESS_START_TIME
+#ifdef __linux__
+    // /proc must show the processes of the PID namespace of this process, or the start time read would be that of
+    // another process (ex: in a PID namespace made without a /proc of its own, as with unshare -p without
+    // --mount-proc): the PID that /proc/self names is the PID of this process then
+    char self[32];
+    ssize_t n = ::readlink("/proc/self", self, sizeof self - 1);
+    if (n <= 0) {
+        return;
+    }
+    self[n] = '\0';
+    if (strtol(self, nullptr, 10) != static_cast<long>(getpid())) {
+        return;
+    }
+#endif
+    pid_t ppid;
+    process_tree_start start;
+    // the child cannot have been reaped by this object yet; a reap elsewhere this early, and the reuse of its PID by
+    // another child of this process before this read, cannot be told (as with a process descriptor opened now)
+    if (process_tree_read_proc(static_cast<pid_t>(pid), ppid, start) == PTR_FOUND && ppid == getpid()) {
+        child_start_sec = start.sec;
+        child_start_usec = start.usec;
+        child_start_known = true;
+    }
+#else
+    (void)pid;
+#endif
+}
+
+int ProcessPriv::checkChildPidLocked(int pid) {
+    assert(!from_pid);
+    if (reaped) {
+        return 0;
+    }
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+    if (signal_fd != -1) {
+        // the descriptor refers to the child itself: a signal 0 through it fails with ESRCH once it has been reaped
+        if (!pidfdSendSignal(signal_fd, 0)) {
+            return 1;
+        }
+        if (errno == ESRCH) {
+            // the descriptor tells it: verified signals report PSR_ENDED from now on
+            setReaped();
+            return 0;
+        }
+        // ENOSYS (ex: valgrind) or EPERM (a seccomp filter): the start time is checked
+    }
+#endif
+    if (!child_start_known) {
+        // the PID cannot be checked; verified signals are not sent (verified_signals is false without a process
+        // descriptor)
+        return 1;
+    }
+#ifdef HAVE_PROCESS_START_TIME
+    // the PID is checked first to be a child of this process, and then its start time is read: a process that has
+    // reused the PID between both is found with a later start time.  A zombie keeps its start time until it is
+    // reaped (on macOS, sysctl() also finds a child that is exiting).  macOS has a microsecond resolution; on Linux,
+    // the start time is in clock ticks, so a process that reuses the PID in the tick in which the child started is
+    // not found (see checkChildPidLocked() in processpriv.h).
+    // This check suffices on macOS as well: a kqueue watch of the end of the child kept for the life of the object
+    // would only tell that the child has ended; the reuse of its PID, the only case in which the PID would be
+    // signaled or waited for wrongly, is found here through the start time of the process that took it, which no
+    // process can share with the child, since it started after the child had ended
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    while (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == ECHILD) {
+            // reaped elsewhere (ex: with the static Process::terminate(int)), and its PID is not used by another child
+            setReapedElsewhere();
+            return 0;
+        }
+        return -1;
+    }
+    pid_t ppid;
+    process_tree_start start;
+    switch (process_tree_read_proc(static_cast<pid_t>(pid), ppid, start)) {
+        case PTR_FOUND:
+            if (start == process_tree_start{child_start_sec, child_start_usec}) {
+                return 1;
+            }
+            // the PID has been reused by another child of this process after the child was reaped elsewhere
+            setReapedElsewhere();
+            return 0;
+        case PTR_GONE:
+            // a child of this process a moment ago and gone now: it was reaped elsewhere since (a zombie is found);
+            // a process that /proc hides (ex: mounted with hidepid=invisible, for a child that runs a set-user-ID
+            // program) still exists, and cannot be checked
+            if (::kill(pid, 0) && errno == ESRCH) {
+                setReapedElsewhere();
+                return 0;
+            }
+            errno = EACCES;
+            return -1;
+        default:
+            // the start time cannot be read (errno is set): the PID is not signaled (see the header for its
+            // collection)
+            return -1;
+    }
+#else
+    (void)pid;
+    return 1;
+#endif
+}
+
 void ProcessPriv::setReapedElsewhere() {
     // a child started by this object can no longer be told apart from a later process with its PID
     if (!from_pid) {
@@ -2356,6 +2515,13 @@ int ProcessPriv::reapLocked(int pid) {
         return 1;
     }
     assert(pid > 0);
+    // a child started by this object that has been reaped elsewhere is not waited for by its PID, which another child
+    // of this process may have taken: its end status would be collected here.  If the PID cannot be checked (its
+    // start time cannot be read), the child is collected by its PID all the same: it may be the child, whose end
+    // would otherwise never be collected (no signal is sent to it then)
+    if (!from_pid && !checkChildPidLocked(pid)) {
+        return 1;
+    }
     int status = 0;
     int rc;
     while ((rc = ::waitpid(pid, &status, WNOHANG)) == -1 && errno == EINTR) {
@@ -2380,6 +2546,76 @@ int ProcessPriv::reapLocked(int pid) {
 }
 
 bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
+    if (!from_pid) {
+        // a child started by this object is not waited for by its PID, which another child of this process may take
+        // once the child has been reaped elsewhere: a wait for it could then last until the end of that other child,
+        // and collect its end status (qoretechnologies/qore#8835).  Its process descriptor is polled, or, without
+        // one, the child is checked at intervals, each time with its start time (see checkChildPidLocked())
+        std::chrono::microseconds interval(1000);
+        bool polled = false;
+        while (true) {
+            int fd = -1;
+            int err = 0;
+            {
+                std::lock_guard<std::mutex> lock(mtx_process_status);
+                int rc = reapLocked(pid);
+                if (rc > 0) {
+                    return true;
+                }
+                if (rc < 0) {
+                    err = errno;
+                }
+#if defined(__linux__) && defined(SYS_pidfd_open)
+                // a descriptor that has been reported readable for a child not collectable yet is not polled again,
+                // which would return at once
+                else if (signal_fd != -1 && !polled) {
+                    // a copy, as the descriptor is closed under the lock when the child is reaped
+                    fd = ::fcntl(signal_fd, F_DUPFD_CLOEXEC, 0);
+                }
+#endif
+            }
+            // the exception is raised without the lock
+            if (err) {
+                xsink->raiseErrnoException("PROCESS-WAIT-ERROR", err, "cannot wait for the process with PID %d", pid);
+                return false;
+            }
+            if (fd != -1) {
+                // the descriptor becomes readable when the child ends
+                struct pollfd pfd = {fd, POLLIN, 0};
+#ifdef _QORE_HAS_CANCELLABLE_POLL
+                int prc = qore_cancellable_poll(&pfd, 1, -1, xsink, "Process::wait");
+                int perr = errno;
+                ::close(fd);
+                if (prc == QORE_POLL_CANCELLED) {
+                    return false;
+                }
+#else
+                int prc;
+                while ((prc = ::poll(&pfd, 1, -1)) == -1 && errno == EINTR) {
+                }
+                int perr = errno;
+                ::close(fd);
+#endif
+                if (prc < 0) {
+                    xsink->raiseErrnoException("PROCESS-WAIT-ERROR", perr, "cannot wait for the process with PID %d",
+                        pid);
+                    return false;
+                }
+                polled = true;
+                continue;
+            }
+            if (qore_check_cancel(xsink, "Process::wait")) {
+                return false;
+            }
+            usleep(interval.count());
+            if (interval.count() < WAIT_END_POLL_US) {
+                interval *= 2;
+                if (interval.count() > WAIT_END_POLL_US) {
+                    interval = std::chrono::microseconds(WAIT_END_POLL_US);
+                }
+            }
+        }
+    }
     while (true) {
         // a child collected by another thread is not waited for by its PID, which may have been taken by a new child
         // of this process since; a collection between this check and the wait below is found after the wait, which
@@ -2548,6 +2784,13 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     // a process that has been reaped, or a process attached by its PID whose end has been seen after terminate()
     // killed it, is not checked by its PID, which may have been reused
     if (exit_code != -1 || reaped || killed_ended) {
+        return false;
+    }
+
+    // a child started by this object that has been reaped elsewhere is neither checked nor collected by its PID, which
+    // another child of this process may have taken; if the PID cannot be checked, it is checked as before (see
+    // reapLocked())
+    if (!from_pid && !checkChildPidLocked(detached_pid ? detached_pid : child_pid)) {
         return false;
     }
 
@@ -2915,6 +3158,17 @@ void ProcessPriv::openEndFd(int pid) {
 }
 
 bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
+    // a process whose end has been collected, or found collected elsewhere, is not waited for: its PID may have been
+    // reused
+    try {
+        std::lock_guard<std::mutex> lock(mtx_process_status);
+        if (reaped) {
+            return true;
+        }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-WAIT-ERROR", "%s", ex.what());
+        return false;
+    }
 #ifdef _QORE_HAS_CANCELLABLE_POLL
     if (end_fd == -1) {
         return pollForEnd(ms, xsink);
@@ -3024,7 +3278,23 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
     // the background handler does not report the end of a detached process; one attached by its PID has the
     // descriptor already
     if (end_fd == -1) {
-        openEndFd(detached_pid);
+        if (from_pid) {
+            openEndFd(detached_pid);
+        } else {
+            // a child started by this object: a descriptor opened now by its PID could refer to another child of
+            // this process that has taken the PID, if the child has been reaped elsewhere, so the one opened when the
+            // child was started is copied (without one, the end is polled with running(), which checks the PID)
+#if defined(__linux__) && defined(SYS_pidfd_open) && defined(_QORE_HAS_CANCELLABLE_POLL)
+            try {
+                std::lock_guard<std::mutex> lock(mtx_process_status);
+                if (signal_fd != -1) {
+                    end_fd = ::fcntl(signal_fd, F_DUPFD_CLOEXEC, 0);
+                }
+            } catch (const std::exception&) {
+                // the end is polled
+            }
+#endif
+        }
     }
     return true;
 }
@@ -3091,8 +3361,14 @@ int ProcessPriv::signalLocked(int pid, int sig, bool* via_fd) {
     }
 #endif
     // the process is a child that has not been reaped (the object collects its end only under the lock, which is
-    // held), so its PID cannot have been reused, unless it was reaped elsewhere and the object has not found it yet,
-    // or it was attached by its PID and is not a child
+    // held), so its PID cannot have been reused, unless it was reaped elsewhere, which is checked here for a child
+    // started by this object (see checkChildPidLocked()), or it was attached by its PID and is not a child
+    if (!from_pid) {
+        int crc = checkChildPidLocked(pid);
+        if (crc <= 0) {
+            return crc ? -1 : 1;
+        }
+    }
     return ::kill(pid, sig) == -1 ? -1 : 0;
 }
 
@@ -3206,7 +3482,11 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
         }
         bool via_fd;
         int rc = signalLocked(pid, SIGKILL, &via_fd);
-        assert(rc <= 0);
+        if (rc > 0) {
+            // a child started by this object has been found reaped elsewhere (see checkChildPidLocked()): it has
+            // ended, and it is not signaled
+            return true;
+        }
         if (rc < 0) {
             err = errno;
         }
@@ -3348,22 +3628,23 @@ int ProcessPriv::signalVerifiedLocked(int pid, int sig, int& err) {
         verified_signals = false;
         return PSR_UNVERIFIABLE;
     }
-    // a child started by this object (detached or not): the object collects its end only under the lock, which is
-    // held, so its PID is still its own (as a zombie, it keeps it), unless the child has been reaped elsewhere, which
-    // is found here (ECHILD), before the signal
-    siginfo_t info;
-    memset(&info, 0, sizeof info);
-    while (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == -1) {
-        if (errno == EINTR) {
-            continue;
-        }
+    // a child started by this object (detached or not) signaled by its PID: without its start time, a child reaped
+    // elsewhere cannot be told from a process that has reused its PID
+    if (!child_start_known) {
+        verified_signals = false;
+        return PSR_UNVERIFIABLE;
+    }
+    // the object collects its end only under the lock, which is held, so its PID is still its own (as a zombie, it
+    // keeps it), unless the child has been reaped elsewhere, which is found here before the signal: the PID is no
+    // longer a child of this process (ECHILD), or it belongs to another child of this process, which started later
+    // (see checkChildPidLocked() for the limits of the check)
+    int crc = checkChildPidLocked(pid);
+    if (crc < 0) {
         err = errno;
-        if (err == ECHILD) {
-            err = 0;
-            setReapedElsewhere();
-            return PSR_UNVERIFIABLE;
-        }
         return PSR_ERROR;
+    }
+    if (!crc) {
+        return verified_signals ? PSR_ENDED : PSR_UNVERIFIABLE;
     }
     if (!::kill(pid, sig)) {
         return PSR_SENT;
@@ -4724,18 +5005,6 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
 #if defined(__linux__) || (defined(__APPLE__) && defined(__MACH__))
 #define HAVE_PROCESS_TREE_SCAN 1
 
-//! The start time of a process, which tells it from a process that has reused its PID
-struct process_tree_start {
-    //! on Linux, the start time in clock ticks after the boot (/proc/<pid>/stat); on macOS, the seconds
-    uint64_t sec;
-    //! on macOS, the microseconds; 0 on Linux
-    uint64_t usec;
-
-    bool operator==(const process_tree_start& other) const {
-        return sec == other.sec && usec == other.usec;
-    }
-};
-
 //! A process of the tree that terminateTree() ends, with the parent it was found under
 struct process_tree_member {
     pid_t pid;
@@ -4848,16 +5117,6 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
     return 0;
 }
 
-//! The result of process_tree_read_proc()
-enum process_tree_read {
-    //! the process has been read
-    PTR_FOUND,
-    //! no process has the PID
-    PTR_GONE,
-    //! the process cannot be read (ex: no descriptor is free)
-    PTR_ERROR,
-};
-
 //! Reads the parent and the start time of a process, and its state if @p state is not null
 /** @param state if not null, set to the state of the process: on Linux, the letter of /proc/<pid>/stat (\c Z for a
     zombie, \c X for a process being reaped); on macOS, \c Z for a zombie, else \c R
@@ -4865,7 +5124,7 @@ enum process_tree_read {
     a zombie main thread stays counted until the other threads have exited); 1 on macOS
 */
 static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_tree_start& start,
-        char* state = nullptr, long long* threads = nullptr) {
+        char* state, long long* threads) {
 #ifdef __linux__
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", static_cast<int>(pid));
@@ -4879,13 +5138,18 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
     ::close(fd);
     if (n <= 0) {
         // the file of a process that has been reaped since it was opened reads as empty or fails with ESRCH
-        return !n || err == ESRCH ? PTR_GONE : PTR_ERROR;
+        if (!n || err == ESRCH) {
+            return PTR_GONE;
+        }
+        errno = err;
+        return PTR_ERROR;
     }
     buf[n] = '\0';
     // the command name can contain any character; the fields after it follow the last ')': the state (field 3), the
     // parent (field 4), ... the start time (field 22)
     const char* p = strrchr(buf, ')');
     if (!p) {
+        errno = EINVAL;
         return PTR_ERROR;
     }
     ++p;
@@ -4895,6 +5159,7 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
             ++p;
         }
         if (!*p) {
+            errno = EINVAL;
             return PTR_ERROR;
         }
         if (!i) {
@@ -4912,6 +5177,7 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
         char* endptr;
         fields[i] = strtoll(p, &endptr, 10);
         if (endptr == p) {
+            errno = EINVAL;
             return PTR_ERROR;
         }
         p = endptr;
@@ -5497,11 +5763,12 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // the process started here is its own process group leader (see the on_exec_setup handler); the members of the
     // group that are no longer descendants (ex: a process whose parent ended) are killed with it
     // while the process has not been reaped, its PID, which is the ID of the group, is not reused: the object
-    // collects its end only under the lock, which is held here
+    // collects its end only under the lock, which is held here, and a child reaped elsewhere is found here (see
+    // checkChildPidLocked())
     if (!from_pid) {
         try {
             std::lock_guard<std::mutex> lock(mtx_process_status);
-            if (!reaped && getpgid(pid) == pid && pid != getpgrp()) {
+            if (!reaped && checkChildPidLocked(pid) > 0 && getpgid(pid) == pid && pid != getpgrp()) {
                 ::kill(-pid, SIGKILL);
             }
         } catch (const std::exception& ex) {
