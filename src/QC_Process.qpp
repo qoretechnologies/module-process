@@ -741,7 +741,11 @@ if (*int sig = p.termSignal()) {
     - a child of the current process attached by its PID: the number of \c SIGKILL once its end has been seen,
       unless the child had already exited, when its exit status is returned
     - a process attached by its PID that is not a child of the current process: the number of \c SIGKILL, the
-      signal that this call sent, although its real end status is not known; if the object has been detached, -1
+      signal that this call sent, although its real end status is not known; if the object has been detached, -1.
+      The process is not taken to have ended by this: @ref Qore::Process::Process::running() "running()" and
+      @ref Qore::Process::Process::wait() "wait()" still check it, and
+      @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" returns
+      @ref Qore::Process::ProcessSignalResult::Ended "Ended" for it only once its parent has reaped it
     - a process whose end had already been collected, or whose end status was collected elsewhere (ex: by the static
       <tt>Process::terminate(int pid)</tt>): unchanged, as terminate() sends no signal then
 
@@ -1075,7 +1079,8 @@ bool Process::sendSignal(int signal) [flags=NAMED_ARGS] {
       through the process descriptor opened when the process was attached, which can only reach that process; once
       the process has been reaped (by its parent), @ref Qore::Process::ProcessSignalResult::Ended "Ended" is
       returned.  Without a usable process descriptor (macOS and the other platforms, Linux before 5.3, or when
-      \c pidfd_open() or \c pidfd_send_signal() is not available, as under valgrind), the PID may belong to another
+      \c pidfd_open() or \c pidfd_send_signal() is not available, as under valgrind, or refused with \c EPERM by a
+      seccomp filter although \c kill() may signal the process), the PID may belong to another
       process by the time it would be signaled, and
       @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is returned without a signal.  On macOS,
       a comparison of the start time of the process (see @ref Qore::Process::Process::getStartTime()
@@ -1107,8 +1112,7 @@ if (p.sendVerifiedSignal(SIGTERM) == ProcessSignalResult::Sent && !p.wait(5s)) {
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-SIGNAL-ERROR the signal could not be sent to a process that is still running (ex: \c EPERM, or an
-    invalid signal number); \c EPERM is also raised for a process attached by its PID when a seccomp filter refuses
-    \c pidfd_send_signal()
+    invalid signal number)
     @throw PROCESS-SIGNAL-UNSUPPORTED-ERROR if signals are not supported on this platform
 
     @see

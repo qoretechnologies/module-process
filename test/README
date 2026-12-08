@@ -98,7 +98,12 @@ Process::hasVerifiedSignals(), and that Process::terminate() does not wait for t
   verified
 - QORE_PROCESS_TEST_REAP_LATCH (the path of a FIFO): once the child started by the object has ended, its background
   I/O thread opens the FIFO for reading and reads it to its end before it collects the end of the child, so that a
-  test can check the child while it is a zombie whose end has not been collected, without timing
+  test can check the child while it is a zombie whose end has not been collected, without timing; the I/O thread
+  waits there without a bound, by design
+- QORE_PROCESS_TEST_PIDFD_EPERM (any value): pidfd_send_signal() fails with EPERM for the object, as under a seccomp
+  filter that refuses it, so that a process attached by its PID is found unverifiable
+
+The children started by the module do not inherit these settings (unless they are given with the "env" option).
 
 On Linux, the case of a child that cannot end once it has been killed mounts a FUSE file system that never answers a
 read (fuse-blocked-read.py, with fusermount3 or fusermount, which need no root where /dev/fuse can be opened); a

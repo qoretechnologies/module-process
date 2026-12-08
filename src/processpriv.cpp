@@ -550,6 +550,17 @@ static bool pid_exists(int pid) {
     return !kill(pid, 0) || errno != ESRCH;
 }
 
+//! Test setting: if set when an object is made, it opens no process descriptor
+#define TEST_NO_PIDFD_ENV "QORE_PROCESS_TEST_NO_PIDFD"
+//! Test setting: if set when an object is made, pidfd_send_signal() fails with EPERM for it, as under a seccomp
+//! filter that refuses the call
+#define TEST_PIDFD_EPERM_ENV "QORE_PROCESS_TEST_PIDFD_EPERM"
+//! Test setting: the path of a FIFO that the I/O thread reads once the child has ended, before it collects the end
+#define TEST_REAP_LATCH_ENV "QORE_PROCESS_TEST_REAP_LATCH"
+
+//! The test settings, which the children started by the module do not inherit
+static const char* test_env_names[] = {TEST_NO_PIDFD_ENV, TEST_PIDFD_EPERM_ENV, TEST_REAP_LATCH_ENV};
+
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
         m_asio_ctx(),
         m_in_pipe(m_asio_ctx),
@@ -582,9 +593,11 @@ ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
         openSignalFd(pid);
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
         // a signal sent through the process descriptor can only reach the process given, which is checked here: a
-        // descriptor that cannot be used to signal (ex: valgrind, which does not implement pidfd_send_signal()) is
-        // closed, and the process is then signaled by its PID, which cannot be verified
-        if (signal_fd != -1 && ::syscall(SYS_pidfd_send_signal, signal_fd, 0, nullptr, 0) && errno == ENOSYS) {
+        // descriptor that cannot be used to signal (ex: valgrind, which does not implement pidfd_send_signal()), or
+        // whose use is refused with EPERM (a seccomp filter) while kill() may signal the process, is closed, and the
+        // process is then signaled by its PID, which cannot be verified
+        if (signal_fd != -1 && pidfdSendSignal(signal_fd, 0)
+            && (errno == ENOSYS || (errno == EPERM && !::kill(pid, 0)))) {
             ::close(signal_fd);
             signal_fd = -1;
         }
@@ -996,6 +1009,11 @@ env_t ProcessPriv::optsEnv(const QoreHashNode* opts, ExceptionSink* xsink) {
     QoreEnvironmentReadLock env_lock;
     for (const auto& i : bp::environment::current()) {
         ret[i.key()] = i.value();
+    }
+    // the test settings of this module apply to the objects of this process only, not to the objects of a child that
+    // uses the module (an environment given with the "env" option is used as given)
+    for (const char* name : test_env_names) {
+        ret.erase(bp::environment::key(name));
     }
     return ret;
 }
@@ -2078,17 +2096,28 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 //! The interval in milliseconds at which the I/O thread checks the end of a child whose end it cannot watch
 #define END_WATCH_POLL_MS 10
 
-//! Test setting: if set to a non-empty value when an object is made, it opens no process descriptor
-#define TEST_NO_PIDFD_ENV "QORE_PROCESS_TEST_NO_PIDFD"
-//! Test setting: the path of a FIFO that the I/O thread reads once the child has ended, before it collects the end
-#define TEST_REAP_LATCH_ENV "QORE_PROCESS_TEST_REAP_LATCH"
-
 void ProcessPriv::readTestSettings() {
     test_no_pidfd = SystemEnvironment::valueExists(TEST_NO_PIDFD_ENV);
+    test_pidfd_eperm = SystemEnvironment::valueExists(TEST_PIDFD_EPERM_ENV);
     QoreString path;
     if (!SystemEnvironment::get(TEST_REAP_LATCH_ENV, path) && !path.empty()) {
         test_reap_latch = path.c_str();
     }
+}
+
+int ProcessPriv::pidfdSendSignal(int fd, int sig) const {
+#if defined(__linux__) && defined(SYS_pidfd_send_signal)
+    if (test_pidfd_eperm) {
+        errno = EPERM;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_pidfd_send_signal, fd, sig, nullptr, 0));
+#else
+    (void)fd;
+    (void)sig;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 int ProcessPriv::openPidFd(int pid) const {
@@ -2317,6 +2346,15 @@ int ProcessPriv::reapLocked(int pid) {
 
 bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
     while (true) {
+        // a child collected by another thread is not waited for by its PID, which may have been taken by a new child
+        // of this process since; a collection between this check and the wait below is found after the wait, which
+        // can then last until the end of such a new child (the limit of a wait by PID)
+        {
+            std::lock_guard<std::mutex> lock(mtx_process_status);
+            if (reaped) {
+                return true;
+            }
+        }
         // waits until the child has ended, without collecting it: other threads can still signal it under the lock
         siginfo_t info;
         memset(&info, 0, sizeof info);
@@ -2403,7 +2441,7 @@ int ProcessPriv::exitCode(ExceptionSink* xsink) {
     {
         std::lock_guard<std::mutex> lock(mtx_process_status);
         if (!endStatusLost(err)) {
-            return exit_code;
+            return exit_code == -1 && killed_not_child ? SIGKILL : exit_code;
         }
     }
     // raised without the lock
@@ -2420,7 +2458,7 @@ int ProcessPriv::termSignal(ExceptionSink* xsink) {
     {
         std::lock_guard<std::mutex> lock(mtx_process_status);
         if (!endStatusLost(err)) {
-            return term_signal;
+            return term_signal == -1 && exit_code == -1 && killed_not_child ? SIGKILL : term_signal;
         }
     }
     // raised without the lock
@@ -2995,7 +3033,7 @@ int ProcessPriv::signalLocked(int pid, int sig, bool* via_fd) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     if (signal_fd != -1) {
         // the descriptor refers to the process itself: once it has been reaped, the signal fails with ESRCH
-        if (!::syscall(SYS_pidfd_send_signal, signal_fd, sig, nullptr, 0)) {
+        if (!pidfdSendSignal(signal_fd, sig)) {
             if (via_fd) {
                 *via_fd = true;
             }
@@ -3136,8 +3174,11 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
             return true;
         } else if (from_pid) {
             // a process attached by its PID: a child of this process is collected here if it has ended (else by
-            // running() and wait()); one that is not a child has no end status to collect: its end is taken to be
-            // the SIGKILL sent here, as it was when the method waited for it, unless it had ended already
+            // running() and wait()); one that is not a child has no end status to collect: exitCode() reports the
+            // SIGKILL sent here, as it did when the method waited for it.  It is not taken to have ended, as it may
+            // still run (the signal is pending, or the process is in an uninterruptible wait): running() and wait()
+            // find its end, and sendVerifiedSignal() tells it through the process descriptor (ESRCH once its parent
+            // has reaped it), or reports Unverifiable without one
             int status = 0;
             int res;
             while ((res = ::waitpid(pid, &status, WNOHANG)) == -1 && errno == EINTR) {
@@ -3145,12 +3186,11 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
             if (res == pid) {
                 setEndStatus(status);
             } else if (res == -1 && errno == ECHILD) {
-                if (!detached_pid && exit_code == -1 && !err) {
-                    exit_code = SIGKILL;
-                    term_signal = SIGKILL;
+                if (!detached_pid && !err) {
+                    killed_not_child = true;
                 }
-                // the end of a detached process that was signaled is found by running() and wait()
-                if (!detached_pid || err) {
+                // ESRCH from kill(): no process has the PID any more
+                if (err) {
                     setReaped();
                 }
             }
@@ -3220,7 +3260,7 @@ int ProcessPriv::signalVerifiedLocked(int pid, int sig, int& err) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     if (signal_fd != -1) {
         // the descriptor refers to the process itself: once it has been reaped, the signal fails with ESRCH
-        if (!::syscall(SYS_pidfd_send_signal, signal_fd, sig, nullptr, 0)) {
+        if (!pidfdSendSignal(signal_fd, sig)) {
             return PSR_SENT;
         }
         err = errno;
@@ -3244,6 +3284,14 @@ int ProcessPriv::signalVerifiedLocked(int pid, int sig, int& err) {
             // a seccomp filter may refuse the call: a child started by this object is signaled by its PID, and
             // kill() reports EPERM if the signal is not permitted
             err = 0;
+        } else if (err == EPERM && !::kill(pid, 0)) {
+            // a seccomp filter refuses the call (kill() may signal the PID, so the caller may signal the process):
+            // a process attached by its PID can no longer be verified, and no signal is sent by its PID
+            ::close(signal_fd);
+            signal_fd = -1;
+            verified_signals = false;
+            err = 0;
+            return PSR_UNVERIFIABLE;
         } else {
             return PSR_ERROR;
         }

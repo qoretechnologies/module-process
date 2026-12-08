@@ -924,12 +924,24 @@ private:
     //! (QORE_PROCESS_TEST_NO_PIDFD) when the object is made, so that tests can check the paths used without them
     bool test_no_pidfd = false;
 
+    //! True if pidfd_send_signal() is to fail with EPERM, as under a seccomp filter that refuses it; read from an
+    //! environment variable (QORE_PROCESS_TEST_PIDFD_EPERM) when the object is made, for tests only
+    bool test_pidfd_eperm = false;
+
+    //! True after terminate() sent SIGKILL to a process attached by its PID that is not a child of this process,
+    //! whose end status cannot be collected: exitCode() and termSignal() report SIGKILL; lock: mtx_process_status
+    bool killed_not_child = false;
+
     //! The path of a FIFO that the I/O thread opens for reading and reads until its end once the child has ended and
     //! before it collects the end; read from an environment variable (QORE_PROCESS_TEST_REAP_LATCH), for tests only
     std::string test_reap_latch;
 
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();
+
+    //! Sends a signal through a process descriptor (pidfd_send_signal()); returns 0, or -1 with errno set (ENOSYS on
+    //! platforms without it)
+    DLLLOCAL int pidfdSendSignal(int fd, int sig) const;
 
     //! Opens a process descriptor for the given process, or returns -1 if it cannot be opened, or on platforms
     //! without them
@@ -1051,7 +1063,10 @@ private:
 
     //! Test hook: waits until the FIFO in @ref test_reap_latch has been opened for writing and closed, once the child
     //! has ended; I/O thread only
-    /** @return false if the child has not ended yet: the latch is not used, and the end of the child must not be
+    /** The wait has no bound, by design: the test decides when the I/O thread goes on, and the I/O thread does
+        nothing else (it reads no output) meanwhile; it is used only with the test setting.
+
+        @return false if the child has not ended yet: the latch is not used, and the end of the child must not be
         collected before the next check, as the child may end meanwhile
     */
     DLLLOCAL bool holdReapLatch();
