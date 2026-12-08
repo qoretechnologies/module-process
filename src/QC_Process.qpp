@@ -941,19 +941,25 @@ if (!p.wait(5s)) {
     has been reaped elsewhere, which the method then also finds; on other platforms, or if the descriptor cannot be
     opened or used (ex: a seccomp filter refuses \c pidfd_send_signal() with \c EPERM; \c EPERM also means that
     the caller may not signal the process, which \c kill() then reports in the same way), it is signaled by its PID
-    while the object has not found it reaped, and a reap elsewhere that the object
-    has not found yet (ex: by the static <tt>Process::terminate(int pid)</tt> in another thread) cannot be told from
-    a running process.  To send \c SIGKILL only when it can only reach the process that the object refers to, use
-    @ref Qore::Process::Process::terminateVerified() "terminateVerified()".
+    while the object has not found it reaped.  For a child started by this object, the PID is first checked as
+    described for @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()", so that a child reaped
+    elsewhere (ex: by the static <tt>Process::terminate(int pid)</tt>) is found, also when its PID has been reused,
+    within the limits described there; for a process attached by its PID, a reap by its parent that the object has
+    not found yet cannot be told from a running process.  To send \c SIGKILL only when it can only reach the process
+    that the object refers to, use @ref Qore::Process::Process::terminateVerified() "terminateVerified()".
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-TERMINATE-ERROR in case of an error sending the signal
 
     @note Up to process 2.1, for a process that was not detached, the method returned only once the end of the
     process had been collected, and it could block for as long as the process could not end; since process 2.2, it
-    returns once the signal has been sent (qoretechnologies/qore#8835).  Code that reads
-    @ref Qore::Process::Process::exitCode() "exitCode()" after it must first call
-    @ref Qore::Process::Process::wait() "wait()".  @ref Qore::Process::Process::terminateTree() "terminateTree()"
+    returns once the signal has been sent (qoretechnologies/qore#8835).  Until the end of the process has been seen,
+    @ref Qore::Process::Process::exitCode() "exitCode()" returns -1 and
+    @ref Qore::Process::Process::running() "running()" may return @ref Qore::True "True" (a process attached by its
+    PID that is not a child of the current process reports \c SIGKILL at once): call
+    @ref Qore::Process::Process::wait() "wait()", or @ref Qore::Process::Process::wait() "wait(timeout)" for a
+    process that may not end at once (ex: in an uninterruptible wait), before reading
+    @ref Qore::Process::Process::exitCode() "exitCode()".  @ref Qore::Process::Process::terminateTree() "terminateTree()"
     still returns once the end of the process has been collected.  The destruction of an object whose child (not
     detached) has not ended waits for the end of the child: a child that cannot end after \c SIGKILL (ex: in an
     uninterruptible wait) delays the destruction of the object until it ends.
@@ -988,6 +994,15 @@ switch (p.terminateVerified()) {
         break;
 }
     @endcode
+
+    When @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is returned, no signal has been sent
+    (ex: on macOS, for a process attached by its PID, always).  A caller that accepts the risk that the PID now
+    belongs to another process can still send the signal by the PID with
+    @ref Qore::Process::Process::terminate() "terminate()" or
+    @ref Qore::Process::Process::sendSignal() "sendSignal()", or with the static
+    <tt>Process::terminate(int pid)</tt>, as before this method existed; comparing
+    @ref Qore::Process::Process::getStartTime() "Process::getStartTime()" with the start time seen before, just
+    before the signal, narrows the window in which the PID can have been reused, but does not close it.
 
     @return @ref Qore::Process::ProcessSignalResult::Sent "Sent" if \c SIGKILL was delivered to the process,
     @ref Qore::Process::ProcessSignalResult::Ended "Ended" if the process has ended (no signal is sent), or
@@ -1067,24 +1082,34 @@ bool Process::sendSignal(int signal) [flags=NAMED_ARGS] {
 //! Sends a signal only if it is guaranteed to reach the process that this object refers to
 /** A supervisor that stops a process some time after it last saw it running cannot send the signal by the PID: the
     process may have ended and been reaped meanwhile, and its PID taken by an unrelated process.  This method sends
-    the signal only if it can reach no other process, and otherwise tells why it sent none.
+    the signal only if it can reach no other process (without a process descriptor, within the limits of the
+    start-time check described below for a child started by this object), and otherwise tells why it sent none.
 
     The signal and every collection of the end of the process by the object (by
     @ref Qore::Process::Process::wait() "wait()", @ref Qore::Process::Process::running() "running()" and the
     background thread of the object) are serialized: the object never signals a process after it has collected its
     end, or after it has found it collected elsewhere.  On each platform:
-    - <b>A child started by this object</b> (detached or not): the signal is guaranteed on every platform: the
-      object collects the end of the child only under the lock under which it signals it, so a signal sent before
-      reaches the child, or its zombie, which keeps its PID until it is collected.  On Linux 5.3 or later, it is sent
-      through a process descriptor (\c pidfd_send_signal()); elsewhere, or if the descriptor cannot be used, by the
-      PID.  If the end of the child is collected by something other than the object (ex: the static
-      <tt>Process::terminate(int pid)</tt>, or another \c waitpid() in the program), which the object finds as
-      \c ECHILD before it sends a signal by the PID, the object cannot guarantee the identity of the PID from then on:
-      @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is returned.  Through a process
-      descriptor, such a collection is found as \c ESRCH, and @ref Qore::Process::ProcessSignalResult::Ended "Ended"
-      is returned.  Without a process descriptor, a collection elsewhere that happens between the check of the
-      object and the signal (which takes microseconds) is not seen: the signal can then reach another process only if
-      the PID is reused in that time
+    - <b>A child started by this object</b> (detached or not): the object collects the end of the child only under
+      the lock under which it signals it, so a signal sent before reaches the child, or its zombie, which keeps its
+      PID until it is collected.  The end of the child can also be collected by something other than the object
+      (ex: the static <tt>Process::terminate(int pid)</tt>, or another \c waitpid() in the program), after which its
+      PID can be taken by another process.  On Linux 5.3 or later, the signal is sent through a process descriptor
+      (\c pidfd_send_signal()), which can only reach the child: such a collection is found as \c ESRCH, and
+      @ref Qore::Process::ProcessSignalResult::Ended "Ended" is returned.  Elsewhere (macOS, Linux before 5.3), or if
+      the descriptor cannot be used, the signal is sent by the PID, after the object has checked, under the lock,
+      that the PID is still a child of the current process and that the start time of the process with the PID is
+      the one read when the child was started: a collection elsewhere is found then, also when the PID has been
+      taken by another process since, and @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is
+      returned from then on.  The object also makes this check before it collects the end of the child by its PID,
+      so that it never collects the end status of another child of the current process, nor waits for it.  The
+      check has two limits, in which the signal can reach another process that has taken the PID: the start time
+      has the resolution of a clock tick on Linux (typically 10 ms; one microsecond on macOS), so a process that has
+      taken the PID within the tick in which the child started cannot be told from it; and a collection elsewhere
+      that happens between the check and the signal, followed by the reuse of the PID in that time, is not seen.  If
+      the start time of the child is not read when it is started (on platforms other than Linux and macOS, ex: the
+      BSDs) or cannot be read (ex: \c /proc is not mounted on Linux), and
+      no process descriptor can be used,
+      @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" is returned without a signal
     - <b>A process attached by its PID</b> (<tt>Process(int pid)</tt>): on Linux 5.3 or later, the signal is sent
       through the process descriptor opened when the process was attached, which can only reach that process; once
       the process has been reaped (by its parent), @ref Qore::Process::ProcessSignalResult::Ended "Ended" is
@@ -1138,8 +1163,11 @@ enum<ProcessSignalResult> Process::sendVerifiedSignal(int sig) [flags=NAMED_ARGS
 }
 
 //! Returns @ref Qore::True "True" if @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" can guarantee the identity of the process on this object and platform
-/** @return @ref Qore::True "True" for a child started by this object, on every platform, unless its end has been
-    found collected by something other than the object; for a process attached by its PID, only on Linux with a
+/** @return @ref Qore::True "True" for a child started by this object that has a process descriptor (Linux 5.3 or
+    later), or whose start time could be read when it was started (Linux and macOS; see
+    @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" for the limits of that check), unless,
+    without a process descriptor, its end has been found collected by something other than the object; for a
+    process attached by its PID, only on Linux with a
     usable process descriptor (\c pidfd_open() and \c pidfd_send_signal()); @ref Qore::False "False" otherwise,
     when @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" sends no signal and returns
     @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable"

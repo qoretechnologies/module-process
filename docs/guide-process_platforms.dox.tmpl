@@ -35,6 +35,10 @@
     @section process_platforms_bsd FreeBSD / DragonFly BSD
     Good support:
     - Process creation and management: fully supported
+    - @ref Qore::Process::Process::sendVerifiedSignal() "Process::sendVerifiedSignal()" and
+      @ref Qore::Process::Process::terminateVerified() "Process::terminateVerified()" send no signal and return
+      @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable" (the start time of a child, with which a
+      child reaped elsewhere is told from a process that has reused its PID, is read only on Linux and macOS)
     - @ref Qore::Process::Process::getCommandLine() "Process::getCommandLine()" via kvm library
     - @ref Qore::Process::Process::getPidsForPort() "Process::getPidsForPort()" via \c sysctl \c KERN_PROC_FILEDESC
     - @ref Qore::Process::Process::getPidsForUnixSocket() "Process::getPidsForUnixSocket()" via \c sysctl \c KERN_PROC_FILEDESC
@@ -42,6 +46,8 @@
     @section process_platforms_netbsd_openbsd NetBSD / OpenBSD
     Partial support:
     - Process creation and management: fully supported
+    - @ref Qore::Process::Process::sendVerifiedSignal() "Process::sendVerifiedSignal()" returns
+      @ref Qore::Process::ProcessSignalResult::Unverifiable "Unverifiable", as on FreeBSD
     - @ref Qore::Process::Process::getCommandLine() "Process::getCommandLine()" via kvm library
     - @ref Qore::Process::Process::getPidsForPort() "Process::getPidsForPort()" NOT supported
     - @ref Qore::Process::Process::getPidsForUnixSocket() "Process::getPidsForUnixSocket()" NOT supported
