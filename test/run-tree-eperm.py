@@ -19,7 +19,9 @@ parser.add_argument("--qore", default="qore")
 parser.add_argument("--exec-mode", action="append", dest="exec_modes",
                     help="Qore execution modes to run (default: ast, ir, jit, tiered)")
 parser.add_argument("--valgrind", action="store_true")
-parser.add_argument("--timeout", type=int, default=180, help="seconds after which a run counts as hung")
+# a run takes a few seconds; the limit keeps the four runs of a hang, and the end of D after each, within the limit of
+# a test run
+parser.add_argument("--timeout", type=int, default=60, help="seconds after which a run counts as hung")
 args = parser.parse_args()
 source = Path(__file__).resolve().parent
 system = platform.system()

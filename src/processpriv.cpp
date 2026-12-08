@@ -4758,6 +4758,9 @@ struct process_tree_member {
     //! true if the process is not waited for: it was continued instead of killed, as its parent changed, or it may
     //! not be signaled (see process_tree_end())
     bool continued;
+    //! true if the process may not be signaled: its SIGSTOP failed with EPERM when it was found, and it runs
+    //! (qoretechnologies/qore#8983)
+    bool refused;
 };
 
 //! Reads the parent of every process in the system
@@ -4964,22 +4967,27 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 /** Without a process descriptor, the PID is checked against the start time of the member, so that a process that
     has reused the PID of a member that ended is not signaled; if the process cannot be read, SIGCONT is sent all the
     same, so that the member is not left stopped.
+
+    @return true if the member may not be signaled (kill() failed with EPERM, after pidfd_send_signal() did, if the
+    member has a process descriptor)
 */
-static void process_tree_signal(const process_tree_member& m, int sig) {
+static bool process_tree_signal(const process_tree_member& m, int sig) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     // ENOSYS: pidfd_send_signal() is not available although pidfd_open() is (ex: valgrind); EPERM: a seccomp filter
-    // refuses it (see ProcessPriv::signalLocked()); the process is then signaled by its PID
+    // refuses it (see ProcessPriv::signalLocked()), or the member may not be signaled; the process is then signaled
+    // by its PID
     if (m.fd != -1 && (!::syscall(SYS_pidfd_send_signal, m.fd, sig, nullptr, 0)
         || (errno != ENOSYS && errno != EPERM))) {
-        return;
+        return false;
     }
 #endif
     pid_t ppid;
     process_tree_start start;
     process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
     if ((rd == PTR_FOUND && start == m.start) || (rd == PTR_ERROR && sig == SIGCONT)) {
-        ::kill(m.pid, sig);
+        return ::kill(m.pid, sig) && errno == EPERM;
     }
+    return false;
 }
 
 //! Ends a stopped member of the tree (not the first; qoretechnologies/qore#7987)
@@ -5000,6 +5008,11 @@ static void process_tree_signal(const process_tree_member& m, int sig) {
     @return true if the member was continued or may not be signaled, false if it was killed or has ended
 */
 static bool process_tree_end(const process_tree_member& m, const std::unordered_set<pid_t>& members) {
+    if (m.refused) {
+        // the member may not be signaled: it was not stopped, and it is not signaled again (its PID may have been
+        // reused since, as it runs) nor waited for (qoretechnologies/qore#8983)
+        return true;
+    }
     pid_t ppid;
     process_tree_start start;
     process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
@@ -5027,7 +5040,8 @@ static bool process_tree_end(const process_tree_member& m, const std::unordered_
         return false;
     }
     if (::kill(m.pid, cont ? SIGCONT : SIGKILL) && errno == EPERM) {
-        // the member may not be signaled: it has not been killed (qoretechnologies/qore#8983)
+        // the member may not be signaled (ex: its credentials changed after it was stopped): it has not been killed
+        // (qoretechnologies/qore#8983)
         return true;
     }
     return cont;
@@ -5042,6 +5056,10 @@ static bool process_tree_end(const process_tree_member& m, const std::unordered_
 
     A member is added to the tree before it is stopped, so that it is continued if an exception is thrown afterwards
     (see ProcessPriv::terminateTree()); a member is always added after its parent.
+
+    A member that may not be signaled (its SIGSTOP fails with EPERM) is not stopped and keeps running: its children
+    are still collected, but a child that it starts after a pass of the scan is found only by a later pass, if there is
+    one, and one that it starts after the last pass is not ended (qoretechnologies/qore#8983).
 
     @return the number of members added, or -1 if an exception was raised
 */
@@ -5062,7 +5080,7 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             if (entry.second != parent || entry.first <= 1 || members.count(entry.first)) {
                 continue;
             }
-            process_tree_member m = {entry.first, parent, -1, {0, 0}, false};
+            process_tree_member m = {entry.first, parent, -1, {0, 0}, false, false};
 #if defined(__linux__) && defined(SYS_pidfd_open)
             m.fd = static_cast<int>(::syscall(SYS_pidfd_open, m.pid, 0));
             if (m.fd == -1 && errno == ESRCH) {
@@ -5071,7 +5089,9 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             }
 #endif
             // the process (and the descriptor) is the one found only if it still has the parent it was found under:
-            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile
+            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile (except under
+            // a parent that may not be signaled, which runs: then the start time read here is the one of the process
+            // that has the PID, which is a child of that parent, and the descriptor refers to that process on Linux)
             pid_t ppid;
             if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid) {
                 if (m.fd != -1) {
@@ -5089,7 +5109,7 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             }
             // from here, the descriptor is closed with the tree
             members.insert(m.pid);
-            process_tree_signal(tree.back(), SIGSTOP);
+            tree.back().refused = process_tree_signal(tree.back(), SIGSTOP);
             ++added;
         }
     }
@@ -5481,7 +5501,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // the PIDs of the members of the tree
     std::unordered_set<pid_t> members;
     try {
-        tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false});
+        tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false, false});
         stopped = !signalChild(pid, SIGSTOP);
         while (stopped) {
             int added = process_tree_add_children(tree, xsink);

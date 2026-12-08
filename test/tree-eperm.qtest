@@ -11,7 +11,6 @@
 
 %requires process
 %requires QUnit
-%requires FsUtil
 
 %exec-class TreeEpermTest
 
