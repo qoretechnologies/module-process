@@ -928,9 +928,21 @@ private:
     //! environment variable (QORE_PROCESS_TEST_PIDFD_EPERM) when the object is made, for tests only
     bool test_pidfd_eperm = false;
 
+    //! True if pidfd_send_signal() is to fail with EPERM once a process has been attached (the value "late" of
+    //! QORE_PROCESS_TEST_PIDFD_EPERM), for tests only
+    bool test_pidfd_eperm_late = false;
+
     //! True after terminate() sent SIGKILL to a process attached by its PID that is not a child of this process,
     //! whose end status cannot be collected: exitCode() and termSignal() report SIGKILL; lock: mtx_process_status
     bool killed_not_child = false;
+
+    //! True once the end of a process for which @ref killed_not_child is set has been seen (by running() or wait()):
+    //! it is not checked by its PID any more, which may have been reused; lock: mtx_process_status
+    bool killed_ended = false;
+
+    //! Checks a process attached by its PID that is not a child of this process with checkPid(), and records the end of
+    //! one killed by terminate() (see @ref killed_ended); mtx_process_status must be held
+    DLLLOCAL bool checkAttachedPidLocked(int pid, ExceptionSink* xsink);
 
     //! The path of a FIFO that the I/O thread opens for reading and reads until its end once the child has ended and
     //! before it collects the end; read from an environment variable (QORE_PROCESS_TEST_REAP_LATCH), for tests only

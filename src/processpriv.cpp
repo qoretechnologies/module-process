@@ -553,7 +553,7 @@ static bool pid_exists(int pid) {
 //! Test setting: if set when an object is made, it opens no process descriptor
 #define TEST_NO_PIDFD_ENV "QORE_PROCESS_TEST_NO_PIDFD"
 //! Test setting: if set when an object is made, pidfd_send_signal() fails with EPERM for it, as under a seccomp
-//! filter that refuses the call
+//! filter that refuses the call; with the value "late", only after the check made when a process is attached
 #define TEST_PIDFD_EPERM_ENV "QORE_PROCESS_TEST_PIDFD_EPERM"
 //! Test setting: the path of a FIFO that the I/O thread reads once the child has ended, before it collects the end
 #define TEST_REAP_LATCH_ENV "QORE_PROCESS_TEST_REAP_LATCH"
@@ -602,6 +602,9 @@ ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
             signal_fd = -1;
         }
 #endif
+        if (test_pidfd_eperm_late) {
+            test_pidfd_eperm = true;
+        }
         // without a process descriptor, the PID may belong to another process by the time it is signaled (macOS,
         // Linux before 5.3): sendVerifiedSignal() sends no signal then
         verified_signals = signal_fd != -1;
@@ -2098,7 +2101,15 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 
 void ProcessPriv::readTestSettings() {
     test_no_pidfd = SystemEnvironment::valueExists(TEST_NO_PIDFD_ENV);
-    test_pidfd_eperm = SystemEnvironment::valueExists(TEST_PIDFD_EPERM_ENV);
+    QoreString eperm;
+    if (!SystemEnvironment::get(TEST_PIDFD_EPERM_ENV, eperm)) {
+        // "late": the check made when a process is attached succeeds, and the signals after it fail
+        if (!strcmp(eperm.c_str(), "late")) {
+            test_pidfd_eperm_late = true;
+        } else {
+            test_pidfd_eperm = true;
+        }
+    }
     QoreString path;
     if (!SystemEnvironment::get(TEST_REAP_LATCH_ENV, path) && !path.empty()) {
         test_reap_latch = path.c_str();
@@ -2510,8 +2521,9 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     }
 
     std::unique_lock<std::mutex> lock(mtx_process_status);
-    // a process that has been reaped is not checked by its PID, which may have been reused
-    if (exit_code != -1 || reaped) {
+    // a process that has been reaped, or a process attached by its PID whose end has been seen after terminate()
+    // killed it, is not checked by its PID, which may have been reused
+    if (exit_code != -1 || reaped || killed_ended) {
         return false;
     }
 
@@ -2534,7 +2546,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
                         setReapedElsewhere();
                         return false;
                     }
-                    return checkPid(detached_pid, xsink);
+                    return checkAttachedPidLocked(detached_pid, xsink);
                 }
                 xsink->raiseException("PROCESS-RUNNING-ERROR", "Cannot check detached process with PID %d: %s",
                     detached_pid, strerror(errno));
@@ -2612,7 +2624,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
             return false;
         }
         //printd(5, "ProcessPriv::running() ECHILD; checking manually\n");
-        return checkPid(m_process->id(), xsink);
+        return checkAttachedPidLocked(m_process->id(), xsink);
     }
     // a process attached by its PID that is a child of this process has been collected by the process object
     if (!rc && !ec) {
@@ -3221,16 +3233,16 @@ bool ProcessPriv::waitKilledEnd(ExceptionSink* xsink) {
     }
     try {
         if (from_pid) {
-            // a child of this process attached by its PID is collected; terminate() has found one that is not a
-            // child
+            // a child of this process attached by its PID is collected.  A process that is not a child, which
+            // terminate() has killed, has no end status to collect: it is not waited for (as before, when the wait
+            // for it failed at once with ECHILD), and it is not taken to have ended, as it may still run; running()
+            // and wait() find its end
             {
                 std::lock_guard<std::mutex> lock(mtx_process_status);
-                if (reaped) {
+                if (reaped || killed_not_child) {
                     return true;
                 }
             }
-            // the process may not be a child (ex: one that terminate() could not signal); then the wait fails with
-            // ECHILD at once
             return reapBlocking(m_process->id(), xsink);
         }
         {
@@ -4156,6 +4168,20 @@ static bool hasExited(int pid) {
     return kp.p_stat == SZOMB;
 }
 #endif
+
+bool ProcessPriv::checkAttachedPidLocked(int pid, ExceptionSink* xsink) {
+    bool rc = checkPid(pid, xsink);
+    if (!rc && !*xsink && killed_not_child) {
+        // the process killed by terminate(), which is not a child of this process, has ended: this is recorded, so
+        // that a process that takes its PID later is not taken for it
+        killed_ended = true;
+        if (signal_fd == -1) {
+            // without a process descriptor, it is not signaled by its PID any more
+            setReaped();
+        }
+    }
+    return rc;
+}
 
 bool ProcessPriv::checkPid(int pid, ExceptionSink* xsink) {
 #ifdef HAVE_KILL

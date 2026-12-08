@@ -90,7 +90,7 @@ and from the watcher at its kqueue() ("during").  The ends of the processes are 
 
 verified-signal.qtest checks Process::sendVerifiedSignal(), Process::terminateVerified() and
 Process::hasVerifiedSignals(), and that Process::terminate() does not wait for the end of the process
-(qoretechnologies/qore#8835).  Two environment variables, read when a Process object is made, are for tests only:
+(qoretechnologies/qore#8835).  Three environment variables, read when a Process object is made, are for tests only:
 
 - QORE_PROCESS_TEST_NO_PIDFD (any non-empty value): the object opens no process descriptor (pidfd_open()), so that
   the paths used without one (macOS, Linux before 5.3) are checked on Linux too: a child started by the object is
@@ -101,7 +101,8 @@ Process::hasVerifiedSignals(), and that Process::terminate() does not wait for t
   test can check the child while it is a zombie whose end has not been collected, without timing; the I/O thread
   waits there without a bound, by design
 - QORE_PROCESS_TEST_PIDFD_EPERM (any value): pidfd_send_signal() fails with EPERM for the object, as under a seccomp
-  filter that refuses it, so that a process attached by its PID is found unverifiable
+  filter that refuses it, so that a process attached by its PID is found unverifiable; with the value "late", only
+  after the check made when the process is attached, so that the EPERM is found at the first verified signal
 
 The children started by the module do not inherit these settings (unless they are given with the "env" option).
 
@@ -110,3 +111,14 @@ read (fuse-blocked-read.py, with fusermount3 or fusermount, which need no root w
 reader of it that is killed waits uninterruptibly (D state) until the file system aborts the read.  The case is
 skipped where /dev/fuse, fusermount or python3 is not available.  Set VERIFIED_SIGNAL_RACE_ITERATIONS to change the
 number of iterations of the race case in each mode (default 100), for example under valgrind or ThreadSanitizer.
+
+On Linux, macOS and the BSDs, check that Process::sendVerifiedSignal() returns Ended and collects the real end status
+of a child for which kill() finds no process because it has exited (as on macOS while a child exits, before it is a
+zombie), in every execution mode:
+
+    python3 -B -W error test/run-kill-esrch.py --module build/process-api-$(qore --latest-module-api).qmod
+
+The test interposer (kill-esrch-fixture.c, preloaded) makes the first kill() with a signal to an exited child of the
+process fail with ESRCH; kill-esrch.qtest makes its child without a process descriptor, so that it is signaled by its
+PID on Linux too, and holds the end of the child with QORE_PROCESS_TEST_REAP_LATCH.  Without the fixture (in CI),
+kill-esrch.qtest accepts Sent too.

@@ -58,6 +58,7 @@ class VerifiedSignalTest inherits QUnit::Test {
         addTestCase("errors", \errorTest());
         addTestCase("terminate() on an attached process that is not a child", \attachedTerminateTest());
         addTestCase("an attached process whose process descriptor is refused", \attachedPidfdEpermTest());
+        addTestCase("an attached process whose process descriptor is refused later", \attachedPidfdLateEpermTest());
         addTestCase("the test settings are not inherited", \testSettingsNotInheritedTest());
         addTestCase("terminate() on a stopped child", \terminateStoppedTest());
         addTestCase("terminate() on a child in an uninterruptible wait", \terminateUninterruptibleTest());
@@ -468,47 +469,65 @@ class VerifiedSignalTest inherits QUnit::Test {
         }
     }
 
-    #! terminate() on a process attached by its PID that is not a child does not take it to have ended: until its
-    #! parent reaps it, it is signaled through its process descriptor, or Unverifiable without one, and never Ended
+    #! terminate() and terminateTree() on a process attached by its PID that is not a child do not take it to have
+    #! ended: until its parent reaps it, it is signaled through its process descriptor, or Unverifiable without one,
+    #! and never Ended; once its end has been seen, it is not checked by its PID any more
     attachedTerminateTest() {
+        if (!Process::searchPath("python3")) {
+            testSkip("python3 is not available");
+        }
         foreach hash<auto> mode in (Modes.pairIterator()) {
-            Process h("python3", ("-c", ReaperScript));
-            on_exit if (h.running()) {
+            foreach bool tree in ((False, True)) {
+                string label = mode.key + (tree ? " terminateTree()" : " terminate()");
+                Process h("python3", ("-c", ReaperScript));
+                # the helper and its child are killed if the test ends early
+                on_exit if (h.running()) {
+                    h.terminateTree();
+                    h.wait(Bound);
+                }
+                *string pidstr = VerifiedSignalTest::readUntil(h, "^pid ([0-9]+)$");
+                assertNeq(NOTHING, pidstr, label + ": the helper printed the PID of its child");
+                if (!pidstr) {
+                    continue;
+                }
+                int pid = pidstr.toInt();
+                Process a = VerifiedSignalTest::make(mode.value ? {NoPidfdEnv: "1"} : {}, Process sub () {
+                    return new Process(pid);
+                });
+                # Sent through a process descriptor, Unverifiable without one
+                bool verified = a.hasVerifiedSignals();
+                if (mode.value || PlatformOS != "Linux") {
+                    assertFalse(verified, label + ": no verified signals");
+                }
+                ProcessSignalResult alive = verified ? ProcessSignalResult::Sent : ProcessSignalResult::Unverifiable;
+                assertTrue(a.sendSignal(SIGSTOP), label + ": SIGSTOP");
+                assertEq(alive, a.sendVerifiedSignal(0), label + ": the stopped process");
+                if (tree) {
+                    assertTrue(a.terminateTree(), label);
+                } else {
+                    a.terminate();
+                }
+                assertEq(alive, a.sendVerifiedSignal(0), label + ": not taken to have ended");
+                assertEq(SIGKILL, a.exitCode(), label + ": exitCode() reports the SIGKILL sent");
+                assertEq(SIGKILL, a.termSignal(), label + ": termSignal() reports the SIGKILL sent");
+                # the end of the process is seen once it is a zombie, which its parent has not reaped
+                assertTrue(a.wait(Bound), label + ": the end is seen");
+                assertFalse(a.running(), label + ": the process has ended");
+                assertEq("Z", VerifiedSignalTest::state(pid), label + ": the process is a zombie of the helper");
+                assertEq(alive, a.sendVerifiedSignal(0), label + ": the zombie, which its parent has not reaped");
+                assertEq(alive, a.terminateVerified(), label + ": terminateVerified() on the zombie");
+                if (!verified) {
+                    # its end has been seen: it is not signaled by its PID any more, which may be reused
+                    assertThrows("PROCESS-SIGNAL-ERROR", \a.sendSignal(), SIGTERM);
+                }
+                # the helper reaps it
                 h.closeStdin();
-                h.wait(Bound);
+                assertEq("reaped", VerifiedSignalTest::readUntil(h, "^(reaped)$"), label + ": the helper reaped it");
+                assertEq(verified ? ProcessSignalResult::Ended : ProcessSignalResult::Unverifiable,
+                    a.sendVerifiedSignal(0), label + ": after the reap");
+                assertFalse(a.running(), label + ": the end stays seen");
+                assertTrue(h.wait(Bound), label + ": the helper ends");
             }
-            *string pidstr = VerifiedSignalTest::readUntil(h, "^pid ([0-9]+)$");
-            assertNeq(NOTHING, pidstr, mode.key + ": the helper printed the PID of its child");
-            if (!pidstr) {
-                continue;
-            }
-            int pid = pidstr.toInt();
-            Process a = VerifiedSignalTest::make(mode.value ? {NoPidfdEnv: "1"} : {}, Process sub () {
-                return new Process(pid);
-            });
-            # Sent through a process descriptor, Unverifiable without one
-            bool verified = a.hasVerifiedSignals();
-            if (mode.value || PlatformOS != "Linux") {
-                assertFalse(verified, mode.key + ": no verified signals");
-            }
-            ProcessSignalResult alive = verified ? ProcessSignalResult::Sent : ProcessSignalResult::Unverifiable;
-            assertTrue(a.sendSignal(SIGSTOP), mode.key + ": SIGSTOP");
-            assertEq(alive, a.sendVerifiedSignal(0), mode.key + ": the stopped process");
-            a.terminate();
-            assertEq(SIGKILL, a.exitCode(), mode.key + ": exitCode() reports the SIGKILL sent");
-            assertEq(SIGKILL, a.termSignal(), mode.key + ": termSignal() reports the SIGKILL sent");
-            # the end of the process is seen once it is a zombie, which its parent has not reaped
-            assertTrue(a.wait(Bound), mode.key + ": the end is seen");
-            assertFalse(a.running(), mode.key + ": the process has ended");
-            assertEq("Z", VerifiedSignalTest::state(pid), mode.key + ": the process is a zombie of the helper");
-            assertEq(alive, a.sendVerifiedSignal(0), mode.key + ": the zombie, which its parent has not reaped");
-            assertEq(alive, a.terminateVerified(), mode.key + ": terminateVerified() on the zombie");
-            # the helper reaps it
-            h.closeStdin();
-            assertEq("reaped", VerifiedSignalTest::readUntil(h, "^(reaped)$"), mode.key + ": the helper reaped it");
-            assertEq(verified ? ProcessSignalResult::Ended : ProcessSignalResult::Unverifiable,
-                a.sendVerifiedSignal(0), mode.key + ": after the reap");
-            assertTrue(h.wait(Bound), mode.key + ": the helper ends");
         }
     }
 
@@ -533,6 +552,36 @@ class VerifiedSignalTest inherits QUnit::Test {
         assertTrue(h.running(), "the shell runs");
         assertTrue(a.sendSignal(SIGUSR1), "sendSignal() sends by the PID");
         assertEq("usr1", VerifiedSignalTest::readUntil(h, "^(usr1)$"), "SIGUSR1 reached the shell");
+    }
+
+    #! a process attached by its PID whose process descriptor works when it is attached, but whose signals are refused
+    #! with EPERM later (as by a seccomp filter installed since), is found Unverifiable, and no signal is sent
+    attachedPidfdLateEpermTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("process descriptors are only available on Linux");
+        }
+        Process h("sh", ("-c", "trap 'echo usr1' USR1; trap 'echo usr2' USR2; echo ready; "
+            "while :; do sleep 0.1; done"));
+        on_exit if (h.running()) {
+            h.terminate();
+            h.wait(Bound);
+        }
+        assertEq("ready", VerifiedSignalTest::readUntil(h, "^(ready)$"), "the shell is ready");
+        Process a = VerifiedSignalTest::make({PidfdEpermEnv: "late"}, Process sub () {
+            return new Process(h.id());
+        });
+        if (!a.hasVerifiedSignals()) {
+            # ex: valgrind, which does not implement pidfd_send_signal(), or a kernel before Linux 5.3
+            testSkip("no process descriptor can be used to signal a process attached by its PID");
+        }
+        assertEq(ProcessSignalResult::Unverifiable, a.sendVerifiedSignal(SIGUSR1), "SIGUSR1");
+        assertFalse(a.hasVerifiedSignals(), "no verified signals after EPERM");
+        assertEq(ProcessSignalResult::Unverifiable, a.terminateVerified(), "terminateVerified()");
+        # SIGUSR2 through the object that started the shell: the shell reports it, and no SIGUSR1 before it (a
+        # pending SIGUSR1 would be reported first)
+        assertTrue(h.sendSignal(SIGUSR2), "SIGUSR2");
+        assertEq("usr2", VerifiedSignalTest::readUntil(h, "^(usr[12])$"), "only SIGUSR2 reached the shell");
+        assertTrue(h.running(), "the shell runs");
     }
 
     #! the children started by the module do not inherit its test settings
