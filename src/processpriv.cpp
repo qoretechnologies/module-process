@@ -4994,7 +4994,9 @@ static bool process_tree_signal(const process_tree_member& m, int sig) {
 /** Such a member can end and be reaped, and its PID be reused, while the tree is collected (ex: under a parent that
     may not be signaled either, or that ignores SIGCHLD); a process that was found under its PID is its child only if
     it is still the member after the child has been read (qoretechnologies/qore#8983).  On Linux, the process
-    descriptor of the member is readable once it has ended; without one, the start time is read again.
+    descriptor of the member is readable once it has ended; without one, the start time is read again.  If the
+    descriptor cannot be polled or the process cannot be read, false is returned: the child is then not collected
+    under the member.
 */
 static bool process_tree_same(const process_tree_member& m) {
 #if defined(__linux__)
@@ -5111,11 +5113,13 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
 #endif
             // the process (and the descriptor) is the one found only if it still has the parent it was found under:
             // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile; a parent
-            // that may not be signaled runs, and the process is its child only if the parent is still the member
-            // after the process has been read (see process_tree_same())
+            // that may not be signaled runs, so the PID read is its child's only if the parent is still the member
+            // after the process has been read, and the descriptor, opened before the read, refers to that child only
+            // if it has not ended since (see process_tree_same()); a child that is skipped so is found by the next
+            // pass, if it is a child of the member
             pid_t ppid;
             if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid
-                || (tree[i].refused && !process_tree_same(tree[i]))) {
+                || (tree[i].refused && (!process_tree_same(tree[i]) || !process_tree_same(m)))) {
                 if (m.fd != -1) {
                     ::close(m.fd);
                 }
