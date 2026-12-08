@@ -198,10 +198,13 @@ class VerifiedSignalTest inherits QUnit::Test {
             }();
             p.closeStdin();
             if (opened.waitForZero(Bound)) {
-                # the I/O thread never opened it: the writer is released, and the test fails
+                # the I/O thread never opened it: the writer is released, the latch is removed, so that the I/O thread
+                # cannot wait later for a writer that never comes, and the test fails
                 File r();
                 r.open2(latch, O_RDONLY | O_NONBLOCK);
                 opened.waitForZero();
+                unlink(latch);
+                f.close();
                 assertTrue(False, mode.key + ": the I/O thread holds the end of the child at the latch");
                 continue;
             }
@@ -429,11 +432,13 @@ class VerifiedSignalTest inherits QUnit::Test {
                 }
             }();
             on_exit {
-                # releases the writer if the I/O thread never opened the latch
+                # releases the writer if the I/O thread never opened the latch, and removes the latch, so that the I/O
+                # thread cannot wait later for a writer that never comes
                 if (opened.getCount()) {
                     File r();
                     r.open2(latch, O_RDONLY | O_NONBLOCK);
                     opened.waitForZero();
+                    unlink(latch);
                 }
                 f.close();
                 p.wait(Bound);
@@ -518,7 +523,7 @@ class VerifiedSignalTest inherits QUnit::Test {
                 assertEq(alive, a.terminateVerified(), label + ": terminateVerified() on the zombie");
                 if (!verified) {
                     # its end has been seen: it is not signaled by its PID any more, which may be reused
-                    assertThrows("PROCESS-SIGNAL-ERROR", \a.sendSignal(), SIGTERM);
+                    assertThrows("PROCESS-SIGNAL-ERROR", "its end was observed", \a.sendSignal(), SIGTERM);
                 }
                 # the helper reaps it
                 h.closeStdin();

@@ -3099,6 +3099,8 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
     }
     int rc;
     int err = 0;
+    // the end of a process attached by its PID that terminate() killed has been seen, but not collected
+    bool end_seen = false;
     try {
         std::lock_guard<std::mutex> lock(mtx_process_status);
         bool via_fd;
@@ -3111,14 +3113,22 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
             if (err == ESRCH && via_fd) {
                 setReaped();
             }
+        } else if (rc > 0) {
+            end_seen = killed_ended;
         }
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-SIGNAL-ERROR", "cannot send signal %d to PID %d: %s", sig, pid, ex.what());
         return false;
     }
     if (rc > 0) {
-        xsink->raiseException("PROCESS-SIGNAL-ERROR", "the process with PID %d has ended and its end status has been "
-            "collected; no signal is sent, since its PID may have been reused", pid);
+        if (end_seen) {
+            // it may still be the zombie of its parent
+            xsink->raiseException("PROCESS-SIGNAL-ERROR", "the process with PID %d has ended (its end was observed; "
+                "no further signals are sent by its PID, which may be reused)", pid);
+        } else {
+            xsink->raiseException("PROCESS-SIGNAL-ERROR", "the process with PID %d has ended and its end status has "
+                "been collected; no signal is sent, since its PID may have been reused", pid);
+        }
         return false;
     }
     if (rc < 0) {
@@ -5444,7 +5454,8 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     }
 
     // the process itself is terminated as with terminate(); unlike terminate(), this method returns once its end has
-    // been collected, as it did before
+    // been collected, as it did before, except for a process attached by its PID that is not a child of this process,
+    // which has no end status to collect: it is not waited for (see waitKilledEnd())
     if (!terminate(xsink) || !waitKilledEnd(xsink)) {
         return false;
     }

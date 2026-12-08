@@ -743,7 +743,11 @@ if (*int sig = p.termSignal()) {
     - a process attached by its PID that is not a child of the current process: the number of \c SIGKILL, the
       signal that this call sent, although its real end status is not known; if the object has been detached, -1.
       The process is not taken to have ended by this: @ref Qore::Process::Process::running() "running()" and
-      @ref Qore::Process::Process::wait() "wait()" still check it, and
+      @ref Qore::Process::Process::wait() "wait()" still check it until they have seen its end, after which
+      @ref Qore::Process::Process::running() "running()" returns @ref Qore::False "False" without checking it
+      again (its PID may be reused) and, without a process descriptor, no further signal is sent to it by its PID
+      (@ref Qore::Process::Process::sendSignal() "sendSignal()" raises \c PROCESS-SIGNAL-ERROR, and
+      @ref Qore::Process::Process::terminate() "terminate()" sends nothing);
       @ref Qore::Process::Process::sendVerifiedSignal() "sendVerifiedSignal()" returns
       @ref Qore::Process::ProcessSignalResult::Ended "Ended" for it only once its parent has reaped it
     - a process whose end had already been collected, or whose end status was collected elsewhere (ex: by the static
@@ -1032,6 +1036,12 @@ if (!p.wait(5s)) {
     later, the process is signaled through a process descriptor (\c pidfd_open()), so that the signal reaches only
     that process; on other platforms, or if the descriptor cannot be opened or used, it is signaled by its PID while the
     object has not found it reaped, as described for @ref Qore::Process::Process::terminate() "terminate()".
+
+    A process attached by its PID that is not a child of the current process and that
+    @ref Qore::Process::Process::terminate() "terminate()" killed is signaled by its PID, without a process
+    descriptor, only until its end has been seen (by @ref Qore::Process::Process::running() "running()" or
+    @ref Qore::Process::Process::wait() "wait()"): then \c PROCESS-SIGNAL-ERROR is raised without a signal, as its
+    PID may be reused once its parent has reaped it.
 
     @return @ref Qore::True "True" if the signal was sent successfully
 

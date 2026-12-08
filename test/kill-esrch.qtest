@@ -58,11 +58,13 @@ class KillEsrchTest inherits QUnit::Test {
             }
         }();
         on_exit {
-            # releases the writer if the I/O thread never opened the latch
+            # releases the writer if the I/O thread never opened the latch, and removes the latch, so that the I/O
+            # thread cannot wait later for a writer that never comes
             if (opened.getCount()) {
                 File r();
                 r.open2(latch, O_RDONLY | O_NONBLOCK);
                 opened.waitForZero();
+                unlink(latch);
             }
             f.close();
             p.wait(Bound);

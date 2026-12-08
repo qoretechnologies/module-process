@@ -154,6 +154,15 @@
       Previously, for a process that was not detached, \c terminate() returned only once the end of the process had
       been collected, and a process that could not end (ex: in an uninterruptible wait) blocked the caller
       indefinitely (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
+    - <b>Behaviour change:</b> for a process attached by its PID that is not a child of the current process,
+      @ref Qore::Process::Process::terminate() "terminate()" and
+      @ref Qore::Process::Process::terminateTree() "terminateTree()" no longer take the process to have ended (they
+      do not wait for it): @ref Qore::Process::Process::running() "running()" and
+      @ref Qore::Process::Process::wait() "wait()" find its end, after which
+      @ref Qore::Process::Process::running() "running()" stays @ref Qore::False "False" and, without a process
+      descriptor (as on macOS), @ref Qore::Process::Process::sendSignal() "sendSignal()" raises
+      \c PROCESS-SIGNAL-ERROR instead of signaling its PID, which may be reused
+      (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
 
     - Documentation builds use public Qore declarations with current CMake and Doxygen.
 
