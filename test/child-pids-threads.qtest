@@ -2,9 +2,9 @@
 # Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
 # Process::getChildPids() lists the children that any thread of a process started (qoretechnologies/qore#8985): on
 # Linux, the kernel lists a child in /proc/<pid>/task/<tid>/children of the thread that started it, and only the file
-# of the main thread was read, so a child started by another thread was left out.  A child started by the main
-# thread, one started by a thread that still runs, and one started by a thread that has ended (the kernel gives it to
-# another thread of the process) are checked.
+# of the main thread was read, so a child started by another thread was left out (the case of a thread that runs).
+# A child started by the main thread, and one started by a thread that has ended, which the kernel gives to another
+# thread of the process (normally the main thread, so that this case passed before the fix too), are checked as well.
 
 %modern
 
@@ -22,7 +22,7 @@ class ChildPidsThreadsTest inherits QUnit::Test {
     constructor() : QUnit::Test("ChildPidsThreads", "1.0") {
         addTestCase("a child of the main thread", \mainThreadTest());
         addTestCase("a child of a thread that runs", \runningThreadTest());
-        addTestCase("a child of a thread that has ended", \endedThreadTest());
+        addTestCase("a child of a thread that has ended (reparented)", \endedThreadTest());
         set_return_value(main());
     }
 
