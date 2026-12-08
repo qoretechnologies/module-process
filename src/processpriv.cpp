@@ -970,9 +970,10 @@ void ProcessPriv::releaseProcess() {
     try {
         std::lock_guard<std::mutex> lock(mtx_process_status);
         // a child started by this object that has been reaped elsewhere is found here (see checkChildPidLocked()); if
-        // it cannot be checked, it is taken to be the child, as when its end is collected (see reapLocked())
+        // it cannot be checked (-1), the object is detached too: deleting it may signal the PID, and no PID is
+        // signaled that is not known to be the child's (an unreaped child is then left to the process's own reaping)
         is_reaped = reaped || (!from_pid && !detached_pid && child_pid > 0
-            && !checkChildPidLocked(child_pid));
+            && checkChildPidLocked(child_pid) != 1);
     } catch (const std::exception&) {
         // called from the destructor: the process is taken for reaped, so that no PID is signaled
         is_reaped = true;
