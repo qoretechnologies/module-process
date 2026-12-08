@@ -567,6 +567,16 @@ static int darwin_read_kinfo(pid_t pid, struct kinfo_proc& kp) {
     return len ? 1 : 0;
 }
 
+//! Returns true if proc_pidinfo(PROC_PIDTBSDINFO) failed with an error for which sysctl(KERN_PROC_PID) is read instead
+/** proc_pidinfo() fails with ESRCH for a zombie and for a process that is exiting (qoretechnologies/qore#8976), and
+    with EPERM for a process of another user when the caller is not root, as the kernel gives that information only to
+    the same user; sysctl() reports the same fields of any process that the caller can see
+    (qoretechnologies/qore#8980)
+*/
+static bool darwin_bsdinfo_refused(int err) {
+    return err == ESRCH || err == EPERM;
+}
+
 //! Returns true if the process is a zombie
 static bool darwin_is_zombie(pid_t pid) {
     struct kinfo_proc kp;
@@ -4705,10 +4715,11 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
             }
             continue;
         }
-        // proc_pidinfo() refuses a zombie and an exiting process with ESRCH; a child that has ended and has not been
-        // reaped is listed, as on Linux (qoretechnologies/qore#8976)
+        // proc_pidinfo() refuses a zombie and an exiting process with ESRCH, and a process of another user with
+        // EPERM; a child that has ended and has not been reaped, and a child of another user, are listed, as on Linux
+        // (qoretechnologies/qore#8976, qoretechnologies/qore#8980)
         struct kinfo_proc kp;
-        if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0 && kp.kp_eproc.e_ppid == pid) {
+        if (darwin_bsdinfo_refused(errno) && darwin_read_kinfo(pids[i], kp) > 0 && kp.kp_eproc.e_ppid == pid) {
             rv->push((int64)pids[i], xsink);
         }
     }
@@ -4836,10 +4847,10 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
         } else {
-            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, which sysctl() still reports
-            // (qoretechnologies/qore#8976)
+            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, and with EPERM for a process of
+            // another user, which sysctl() still reports (qoretechnologies/qore#8976, qoretechnologies/qore#8980)
             struct kinfo_proc kp;
-            if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
+            if (darwin_bsdinfo_refused(errno) && darwin_read_kinfo(pids[i], kp) > 0) {
                 parents[pids[i]] = kp.kp_eproc.e_ppid;
             }
         }
@@ -5641,10 +5652,11 @@ static bool read_proc_info(int pid, ProcInfoRec& rec, const char* err, Exception
     int rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info));
     if (rc != (int)sizeof(info)) {
         int err = errno ? errno : ESRCH;
-        // proc_pidinfo() refuses a zombie, and a process that is exiting and is not a zombie yet, with ESRCH;
-        // sysctl() reports them, so that a zombie is reported as on Linux (qoretechnologies/qore#8976)
+        // proc_pidinfo() refuses a zombie, and a process that is exiting and is not a zombie yet, with ESRCH, and a
+        // process of another user with EPERM; sysctl() reports them, so that they are reported as on Linux
+        // (qoretechnologies/qore#8976, qoretechnologies/qore#8980)
         struct kinfo_proc kp;
-        if (err == ESRCH && darwin_read_kinfo(pid, kp) > 0) {
+        if (darwin_bsdinfo_refused(err) && darwin_read_kinfo(pid, kp) > 0) {
             rec.ppid = (int)kp.kp_eproc.e_ppid;
             rec.pgid = (int)kp.kp_eproc.e_pgid;
             // the effective user ID, as pbi_uid

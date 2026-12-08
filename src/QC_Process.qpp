@@ -265,7 +265,7 @@ hashdecl Qore::Process::ProcessInfo {
     int pgid;
     //! the effective user ID of the process, if known
     *int uid;
-    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie or a process that is exiting)
+    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie, a process that is exiting or, unless the caller is root, a process of another user)
     string name;
     //! the state: \c R running, \c S sleeping, \c T stopped, \c Z zombie, \c I being created (macOS); on Linux also \c D (uninterruptible wait) and the other letters of <tt>/proc/<pid>/stat</tt>; \c ? if unknown
     string state;
@@ -2192,7 +2192,7 @@ bool codex = Process::getName(pid) == "codex";
     @param pid the PID of the process
 
     @return the process name: on Linux the \c comm field (at most 15 bytes), on macOS the process name (up to 32 bytes;
-    at most 16 for a zombie or a process that is exiting)
+    at most 16 for a zombie, a process that is exiting or, unless the caller is root, a process of another user)
 
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform

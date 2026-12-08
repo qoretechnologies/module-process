@@ -1,0 +1,162 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# The static methods that read a process by its PID report a process of another user as on Linux on every platform:
+# on macOS, proc_pidinfo(PROC_PIDTBSDINFO) refuses a process of another user with EPERM when the caller is not root,
+# and Process::getInfo() raised PROCESS-GETINFO-ERROR for it, and Process::getChildPids() left out the children of
+# other users (qoretechnologies/qore#8980).
+#
+# PID 1 (launchd on macOS, the init process on Linux) belongs to root; the checks are skipped when the test runs as
+# root, which can read every process, or when PID 1 belongs to the user of the test (in a container).  The children
+# are those of the parents (other than PID 1) of the processes of other users, as /proc or ps lists them.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class OtherUserInfoTest
+
+class OtherUserInfoTest inherits QUnit::Test {
+    constructor() : QUnit::Test("OtherUserInfo", "1.0") {
+        addTestCase("a process of another user", \otherUserTest());
+        addTestCase("the children of another user's process", \otherUserChildrenTest());
+        set_return_value(main());
+    }
+
+    #! the effective user of a process, read without the module: from ps on macOS, from the owner of /proc/<pid> on
+    #! Linux (busybox ps has no uid column); NOTHING if the process cannot be read
+    static *int ownerOf(int pid) {
+        if (Qore::PlatformOS == "Linux") {
+            *hash<StatInfo> st = hstat(sprintf("/proc/%d", pid));
+            return st.uid;
+        }
+        string owner = trim(backquote(sprintf("ps -o uid= -p %d 2>/dev/null", pid)));
+        return owner =~ /^[0-9]+$/ ? owner.toInt() : NOTHING;
+    }
+
+    #! skips the test case unless PID 1 belongs to another user than the one of the test
+    static skipUnlessOtherUser(QUnit::Test t) {
+        if (!HAVE_PROCESS_GETINFO) {
+            t.testSkip("Process::getInfo() is not available on this platform");
+        }
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            t.testSkip("processes are only read by their PID on Linux and macOS");
+        }
+        if (!getuid()) {
+            t.testSkip("the test runs as root, which can read every process");
+        }
+        *int owner = OtherUserInfoTest::ownerOf(1);
+        if (!exists owner) {
+            t.testSkip("the owner of PID 1 cannot be read");
+        }
+        if (owner == getuid()) {
+            t.testSkip("PID 1 belongs to the user of the test");
+        }
+    }
+
+    otherUserTest() {
+        OtherUserInfoTest::skipUnlessOtherUser(self);
+        int owner = OtherUserInfoTest::ownerOf(1);
+        # raised PROCESS-GETINFO-ERROR (EPERM) on macOS
+        hash<ProcessInfo> info = Process::getInfo(1);
+        assertEq(1, info.pid, "pid");
+        assertEq(0, info.ppid, "ppid");
+        assertEq(owner, info.uid, "uid: the owner of the process, not the user of the test");
+        assertTrue(info.name.size() > 0, "name");
+        assertTrue(info.state =~ /^[RSDTIZ]$/, "state " + info.state);
+        assertTrue(info.start_time > 0, "start_time");
+        assertEq(info.start_time, Process::getStartTime(1), "getStartTime()");
+        assertEq(0, Process::getParentPid(1), "getParentPid()");
+        assertEq(info.name, Process::getName(1), "getName()");
+        assertTrue(Process::checkPid(1), "checkPid()");
+    }
+
+    #! lists the processes without the module: PID -> parent PID and effective user, from /proc on Linux and from ps
+    #! on macOS
+    static hash<string, list<int>> listProcesses() {
+        hash<string, list<int>> rv = {};
+        if (Qore::PlatformOS == "Linux") {
+            Dir d();
+            d.chdir("/proc");
+            foreach string pid in (d.list("^[0-9]+$")) {
+                try {
+                    string stat = ReadOnlyFile::readTextFile(sprintf("/proc/%s/stat", pid));
+                    # "pid (comm) state ppid ...": comm may contain ')' and spaces
+                    *string ppid = (stat =~ x/\)\s+\S+\s+([0-9]+)\s[^)]*$/)[0];
+                    *int uid = OtherUserInfoTest::ownerOf(pid.toInt());
+                    if (exists ppid && exists uid) {
+                        rv{pid} = (ppid.toInt(), uid);
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    # a process that has ended meanwhile
+                }
+            }
+            return rv;
+        }
+        foreach string line in (backquote("ps -axo pid=,ppid=,uid= 2>/dev/null").split("\n")) {
+            *list<*string> f = line =~ x/^\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*$/;
+            if (f) {
+                rv{f[0]} = (f[1].toInt(), f[2].toInt());
+            }
+        }
+        return rv;
+    }
+
+    #! returns the children of other users than the one of the test, by their parent (not PID 1, whose children
+    #! Process::getChildPids() does not read)
+    static hash<string, list<int>> otherUserChildren(hash<string, list<int>> procs) {
+        hash<string, list<int>> rv = {};
+        foreach hash<auto> i in (procs.pairIterator()) {
+            int ppid = i.value[0];
+            if (ppid > 1 && i.value[1] != getuid() && procs{ppid}) {
+                rv{ppid} += (i.key.toInt(),);
+            }
+        }
+        return rv;
+    }
+
+    otherUserChildrenTest() {
+        OtherUserInfoTest::skipUnlessOtherUser(self);
+        hash<string, list<int>> before = OtherUserInfoTest::otherUserChildren(OtherUserInfoTest::listProcesses());
+        if (!before) {
+            # on macOS the processes of the ssh session that runs the test have a root sshd parent
+            testSkip("no process but PID 1 has a child of another user than the one of the test");
+        }
+        int checked = 0;
+        foreach hash<auto> i in (before.pairIterator()) {
+            int parent = i.key.toInt();
+            # left out the children of other users on macOS
+            list<int> kids = Process::getChildPids(parent);
+            # the children that have not ended, and have not been reparented or reused, meanwhile
+            hash<string, list<int>> procs = OtherUserInfoTest::listProcesses();
+            foreach int pid in (i.value) {
+                *list<int> now = procs{pid};
+                if (!now || now[0] != parent || now[1] == getuid()) {
+                    continue;
+                }
+                # a sample is enough: kthreadd alone has hundreds of children on Linux
+                if (checked == 20) {
+                    break;
+                }
+                ++checked;
+                assertTrue(inlist(pid, kids), sprintf("getChildPids(%d) lists %d of user %d", parent, pid, now[1]));
+                try {
+                    hash<ProcessInfo> info = Process::getInfo(pid);
+                    assertEq(parent, info.ppid, sprintf("PID %d: ppid", pid));
+                    assertEq(now[1], info.uid, sprintf("PID %d: uid", pid));
+                } catch (hash<ExceptionInfo> ex) {
+                    # a child that has ended meanwhile
+                    if (Process::checkPid(pid)) {
+                        rethrow;
+                    }
+                }
+            }
+            if (checked == 20) {
+                break;
+            }
+        }
+        if (!checked) {
+            testSkip("the children of other users ended while they were read");
+        }
+    }
+}
