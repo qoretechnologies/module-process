@@ -213,6 +213,9 @@
     - @ref Qore::Process::Process::terminateTree() "Process::terminateTree()" no longer waits forever for a
       descendant that it may not signal (ex: the child of \c sudo, which runs as \c root)
       (<a href="https://github.com/qoretechnologies/qore/issues/8983">issue 8983</a>)
+    - on Linux, @ref Qore::Process::Process::getChildPids() "Process::getChildPids()" lists the children that any
+      thread of the process started, not only those of its main thread
+      (<a href="https://github.com/qoretechnologies/qore/issues/8985">issue 8985</a>)
     - process-state checks on Linux recognize dead tasks and a PID disappearing during inspection;
       concurrent child reaping no longer makes a terminated process appear to be running
     - the filesystem restrictions of a sandbox are enforced: a program is only started if it may be executed and its

@@ -4583,6 +4583,73 @@ QoreListNode* ProcessPriv::getChildPids(ExceptionSink* xsink) {
     return getChildPids(pid, xsink);
 }
 
+#ifdef __linux__
+//! Adds the children of every thread of a process to a list (qoretechnologies/qore#8985)
+/** The kernel lists a child in the \c children file of the thread that started it (/proc/PID/task/TID/children), so
+    the file of the main thread alone leaves out the children that other threads started.  A child whose thread ends
+    while the files are read is given to another thread of the process, and could be read twice: it is added once.
+
+    @return 1 if the children were read, 0 if no \c children file can be read (a kernel without
+    CONFIG_PROC_CHILDREN, or the process has ended): the caller then scans the stat files of all processes; -1 if an exception was
+    raised
+*/
+static int linux_read_task_children(int pid, QoreListNode* rv, ExceptionSink* xsink) {
+    QoreStringMaker task_path("/proc/%d/task", pid);
+    if (check_sandbox_read(task_path.c_str(), xsink)) {
+        return -1;
+    }
+    DIR* task_dir = opendir(task_path.c_str());
+    if (!task_dir) {
+        return 0;
+    }
+    ON_BLOCK_EXIT([task_dir] () {
+        closedir(task_dir);
+    });
+    std::unordered_set<long> seen;
+    bool read = false;
+    struct dirent* entry;
+    while ((entry = readdir(task_dir)) != nullptr) {
+        char* endptr;
+        long tid = strtol(entry->d_name, &endptr, 10);
+        if (*endptr != '\0' || tid <= 0) {
+            continue;
+        }
+        QoreStringMaker children_path("/proc/%d/task/%ld/children", pid, tid);
+        QoreFile f;
+        if (f.open(children_path.c_str())) {
+            // the thread has ended, or the kernel has no children files
+            continue;
+        }
+        QoreStringNodeHolder content(f.read(-1, -1, xsink));
+        if (*xsink) {
+            return -1;
+        }
+        read = true;
+        if (!content || !content->size()) {
+            continue;
+        }
+        const char* p = content->c_str();
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\n') {
+                ++p;
+            }
+            if (!*p) {
+                break;
+            }
+            long child = strtol(p, &endptr, 10);
+            if (endptr == p) {
+                break;
+            }
+            if (seen.insert(child).second) {
+                rv->push(child, xsink);
+            }
+            p = endptr;
+        }
+    }
+    return read ? 1 : 0;
+}
+#endif
+
 QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
     // Safety check: never allow getting children of PID 1 (init) or invalid PIDs
     // This prevents accidentally killing system processes
@@ -4593,40 +4660,15 @@ QoreListNode* ProcessPriv::getChildPids(int pid, ExceptionSink* xsink) {
     }
 
 #ifdef __linux__
-    // On Linux, read /proc/PID/task/PID/children if available (kernel 3.5+)
-    // or parse all /proc/*/stat files looking for parent PID
-    QoreStringMaker childrenPath("/proc/%d/task/%d/children", pid, pid);
-    QoreFile f;
-
+    // On Linux, read the children of every thread of the process (/proc/PID/task/TID/children, kernel 3.5+), or parse
+    // all /proc/*/stat files looking for the parent PID
     ReferenceHolder<QoreListNode> rv(new QoreListNode(bigIntTypeInfo), xsink);
 
-    if (f.open(childrenPath.c_str()) == 0) {
-        // Modern kernel with /proc/PID/task/PID/children support
-        QoreStringNodeHolder content(f.read(-1, -1, xsink));
-        if (*xsink) {
-            return nullptr;
-        }
-
-        // Handle empty file (process has no children) or nullptr
-        if (!content || !content->size()) {
-            return rv.release();
-        }
-
-        const char* p = content->c_str();
-        while (*p) {
-            // Skip whitespace
-            while (*p == ' ' || *p == '\t' || *p == '\n') p++;
-            if (!*p) break;
-
-            // Read PID
-            char* endptr;
-            long childPid = strtol(p, &endptr, 10);
-            if (endptr > p) {
-                rv->push(childPid, xsink);
-            }
-            p = endptr;
-        }
-    } else {
+    int task_rc = linux_read_task_children(pid, *rv, xsink);
+    if (task_rc < 0) {
+        return nullptr;
+    }
+    if (!task_rc) {
         // Fallback: scan all /proc/*/stat files
         if (check_sandbox_read("/proc", xsink)) {
             return nullptr;
