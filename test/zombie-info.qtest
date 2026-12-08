@@ -1,0 +1,179 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# The static methods that read a process by its PID report a zombie as on Linux on every platform: on macOS,
+# proc_pidinfo() refuses a zombie with ESRCH, and Process::getInfo() raised PROCESS-GETINFO-ERROR for it
+# (qoretechnologies/qore#8976).  A live process, a zombie and a PID that no process can have are checked.
+#
+# The zombie is a child of a python3 helper that does not reap it until it is told to: the helper waits for the end
+# of its child without reaping it (os.waitid() with WNOWAIT, or, where Python has no os.waitid(), as on macOS, until
+# ps reports the child as a zombie), and then reports it.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class ZombieInfoTest
+
+class ZombieInfoTest inherits QUnit::Test {
+    public {
+        #! a bound for waits that end at once unless the code under test is broken; long enough for valgrind
+        const Bound = 60s;
+
+        #! a PID that no process can have: above the largest PID on Linux (PID_MAX_LIMIT, 4194304) and macOS (99999)
+        const NoSuchPid = 4194305;
+
+        #! macOS keeps only the short name of a process that has ended (MAXCOMLEN bytes)
+        const ShortNameLen = 16;
+
+        #! a helper that starts a child, prints its PID, ends it without reaping it when a line is read from its
+        #! standard input, and reaps it when another is read
+        const HelperScript = "import os, subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, \"-c\", "
+                "\"import os, sys; print('ready', flush=True); sys.stdin.readline(); os._exit(0)\"], "
+                "stdin=subprocess.PIPE, stdout=subprocess.PIPE)\n"
+            "c.stdout.readline()\n"
+            "print(\"pid %d\" % c.pid, flush=True)\n"
+            "sys.stdin.readline()\n"
+            "c.stdin.close()\n"
+            "if hasattr(os, \"waitid\"):\n"
+            "    os.waitid(os.P_PID, c.pid, os.WEXITED | os.WNOWAIT)\n"
+            "else:\n"
+            "    while not subprocess.run([\"ps\", \"-o\", \"stat=\", \"-p\", str(c.pid)], stdout=subprocess.PIPE, "
+                "universal_newlines=True).stdout.strip().startswith(\"Z\"):\n"
+            "        time.sleep(0.01)\n"
+            "print(\"zombie\", flush=True)\n"
+            "sys.stdin.readline()\n"
+            "c.wait()\n"
+            "print(\"reaped\", flush=True)\n";
+    }
+
+    constructor() : QUnit::Test("ZombieInfo", "1.0") {
+        addTestCase("a live process, a zombie and a reaped process", \zombieTest());
+        addTestCase("a PID that no process has", \noSuchPidTest());
+        set_return_value(main());
+    }
+
+    #! True if the command is found in PATH; Process::searchPath() raises PROCESS-SEARCH-PATH-ERROR when it is not
+    static bool haveCommand(string cmd) {
+        try {
+            return exists Process::searchPath(cmd);
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    #! reads the standard output of a process until the regular expression matches; returns the first capture
+    static *string readUntil(Process p, string regex, timeout bound = Bound) {
+        string out = "";
+        date deadline = now_us() + milliseconds(bound);
+        while (now_us() < deadline) {
+            *string s = p.readStdout(4096, 100ms);
+            if (s) {
+                out += s;
+            }
+            *list<*string> m = out.regexExtract(regex, RE_MultiLine);
+            if (m) {
+                return m[0] ?? "";
+            }
+            if (!s && !p.running() && !p.readStdout(4096)) {
+                break;
+            }
+        }
+        return NOTHING;
+    }
+
+    zombieTest() {
+        if (!HAVE_PROCESS_GETINFO) {
+            testSkip("Process::getInfo() is not available on this platform");
+        }
+        if (!ZombieInfoTest::haveCommand("python3")) {
+            testSkip("python3 is not available");
+        }
+        Process h("python3", ("-c", HelperScript));
+        # the helper and its child are killed if the test ends early
+        on_exit if (h.running()) {
+            h.terminateTree();
+            h.wait(Bound);
+        }
+        *string pidstr = ZombieInfoTest::readUntil(h, "^pid ([0-9]+)$");
+        assertNeq(NOTHING, pidstr, "the helper printed the PID of its child");
+        if (!pidstr) {
+            return;
+        }
+        int pid = pidstr.toInt();
+        int helper = h.id();
+
+        # the live child
+        hash<ProcessInfo> live = Process::getInfo(pid);
+        assertEq(pid, live.pid, "live: pid");
+        assertEq(helper, live.ppid, "live: ppid");
+        assertTrue(live.state == "R" || live.state == "S", "live: state " + live.state);
+        assertTrue(live.name.size() > 0, "live: name");
+        assertEq(live.start_time, Process::getStartTime(pid), "live: getStartTime()");
+        assertEq(helper, Process::getParentPid(pid), "live: getParentPid()");
+        assertEq(live.name, Process::getName(pid), "live: getName()");
+        assertTrue(Process::checkPid(pid), "live: checkPid()");
+        assertTrue(inlist(pid, Process::getChildPids(helper)), "live: getChildPids() of the helper");
+        if (HAVE_PROCESS_GETDESCRIPTORCOUNT) {
+            assertTrue(Process::getDescriptorCount(pid) > 0, "live: getDescriptorCount()");
+        }
+
+        # the child ends and is not reaped: a zombie
+        h.write("\n");
+        assertEq("zombie", ZombieInfoTest::readUntil(h, "^(zombie)$"), "the helper reported its child a zombie");
+        hash<ProcessInfo> zombie = Process::getInfo(pid);
+        assertEq("Z", zombie.state, "zombie: state");
+        assertEq(pid, zombie.pid, "zombie: pid");
+        assertEq(helper, zombie.ppid, "zombie: ppid");
+        assertEq(live.pgid, zombie.pgid, "zombie: pgid");
+        assertEq(live.uid, zombie.uid, "zombie: uid");
+        assertEq(live.start_time, zombie.start_time, "zombie: start_time");
+        # macOS keeps only the short name of a zombie
+        assertEq(live.name.substr(0, ShortNameLen), zombie.name, "zombie: name");
+        assertEq(live.start_time, Process::getStartTime(pid), "zombie: getStartTime()");
+        assertEq(helper, Process::getParentPid(pid), "zombie: getParentPid()");
+        assertEq(zombie.name, Process::getName(pid), "zombie: getName()");
+        assertFalse(Process::checkPid(pid), "zombie: checkPid()");
+        assertTrue(inlist(pid, Process::getChildPids(helper)), "zombie: getChildPids() of the helper");
+        # a zombie has neither descriptors nor memory
+        if (HAVE_PROCESS_GETDESCRIPTORCOUNT) {
+            assertEq(0, Process::getDescriptorCount(pid), "zombie: getDescriptorCount()");
+        }
+        if (HAVE_PROCESS_GETMEMORYINFO) {
+            assertEq(<MemorySummaryInfo>{"vsz": 0, "rss": 0, "priv": 0}, Process::getMemorySummaryInfo(pid),
+                "zombie: getMemorySummaryInfo()");
+        }
+
+        # the helper reaps it: the PID is free (a process that has reused it has another start time)
+        h.write("\n");
+        assertEq("reaped", ZombieInfoTest::readUntil(h, "^(reaped)$"), "the helper reaped its child");
+        try {
+            hash<ProcessInfo> reused = Process::getInfo(pid);
+            assertNeq(live.start_time, reused.start_time, "reaped: the PID was reused by another process");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("PROCESS-GETINFO-ERROR", ex.err, "reaped: getInfo()");
+        }
+        assertFalse(inlist(pid, Process::getChildPids(helper)), "reaped: getChildPids() of the helper");
+        h.closeStdin();
+        assertTrue(h.wait(Bound), "the helper ended");
+    }
+
+    noSuchPidTest() {
+        if (!HAVE_PROCESS_GETINFO) {
+            testSkip("Process::getInfo() is not available on this platform");
+        }
+        assertThrows("PROCESS-GETINFO-ERROR", \Process::getInfo(), NoSuchPid);
+        assertThrows("PROCESS-GETSTARTTIME-ERROR", \Process::getStartTime(), NoSuchPid);
+        assertThrows("PROCESS-GETINFO-ERROR", \Process::getParentPid(), NoSuchPid);
+        assertThrows("PROCESS-GETINFO-ERROR", \Process::getName(), NoSuchPid);
+        assertFalse(Process::checkPid(NoSuchPid), "checkPid()");
+        assertEq((), Process::getChildPids(NoSuchPid), "getChildPids()");
+        if (HAVE_PROCESS_GETDESCRIPTORCOUNT) {
+            assertThrows("PROCESS-GETDESCRIPTORCOUNT-ERROR", \Process::getDescriptorCount(), NoSuchPid);
+        }
+        if (HAVE_PROCESS_GETMEMORYINFO) {
+            assertThrows("PROCESS-GETMEMORYINFO-ERROR", \Process::getMemorySummaryInfo(), NoSuchPid);
+        }
+    }
+}

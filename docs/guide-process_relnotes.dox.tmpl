@@ -199,6 +199,10 @@
     - added \c limits option to set resource limits (memory, CPU time, file descriptors, etc.)
 
     <b>Bug Fixes:</b>
+    - on macOS, @ref Qore::Process::Process::getInfo() "Process::getInfo()" and the static methods that read a
+      process by its PID report a zombie as on Linux (state \c Z) instead of raising an error, and on Linux
+      \c getInfo() reports the effective user of a zombie or of a process that is not dumpable instead of \c 0
+      (<a href="https://github.com/qoretechnologies/qore/issues/8976">issue 8976</a>)
     - process-state checks on Linux recognize dead tasks and a PID disappearing during inspection;
       concurrent child reaping no longer makes a terminated process appear to be running
     - the filesystem restrictions of a sandbox are enforced: a program is only started if it may be executed and its
