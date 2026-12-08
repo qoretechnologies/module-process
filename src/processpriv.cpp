@@ -5024,8 +5024,12 @@ struct process_tree_member {
     int fd;
     //! the start time of the process when it was found (not set for the process itself, the first member)
     process_tree_start start;
-    //! true if the process was continued instead of killed, as its parent changed (see process_tree_end())
+    //! true if the process is not waited for: it was continued instead of killed, as its parent changed, or it may
+    //! not be signaled (see process_tree_end())
     bool continued;
+    //! true if the process may not be signaled: its SIGSTOP failed with EPERM when it was found, and it runs
+    //! (qoretechnologies/qore#8983)
+    bool refused;
 };
 
 //! Reads the parent of every process in the system
@@ -5117,8 +5121,8 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
         } else {
             // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, which sysctl() still reports
-            // (qoretechnologies/qore#8976); a process of another user (EPERM) is left out, as before: it may be one
-            // that this user may not signal, for which the tree would wait (qoretechnologies/qore#8983)
+            // (qoretechnologies/qore#8976); a process of another user (EPERM) is left out, as before, unlike on
+            // Linux: the watch of its end with the kqueue (see process_tree_exit_watch) has not been checked for it
             struct kinfo_proc kp;
             if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
                 parents[pids[i]] = kp.kp_eproc.e_ppid;
@@ -5229,22 +5233,50 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 /** Without a process descriptor, the PID is checked against the start time of the member, so that a process that
     has reused the PID of a member that ended is not signaled; if the process cannot be read, SIGCONT is sent all the
     same, so that the member is not left stopped.
+
+    @return true if the member may not be signaled (kill() failed with EPERM, after pidfd_send_signal() did, if the
+    member has a process descriptor)
 */
-static void process_tree_signal(const process_tree_member& m, int sig) {
+static bool process_tree_signal(const process_tree_member& m, int sig) {
 #if defined(__linux__) && defined(SYS_pidfd_send_signal)
     // ENOSYS: pidfd_send_signal() is not available although pidfd_open() is (ex: valgrind); EPERM: a seccomp filter
-    // refuses it (see ProcessPriv::signalLocked()); the process is then signaled by its PID
+    // refuses it (see ProcessPriv::signalLocked()), or the member may not be signaled; the process is then signaled
+    // by its PID
     if (m.fd != -1 && (!::syscall(SYS_pidfd_send_signal, m.fd, sig, nullptr, 0)
         || (errno != ENOSYS && errno != EPERM))) {
-        return;
+        return false;
     }
 #endif
     pid_t ppid;
     process_tree_start start;
     process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
     if ((rd == PTR_FOUND && start == m.start) || (rd == PTR_ERROR && sig == SIGCONT)) {
-        ::kill(m.pid, sig);
+        return ::kill(m.pid, sig) && errno == EPERM;
     }
+    return false;
+}
+
+//! Returns true if a member that may not be signaled, and so runs, is still the process that was found
+/** Such a member can end and be reaped, and its PID be reused, while the tree is collected (ex: under a parent that
+    may not be signaled either, or that ignores SIGCHLD); a process that was found under its PID is its child only if
+    it is still the member after the child has been read (qoretechnologies/qore#8983).  On Linux, the process
+    descriptor of the member is readable once it has ended; without one, the start time is read again.  If the
+    descriptor cannot be polled or the process cannot be read, false is returned: the child is then not collected
+    under the member.
+*/
+static bool process_tree_same(const process_tree_member& m) {
+#if defined(__linux__)
+    if (m.fd != -1) {
+        struct pollfd pfd = {m.fd, POLLIN, 0};
+        int rc;
+        while ((rc = ::poll(&pfd, 1, 0)) < 0 && errno == EINTR) {
+        }
+        return !rc;
+    }
+#endif
+    pid_t ppid;
+    process_tree_start start;
+    return process_tree_read_proc(m.pid, ppid, start) == PTR_FOUND && start == m.start;
 }
 
 //! Ends a stopped member of the tree (not the first; qoretechnologies/qore#7987)
@@ -5255,14 +5287,21 @@ static void process_tree_signal(const process_tree_member& m, int sig) {
     are still killed.  A process that has reused the PID of a member that ended was not stopped here, and is neither
     killed nor continued: a process descriptor refers to the member only, and without one, the PID is checked against
     the start time of the member.  Without a process descriptor, a member whose state cannot be read is continued, as
-    it cannot be told from another process.
+    it cannot be told from another process.  A member that may not be signaled (EPERM; ex: the root child of
+    \c sudo, a process of another user) was neither stopped nor is it killed: it is not waited for, as it does not end
+    (qoretechnologies/qore#8983).
 
     @param m the member
     @param members the PIDs of all the members of the tree
 
-    @return true if the member was continued, false if it was killed or has ended
+    @return true if the member was continued or may not be signaled, false if it was killed or has ended
 */
 static bool process_tree_end(const process_tree_member& m, const std::unordered_set<pid_t>& members) {
+    if (m.refused) {
+        // the member may not be signaled: it was not stopped, and it is not signaled again (its PID may have been
+        // reused since, as it runs) nor waited for (qoretechnologies/qore#8983)
+        return true;
+    }
     pid_t ppid;
     process_tree_start start;
     process_tree_read rd = process_tree_read_proc(m.pid, ppid, start);
@@ -5289,7 +5328,11 @@ static bool process_tree_end(const process_tree_member& m, const std::unordered_
         // the member has ended, and its PID may have been reused
         return false;
     }
-    ::kill(m.pid, cont ? SIGCONT : SIGKILL);
+    if (::kill(m.pid, cont ? SIGCONT : SIGKILL) && errno == EPERM) {
+        // the member may not be signaled (ex: its credentials changed after it was stopped): it has not been killed
+        // (qoretechnologies/qore#8983)
+        return true;
+    }
     return cont;
 }
 
@@ -5302,6 +5345,10 @@ static bool process_tree_end(const process_tree_member& m, const std::unordered_
 
     A member is added to the tree before it is stopped, so that it is continued if an exception is thrown afterwards
     (see ProcessPriv::terminateTree()); a member is always added after its parent.
+
+    A member that may not be signaled (its SIGSTOP fails with EPERM) is not stopped and keeps running: its children
+    are still collected, but a child that it starts after a pass of the scan is found only by a later pass, if there is
+    one, and one that it starts after the last pass is not ended (qoretechnologies/qore#8983).
 
     @return the number of members added, or -1 if an exception was raised
 */
@@ -5322,7 +5369,7 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             if (entry.second != parent || entry.first <= 1 || members.count(entry.first)) {
                 continue;
             }
-            process_tree_member m = {entry.first, parent, -1, {0, 0}, false};
+            process_tree_member m = {entry.first, parent, -1, {0, 0}, false, false};
 #if defined(__linux__) && defined(SYS_pidfd_open)
             m.fd = static_cast<int>(::syscall(SYS_pidfd_open, m.pid, 0));
             if (m.fd == -1 && errno == ESRCH) {
@@ -5331,9 +5378,14 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             }
 #endif
             // the process (and the descriptor) is the one found only if it still has the parent it was found under:
-            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile
+            // the parent is stopped, so the process cannot have been reaped and its PID reused meanwhile; a parent
+            // that may not be signaled runs, so the PID read is its child's only if the parent is still the member
+            // after the process has been read, and a descriptor, opened before the read, refers to that child only if
+            // it has not ended since (see process_tree_same()); a child that is skipped so is found by a later pass,
+            // if there is one (see above) and it is a child of the member
             pid_t ppid;
-            if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid) {
+            if (process_tree_read_proc(m.pid, ppid, m.start) != PTR_FOUND || ppid != m.ppid
+                || (tree[i].refused && (!process_tree_same(tree[i]) || (m.fd != -1 && !process_tree_same(m))))) {
                 if (m.fd != -1) {
                     ::close(m.fd);
                 }
@@ -5349,7 +5401,7 @@ static int process_tree_add_children(std::vector<process_tree_member>& tree, Exc
             }
             // from here, the descriptor is closed with the tree
             members.insert(m.pid);
-            process_tree_signal(tree.back(), SIGSTOP);
+            tree.back().refused = process_tree_signal(tree.back(), SIGSTOP);
             ++added;
         }
     }
@@ -5491,6 +5543,10 @@ public:
         ::fcntl(kq, F_SETFD, FD_CLOEXEC);
         for (size_t i = 1; i < tree.size(); ++i) {
             const process_tree_member& m = tree[i];
+            // a member that may not be signaled is not waited for (see process_tree_end())
+            if (m.refused) {
+                continue;
+            }
             struct kevent kev;
             EV_SET(&kev, m.pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
             int rc;
@@ -5528,7 +5584,8 @@ public:
     }
 
     //! Waits until the descendants in the tree (all members but the first) that were killed have ended
-    /** The members that were continued instead (see process_tree_end()) are not waited for.
+    /** The members that were continued instead, or that may not be signaled (see process_tree_end()), are not waited
+        for.
 
         @return 0 for OK, -1 if the wait was cancelled or an exception was raised
     */
@@ -5724,7 +5781,10 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     ON_BLOCK_EXIT([this, pid, &tree, &stopped, &resume] () {
         if (resume) {
             for (size_t i = 1; i < tree.size(); ++i) {
-                process_tree_signal(tree[i], SIGCONT);
+                // a member that may not be signaled was not stopped, and its PID may have been reused
+                if (!tree[i].refused) {
+                    process_tree_signal(tree[i], SIGCONT);
+                }
             }
             if (stopped) {
                 signalChild(pid, SIGCONT);
@@ -5740,7 +5800,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // the PIDs of the members of the tree
     std::unordered_set<pid_t> members;
     try {
-        tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false});
+        tree.push_back({static_cast<pid_t>(pid), 0, -1, {0, 0}, false, false});
         stopped = !signalChild(pid, SIGSTOP);
         while (stopped) {
             int added = process_tree_add_children(tree, xsink);

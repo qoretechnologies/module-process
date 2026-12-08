@@ -219,6 +219,9 @@
       instead of raising an error, and @ref Qore::Process::Process::getChildPids() "Process::getChildPids()" lists
       the children of other users
       (<a href="https://github.com/qoretechnologies/qore/issues/8980">issue 8980</a>)
+    - @ref Qore::Process::Process::terminateTree() "Process::terminateTree()" no longer waits forever for a
+      descendant that it may not signal (ex: the child of \c sudo, which runs as \c root)
+      (<a href="https://github.com/qoretechnologies/qore/issues/8983">issue 8983</a>)
     - process-state checks on Linux recognize dead tasks and a PID disappearing during inspection;
       concurrent child reaping no longer makes a terminated process appear to be running
     - the filesystem restrictions of a sandbox are enforced: a program is only started if it may be executed and its

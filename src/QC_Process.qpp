@@ -1927,14 +1927,18 @@ static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     killed as well, so that a descendant whose parent has ended is not left running.  A descendant whose parent
     ends after the descendant has been stopped, and which the system gives to a process outside the tree, is no
     longer a descendant: it is continued (\c SIGCONT) instead of killed, so that no process is left stopped; one that
-    is given to the process or to another descendant (a subreaper on Linux) is killed.  The method returns when the
-    descendants that were killed have ended.  On Linux, a descendant is signaled through a process descriptor
-    (\c pidfd_open()), so that a PID that is reused by an unrelated process is never signaled, and its end is waited
-    for through it; a descendant for which no descriptor can be opened (ex: no descriptor is free, a seccomp filter
-    refuses \c pidfd_open(), or the kernel is older than Linux 5.3) is signaled by its PID, which is checked against
-    its start time, and its state is checked again at short intervals until it has ended (or can no longer be
-    read).  On other platforms, only the process and its process group are killed.  A process attached by its PID
-    that is not a child of the current process has no end status to collect: as with
+    is given to the process or to another descendant (a subreaper on Linux) is killed.  A descendant that the current
+    process may not signal (ex: the child of \c sudo, which runs as \c root) is neither stopped nor killed, and it is
+    not waited for; on Linux its own descendants are still killed where they may be signaled, except one that it
+    starts after the last scan of the tree, as it is not stopped; on macOS a process of another user is not collected
+    with the tree, nor are its descendants.  The method returns when the descendants that were killed have ended.
+    On Linux, a descendant is signaled through a process descriptor (\c pidfd_open()), so that a PID that is reused
+    by an unrelated process is never signaled, and its end is waited for through it; a descendant for which no
+    descriptor can be opened (ex: no descriptor is free, a seccomp filter refuses \c pidfd_open(), or the kernel is
+    older than Linux 5.3) is signaled by its PID, which is checked against its start time, and its state is checked
+    again at short intervals until it has ended (or can no longer be read).  On other platforms, only the process and
+    its process group are killed.  A process attached by its PID that is not a child of the current process has no end
+    status to collect: as with
     @ref Qore::Process::Process::terminate() "terminate()", it is killed, the method does not wait for its end, and it
     is not taken to have ended (@ref Qore::Process::Process::running() "running()" and
     @ref Qore::Process::Process::wait() "wait()" find its end).
