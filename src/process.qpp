@@ -31,6 +31,7 @@ DLLLOCAL const TypedHashDecl* hashdeclProcessInfo;
 DLLLOCAL const TypedHashDecl* hashdeclProcessResult;
 DLLLOCAL const TypedHashDecl* hashdeclResourceUsageInfo;
 DLLLOCAL const TypedHashDecl* hashdeclSystemMemoryInfo;
+DLLLOCAL QoreEnumDecl* enumProcessSignalResult;
 
 DLLLOCAL QoreClass* initProcessInputStreamClass(QoreNamespace& ns);
 DLLLOCAL QoreClass* initProcessOutputStreamClass(QoreNamespace& ns);
@@ -46,6 +47,8 @@ DLLLOCAL TypedHashDecl* init_hashdecl_ProcessResult(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_ResourceUsageInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_SystemMemoryInfo(QoreNamespace& ns);
 
+DLLLOCAL QoreEnumDecl* init_enum_ProcessSignalResult(QoreNamespace& ns);
+
 static void process_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // registered in the initialization function and not while static objects are constructed (see QoreForkHandler.h)
     if (process_register_fork_handlers()) {
@@ -58,6 +61,9 @@ static void process_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink
     hashdeclProcessResult = init_hashdecl_ProcessResult(ProcessNS);
     hashdeclResourceUsageInfo = init_hashdecl_ResourceUsageInfo(ProcessNS);
     hashdeclSystemMemoryInfo = init_hashdecl_SystemMemoryInfo(ProcessNS);
+
+    // the enum is the return type of methods of the Process class
+    enumProcessSignalResult = init_enum_ProcessSignalResult(ProcessNS);
 
     ProcessNS.addSystemClass(initProcessInputStreamClass(ProcessNS));
     ProcessNS.addSystemClass(initProcessOutputStreamClass(ProcessNS));

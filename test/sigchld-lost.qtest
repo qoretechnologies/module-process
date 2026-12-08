@@ -83,12 +83,14 @@ class SigchldLostTest inherits QUnit::Test {
         assertEq(5, p.exitCode());
     }
 
-    #! terminate() returns once the child has been killed
+    #! terminate() returns once the child has been killed, and the end of the child is reported
+    #! (terminate() does not wait for it: qoretechnologies/qore#8835)
     terminateTest() {
         Process p("/bin/sh", ("-c", "read x"));
         int pid = p.id();
         assertTrue(p.running());
         p.terminate();
+        assertTrue(p.wait(Bound));
         assertFalse(p.running());
         assertEq(SIGKILL, p.exitCode());
         assertFalse(Process::checkPid(pid));

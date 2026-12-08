@@ -1,0 +1,575 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::sendVerifiedSignal(), Process::terminateVerified() and Process::hasVerifiedSignals(): a signal is sent only
+# if it can only reach the process that the object refers to, and Process::terminate() does not wait for the end of
+# the process (qoretechnologies/qore#8835).
+#
+# The environment variable QORE_PROCESS_TEST_NO_PIDFD, set when a Process object is made, makes the object open no
+# process descriptor, so that the paths used without one (macOS, Linux before 5.3) are checked on Linux too.
+# QORE_PROCESS_TEST_REAP_LATCH names a FIFO that the background I/O thread of the object opens and reads to its end
+# once the child has ended, before it collects the end: the test then sees the child ended (a zombie) but not
+# collected, and controls when the end is collected.
+#
+# VERIFIED_SIGNAL_RACE_ITERATIONS sets the number of iterations of the race test in each mode (default 100).
+
+%modern
+
+%requires process
+%requires QUnit
+%requires FsUtil
+
+%exec-class VerifiedSignalTest
+
+class VerifiedSignalTest inherits QUnit::Test {
+    public {
+        #! a bound for waits that end at once unless the code under test is broken; long enough for valgrind
+        const Bound = 60s;
+
+        #! the test settings of the Process objects
+        const NoPidfdEnv = "QORE_PROCESS_TEST_NO_PIDFD";
+        const ReapLatchEnv = "QORE_PROCESS_TEST_REAP_LATCH";
+
+        #! the modes in which the started children are checked: with process descriptors where available, and
+        #! without any
+        const Modes = {
+            "pidfd": False,
+            "no-pidfd": True,
+        };
+    }
+
+    constructor() : QUnit::Test("VerifiedSignal", "1.0") {
+        addTestCase("a running started child is signaled", \startedSentTest());
+        addTestCase("a collected child is not signaled", \endedCollectedTest());
+        addTestCase("a zombie whose end the I/O thread holds", \zombieLatchTest());
+        addTestCase("a detached zombie", \detachedZombieTest());
+        addTestCase("signals race with the end and wait()", \raceTest());
+        addTestCase("a process attached with a process descriptor", \attachedPidfdTest());
+        addTestCase("a process attached without a process descriptor", \attachedNoPidfdTest());
+        addTestCase("a child reaped elsewhere", \reapedElsewhereTest());
+        addTestCase("errors", \errorTest());
+        addTestCase("terminate() on a stopped child", \terminateStoppedTest());
+        addTestCase("terminate() on a child in an uninterruptible wait", \terminateUninterruptibleTest());
+        set_return_value(main());
+    }
+
+    #! makes a Process object with the given test settings
+    static Process make(hash<auto> settings, code ctor) {
+        foreach hash<auto> i in (settings.pairIterator()) {
+            setenv(i.key, i.value);
+        }
+        on_exit {
+            foreach string key in (keys settings) {
+                unsetenv(key);
+            }
+        }
+        return ctor();
+    }
+
+    #! starts a child, with or without process descriptors
+    static Process start(bool no_pidfd, string cmd, softlist<auto> args = ()) {
+        return VerifiedSignalTest::make(no_pidfd ? {NoPidfdEnv: "1"} : {}, Process sub () {
+            return new Process(cmd, args);
+        });
+    }
+
+    #! reads the standard output of a process until the regular expression matches; returns the first capture
+    static *string readUntil(Process p, string regex, timeout bound = Bound) {
+        string out = "";
+        date deadline = now_us() + milliseconds(bound);
+        while (now_us() < deadline) {
+            *string s = p.readStdout(4096, 100ms);
+            if (s) {
+                out += s;
+            }
+            *list<*string> m = out.regexExtract(regex, RE_MultiLine);
+            if (m) {
+                return m[0] ?? "";
+            }
+            if (!s && !p.running() && !p.readStdout(4096)) {
+                break;
+            }
+        }
+        return NOTHING;
+    }
+
+    #! the state of a process, or NOTHING if it cannot be read
+    static *string state(int pid) {
+        try {
+            return Process::getInfo(pid).state;
+        } catch (hash<ExceptionInfo> ex) {
+        }
+    }
+
+    #! a running child is signaled; the end that the signal causes is reported
+    startedSentTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            foreach bool detached in ((False, True)) {
+                string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
+                Process p = VerifiedSignalTest::start(mode.value, "sleep", 60);
+                on_exit if (p.running()) {
+                    p.terminate();
+                    p.wait(Bound);
+                }
+                if (detached) {
+                    p.detach();
+                }
+                assertTrue(p.hasVerifiedSignals(), label + ": a started child has verified signals");
+                assertEq(ProcessSignalResult::Sent, p.sendVerifiedSignal(0), label + ": signal 0");
+                assertEq(ProcessSignalResult::Sent, p.sendVerifiedSignal(SIGTERM), label + ": SIGTERM");
+                assertTrue(p.wait(Bound), label + ": the child ends");
+                assertEq(SIGTERM, p.termSignal(), label + ": the child was ended by SIGTERM");
+                assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(SIGTERM), label + ": after the end");
+                assertTrue(p.hasVerifiedSignals(), label + ": verified signals after the end");
+            }
+        }
+    }
+
+    #! a child whose end has been collected by wait() is not signaled; its end status is unchanged
+    endedCollectedTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            foreach bool detached in ((False, True)) {
+                string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
+                Process p = VerifiedSignalTest::start(mode.value, "sh", ("-c", "exit 3"));
+                if (detached) {
+                    p.detach();
+                }
+                assertTrue(p.wait(Bound), label + ": the child ends");
+                assertEq(3, p.exitCode(), label + ": the exit code");
+                assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(SIGTERM), label + ": SIGTERM");
+                assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(0), label + ": signal 0");
+                assertEq(ProcessSignalResult::Ended, p.terminateVerified(), label + ": terminateVerified()");
+                assertEq(3, p.exitCode(), label + ": the exit code is unchanged");
+                assertEq(NOTHING, p.termSignal(), label + ": no signal ended the child");
+                assertTrue(p.hasVerifiedSignals(), label + ": verified signals");
+            }
+        }
+    }
+
+    #! the I/O thread watches the end of the child without collecting it, and collects it only under the lock under
+    #! which signals are sent: held at the latch, the child is a zombie that is signaled (it keeps its PID); once the
+    #! I/O thread has collected the end, no signal is sent
+    zombieLatchTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            TmpDir td("verified-signal-latch-");
+            string latch = td.path + DirSep + "latch";
+            assertEq(0, mkfifo(latch), mode.key + ": mkfifo");
+            hash<auto> settings = {ReapLatchEnv: latch};
+            if (mode.value) {
+                settings{NoPidfdEnv} = "1";
+            }
+            # the child exits when its standard input is closed, so it cannot end before the I/O thread watches it
+            Process p = VerifiedSignalTest::make(settings, Process sub () {
+                return new Process("sh", ("-c", "read x; exit 3"));
+            });
+            int pid = p.id();
+            # the I/O thread opens the FIFO for reading once the child has ended: the open for writing returns then
+            File f();
+            Counter opened(1);
+            *string error;
+            background sub () {
+                on_exit opened.dec();
+                try {
+                    f.open2(latch, O_WRONLY);
+                } catch (hash<ExceptionInfo> ex) {
+                    error = sprintf("%s: %s", ex.err, ex.desc);
+                }
+            }();
+            p.closeStdin();
+            if (opened.waitForZero(Bound)) {
+                # the I/O thread never opened it: the writer is released, and the test fails
+                File r();
+                r.open2(latch, O_RDONLY | O_NONBLOCK);
+                opened.waitForZero();
+                assertTrue(False, mode.key + ": the I/O thread holds the end of the child at the latch");
+                continue;
+            }
+            assertEq(NOTHING, error, mode.key + ": the latch is opened");
+            # the I/O thread has seen the end of the child and has not collected it
+            assertEq("Z", VerifiedSignalTest::state(pid), mode.key + ": the child is a zombie");
+            *ProcessSignalResult r = p.sendVerifiedSignal(0);
+            if (PlatformOS == "Linux") {
+                # the zombie keeps its PID: the signal reaches it
+                assertEq(ProcessSignalResult::Sent, r, mode.key + ": a signal to the zombie");
+            } else {
+                # kill() may not find a zombie (then its end is collected and Ended is returned)
+                assertTrue(r == ProcessSignalResult::Sent || r == ProcessSignalResult::Ended,
+                    mode.key + ": a signal to the zombie");
+            }
+            # the I/O thread now collects the end
+            f.close();
+            assertTrue(p.wait(Bound), mode.key + ": the end is reported");
+            assertEq(3, p.exitCode(), mode.key + ": the exit code");
+            assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(0), mode.key + ": after the end");
+            assertTrue(p.hasVerifiedSignals(), mode.key + ": verified signals");
+        }
+    }
+
+    #! a detached child that has ended is a zombie until running() or wait() collects it
+    detachedZombieTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            # the child runs until it is detached, so that its end is not collected by the I/O thread
+            Process p = VerifiedSignalTest::start(mode.value, "sleep", 60);
+            on_exit if (p.running()) {
+                p.terminate();
+                p.wait(Bound);
+            }
+            int pid = p.id();
+            p.detach();
+            assertEq(ProcessSignalResult::Sent, p.sendVerifiedSignal(SIGTERM), mode.key + ": SIGTERM");
+            # returns once the child is a zombie (it does not collect it)
+            Process::waitForTermination(pid);
+            assertEq("Z", VerifiedSignalTest::state(pid), mode.key + ": the child is a zombie");
+            *ProcessSignalResult r = p.sendVerifiedSignal(0);
+            assertTrue(r == ProcessSignalResult::Sent || r == ProcessSignalResult::Ended,
+                sprintf("%s: a signal to a zombie: %y", mode.key, r));
+            assertTrue(p.wait(Bound), mode.key + ": the child is collected");
+            assertEq(SIGTERM, p.termSignal(), mode.key + ": SIGTERM ended the child");
+            assertEq(ProcessSignalResult::Ended, p.sendVerifiedSignal(0), mode.key + ": a second signal");
+        }
+    }
+
+    #! one thread signals the child while it ends and another thread waits for it: each signal is sent or finds the
+    #! end, and once the wait has returned, only the end is found
+    raceTest() {
+        int iterations = (ENV.VERIFIED_SIGNAL_RACE_ITERATIONS ?? 100).toInt();
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            foreach bool detached in ((False, True)) {
+                string label = sprintf("%s%s", mode.key, detached ? " detached" : "");
+                hash<string, int> counts = {"sent": 0, "ended": 0};
+                for (int i = 0; i < iterations; ++i) {
+                    *string error = raceOnce(mode.value, detached, \counts);
+                    if (error) {
+                        assertEq(NOTHING, error, sprintf("%s: iteration %d", label, i));
+                        break;
+                    }
+                }
+                if (m_options.verbose) {
+                    printf("%s: %d iterations: %y\n", label, iterations, counts);
+                }
+                assertTrue(True, label + ": no signal was sent after the end had been collected");
+            }
+        }
+    }
+
+    #! runs one iteration of the race test; returns an error message, if any
+    private *string raceOnce(bool no_pidfd, bool detached, reference<hash<string, int>> counts) {
+        Process p = VerifiedSignalTest::start(no_pidfd, "sh", ("-c", "exit 0"));
+        if (detached) {
+            p.detach();
+        }
+        # 1 until the wait has returned
+        Counter waited(1);
+        Counter done(2);
+        *string error;
+        int sent;
+        int ended;
+        background sub () {
+            on_exit done.dec();
+            try {
+                bool seen_ended;
+                while (True) {
+                    # read before the call: a call made after the wait returned must find the end
+                    bool after_wait = !waited.getCount();
+                    *ProcessSignalResult r = p.sendVerifiedSignal(0);
+                    if (r == ProcessSignalResult::Ended) {
+                        seen_ended = True;
+                        ++ended;
+                        if (after_wait) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (r == ProcessSignalResult::Sent) {
+                        if (after_wait) {
+                            error = "Sent after wait() returned";
+                            break;
+                        }
+                        if (seen_ended) {
+                            error = "Sent after Ended";
+                            break;
+                        }
+                        ++sent;
+                        continue;
+                    }
+                    error = sprintf("unexpected result %y", r);
+                    break;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                error = sprintf("%s: %s", ex.err, ex.desc);
+            }
+        }();
+        background sub () {
+            on_exit {
+                waited.dec();
+                done.dec();
+            }
+            try {
+                if (!p.wait(Bound)) {
+                    error = "the child did not end";
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                error = sprintf("%s: %s", ex.err, ex.desc);
+            }
+        }();
+        done.waitForZero();
+        counts.sent += sent;
+        counts.ended += ended;
+        if (!error && p.exitCode()) {
+            error = sprintf("exit code %d", p.exitCode());
+        }
+        return error;
+    }
+
+    #! on Linux, a process attached by its PID is signaled through the process descriptor opened when it was
+    #! attached; once its parent has reaped it, no signal is sent
+    attachedPidfdTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("process descriptors are only available on Linux");
+        }
+        # the helper shell reaps its child, the process attached
+        Process h("sh", ("-c", "sleep 60 & echo \"pid $!\"; wait"));
+        on_exit if (h.running()) {
+            h.terminateTree();
+        }
+        *string pid = VerifiedSignalTest::readUntil(h, "^pid ([0-9]+)$");
+        assertNeq(NOTHING, pid, "the helper printed the PID of its child");
+        if (!pid) {
+            return;
+        }
+        Process a(pid.toInt());
+        if (!a.hasVerifiedSignals()) {
+            # ex: valgrind, which does not implement pidfd_send_signal(), or a kernel before Linux 5.3
+            assertEq(ProcessSignalResult::Unverifiable, a.sendVerifiedSignal(0));
+            testSkip("no process descriptor can be used to signal a process attached by its PID");
+        }
+        assertEq(ProcessSignalResult::Sent, a.sendVerifiedSignal(0), "signal 0");
+        assertEq(ProcessSignalResult::Sent, a.sendVerifiedSignal(SIGTERM), "SIGTERM");
+        # the helper ends once it has reaped its child
+        assertTrue(h.wait(Bound), "the helper ends");
+        assertEq(ProcessSignalResult::Ended, a.sendVerifiedSignal(SIGTERM), "after the end");
+        assertEq(ProcessSignalResult::Ended, a.terminateVerified(), "terminateVerified() after the end");
+        assertTrue(a.wait(Bound), "the wait for the attached process");
+        assertTrue(a.hasVerifiedSignals(), "verified signals after the end");
+    }
+
+    #! without a process descriptor (macOS, or on Linux with the test setting), a process attached by its PID is not
+    #! signaled: the signals that the shell traps show that none reached it
+    attachedNoPidfdTest() {
+        # SIGHUP and SIGKILL must not arrive; SIGUSR1, sent through the object that started the shell, ends it
+        Process h("sh", ("-c", "trap 'echo hup' HUP; trap 'echo usr1; exit 0' USR1; echo ready; "
+            "while :; do sleep 0.1; done"));
+        on_exit if (h.running()) {
+            h.terminate();
+            h.wait(Bound);
+        }
+        assertEq("ready", VerifiedSignalTest::readUntil(h, "^(ready)$"), "the shell is ready");
+        Process a = VerifiedSignalTest::make({NoPidfdEnv: "1"}, Process sub () {
+            return new Process(h.id());
+        });
+        assertFalse(a.hasVerifiedSignals(), "no verified signals without a process descriptor");
+        assertEq(ProcessSignalResult::Unverifiable, a.sendVerifiedSignal(SIGHUP), "SIGHUP");
+        assertEq(ProcessSignalResult::Unverifiable, a.sendVerifiedSignal(0), "signal 0");
+        assertEq(ProcessSignalResult::Unverifiable, a.terminateVerified(), "terminateVerified()");
+        assertTrue(h.running(), "the shell runs");
+        assertEq(ProcessSignalResult::Sent, h.sendVerifiedSignal(SIGUSR1), "SIGUSR1 through the started child");
+        assertTrue(h.wait(Bound), "the shell ends");
+        assertEq(0, h.exitCode(), "the shell exited after SIGUSR1, not by SIGKILL");
+        string out = h.readStdout(4096) ?? "";
+        assertEq("usr1\n", out, "only SIGUSR1 reached the shell");
+        assertEq(ProcessSignalResult::Unverifiable, a.sendVerifiedSignal(0), "after the end");
+    }
+
+    #! a child reaped with the static Process::terminate(int) is never signaled by the object
+    reapedElsewhereTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            # the I/O thread is held at the latch once the child has ended, so that the child is reaped elsewhere
+            # before the I/O thread can collect its end
+            TmpDir td("verified-signal-reaped-");
+            string latch = td.path + DirSep + "latch";
+            assertEq(0, mkfifo(latch), mode.key + ": mkfifo");
+            hash<auto> settings = {ReapLatchEnv: latch};
+            if (mode.value) {
+                settings{NoPidfdEnv} = "1";
+            }
+            Process p = VerifiedSignalTest::make(settings, Process sub () {
+                return new Process("sleep", 60);
+            });
+            int pid = p.id();
+            File f();
+            Counter opened(1);
+            *string error;
+            background sub () {
+                on_exit opened.dec();
+                try {
+                    f.open2(latch, O_WRONLY);
+                } catch (hash<ExceptionInfo> ex) {
+                    error = sprintf("%s: %s", ex.err, ex.desc);
+                }
+            }();
+            on_exit {
+                # releases the writer if the I/O thread never opened the latch
+                if (opened.getCount()) {
+                    File r();
+                    r.open2(latch, O_RDONLY | O_NONBLOCK);
+                    opened.waitForZero();
+                }
+                f.close();
+                p.wait(Bound);
+            }
+            assertTrue(p.sendSignal(SIGKILL), mode.key + ": SIGKILL");
+            if (opened.waitForZero(Bound)) {
+                assertTrue(False, mode.key + ": the I/O thread holds the end of the child at the latch");
+                continue;
+            }
+            assertEq(NOTHING, error, mode.key + ": the latch is opened");
+            assertEq("Z", VerifiedSignalTest::state(pid), mode.key + ": the child is a zombie");
+            # reaps the child
+            Process::terminate(pid);
+            *ProcessSignalResult r = p.sendVerifiedSignal(0);
+            assertTrue(r == ProcessSignalResult::Ended || r == ProcessSignalResult::Unverifiable,
+                sprintf("%s: the first signal: %y", mode.key, r));
+            r = p.sendVerifiedSignal(SIGTERM);
+            assertTrue(r == ProcessSignalResult::Ended || r == ProcessSignalResult::Unverifiable,
+                sprintf("%s: the second signal: %y", mode.key, r));
+            r = p.terminateVerified();
+            assertTrue(r == ProcessSignalResult::Ended || r == ProcessSignalResult::Unverifiable,
+                sprintf("%s: terminateVerified(): %y", mode.key, r));
+            # the I/O thread now finds the end collected elsewhere
+            f.close();
+            assertTrue(p.wait(Bound), mode.key + ": the wait");
+            assertThrows("PROCESS-STATUS-ERROR", \p.exitCode());
+            r = p.sendVerifiedSignal(0);
+            assertTrue(r == ProcessSignalResult::Ended || r == ProcessSignalResult::Unverifiable,
+                sprintf("%s: after the wait: %y", mode.key, r));
+            if (r == ProcessSignalResult::Unverifiable) {
+                assertFalse(p.hasVerifiedSignals(), mode.key + ": no verified signals after a reap elsewhere");
+            }
+        }
+    }
+
+    #! a signal that cannot be sent to a running process raises an exception
+    errorTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            Process p = VerifiedSignalTest::start(mode.value, "sleep", 60);
+            on_exit {
+                p.terminate();
+                p.wait(Bound);
+            }
+            assertThrows("PROCESS-SIGNAL-ERROR", \p.sendVerifiedSignal(), 100000);
+            assertTrue(p.running(), mode.key + ": the child runs");
+        }
+    }
+
+    #! terminate() and terminateVerified() return at once for a stopped child; its end is collected by wait()
+    terminateStoppedTest() {
+        foreach hash<auto> mode in (Modes.pairIterator()) {
+            foreach bool verified in ((False, True)) {
+                string label = sprintf("%s %s", mode.key, verified ? "terminateVerified()" : "terminate()");
+                Process p = VerifiedSignalTest::start(mode.value, "sleep", 60);
+                on_exit if (p.running()) {
+                    p.terminate();
+                    p.wait(Bound);
+                }
+                assertEq(ProcessSignalResult::Sent, p.sendVerifiedSignal(SIGSTOP), label + ": SIGSTOP");
+                if (verified) {
+                    assertEq(ProcessSignalResult::Sent, p.terminateVerified(), label);
+                } else {
+                    assertNothing(p.terminate(), label);
+                }
+                assertTrue(p.wait(Bound), label + ": the child ends");
+                assertEq(SIGKILL, p.termSignal(), label + ": SIGKILL ended the child");
+                assertEq(SIGKILL, p.exitCode(), label + ": the exit code");
+            }
+        }
+    }
+
+    #! on Linux, a process that reads from a FUSE file system that does not answer cannot end once it is killed (it
+    #! waits uninterruptibly for the answer): terminate() and terminateVerified() return without waiting for it, and
+    #! wait() collects its end once the file system aborts the read
+    terminateUninterruptibleTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("the blocking FUSE file system is only available on Linux");
+        }
+        if (!is_readable("/dev/fuse") || !is_writable("/dev/fuse")) {
+            testSkip("/dev/fuse cannot be opened");
+        }
+        if (!Process::searchPath("fusermount3") && !Process::searchPath("fusermount")) {
+            testSkip("fusermount3 and fusermount are not available");
+        }
+        if (!Process::searchPath("python3")) {
+            testSkip("python3 is not available");
+        }
+        TmpDir td("verified-signal-fuse-");
+        string mnt = td.path + DirSep + "mnt";
+        mkdir(mnt);
+        string script = get_script_dir() + DirSep + "fuse-blocked-read.py";
+        Process srv("python3", (script, mnt));
+        list<Process> readers = ();
+        on_exit {
+            # the end of stdin aborts the reads, so that the readers end, and unmounts the file system
+            srv.closeStdin();
+            foreach Process r in (readers) {
+                r.wait(Bound);
+            }
+            srv.wait(Bound);
+        }
+        *string line = VerifiedSignalTest::readUntil(srv, "^((mounted)|error .*)$");
+        if (!line) {
+            assertTrue(False, sprintf("the file system is mounted: %y", srv.readStderr(4096)));
+            return;
+        }
+        if (line != "mounted") {
+            testSkip("the FUSE file system cannot be mounted: " + line);
+        }
+        foreach bool verified in ((False, True)) {
+            string label = verified ? "terminateVerified()" : "terminate()";
+            Process r("cat", (mnt + DirSep + (verified ? "g" : "f"),));
+            readers += r;
+            *string pid = VerifiedSignalTest::readUntil(srv, sprintf("^read (%d)$", r.id()));
+            assertEq(string(r.id()), pid, label + ": the read of the reader is held");
+            # the call is made in another thread, so that the test does not hang if it waits for the reader
+            Counter returned(1);
+            *ProcessSignalResult result;
+            *string error;
+            background sub () {
+                on_exit returned.dec();
+                try {
+                    if (verified) {
+                        result = r.terminateVerified();
+                    } else {
+                        r.terminate();
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    error = sprintf("%s: %s", ex.err, ex.desc);
+                }
+            }();
+            if (returned.waitForZero(Bound)) {
+                assertTrue(False, label + " returns while the reader cannot end");
+                # the reads are aborted, so that the call returns
+                srv.closeStdin();
+                returned.waitForZero();
+                return;
+            }
+            assertEq(NOTHING, error, label + ": no exception");
+            if (verified) {
+                assertEq(ProcessSignalResult::Sent, result, label + ": SIGKILL was sent");
+            }
+            # the killed reader waits uninterruptibly for the answer to its read
+            date deadline = now_us() + milliseconds(Bound);
+            while (VerifiedSignalTest::state(r.id()) != "D" && now_us() < deadline) {
+                usleep(10ms);
+            }
+            assertEq("D", VerifiedSignalTest::state(r.id()), label + ": the killed reader is in an uninterruptible wait");
+            assertFalse(r.wait(100ms), label + ": the reader has not ended");
+            assertTrue(r.running(), label + ": the reader runs");
+        }
+        # the reads are aborted: the killed readers end
+        srv.closeStdin();
+        foreach Process r in (readers) {
+            assertTrue(r.wait(Bound), "the reader ends");
+            assertEq(SIGKILL, r.termSignal(), "SIGKILL ended the reader");
+        }
+        assertTrue(srv.wait(Bound), "the file system ends");
+        assertEq(0, srv.exitCode(), "the file system ends without an error");
+    }
+}

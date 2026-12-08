@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstddef>
 #include <functional>
 #include <future>
@@ -113,6 +114,20 @@ private:
 */
 DLLLOCAL extern std::atomic<unsigned> process_fork_generation;
 
+//! The result of ProcessPriv::sendVerifiedSignal() and ProcessPriv::terminateVerified()
+/** The values are those of the members of the ProcessSignalResult enum, in the order given there
+*/
+enum ProcessSignalResultCode : int {
+    //! an exception was raised
+    PSR_ERROR = -1,
+    //! the signal was delivered to the process that the object refers to
+    PSR_SENT = 0,
+    //! the process has ended; no signal was sent
+    PSR_ENDED = 1,
+    //! the object cannot tell that the PID still belongs to the process; no signal was sent
+    PSR_UNVERIFIABLE = 2,
+};
+
 //! Registers the fork handlers of ProcessPriv and of the Boost.Asio state it uses; returns -1 if there is no memory
 DLLLOCAL int process_priv_register_fork_handlers();
 
@@ -153,10 +168,27 @@ public:
 
     DLLLOCAL bool detach(ExceptionSink* xsink);
 
+    //! Sends SIGKILL to the process and returns; the end is collected by running() and wait()
     DLLLOCAL bool terminate(ExceptionSink* xsink);
 
     //! Send a signal to the child process.
     DLLLOCAL bool sendSignal(int sig, ExceptionSink* xsink);
+
+    //! Sends a signal only if it can only reach the process that the object refers to
+    /** @param sig the signal
+        @param err_name the exception raised if the signal cannot be sent to a process that still runs
+
+        @return a ProcessSignalResultCode
+    */
+    DLLLOCAL int sendVerifiedSignal(int sig, ExceptionSink* xsink, const char* err_name = "PROCESS-SIGNAL-ERROR");
+
+    //! Sends SIGKILL as with sendVerifiedSignal() and returns; the end is collected by running() and wait()
+    DLLLOCAL int terminateVerified(ExceptionSink* xsink) {
+        return sendVerifiedSignal(SIGKILL, xsink, "PROCESS-TERMINATE-ERROR");
+    }
+
+    //! Returns true if sendVerifiedSignal() can guarantee the identity of the process
+    DLLLOCAL bool hasVerifiedSignals(ExceptionSink* xsink);
 
     //! Read up to \c n bytes from process's stderr.
     DLLLOCAL QoreStringNode* readStderr(size_t n, ExceptionSink* xsink);
@@ -736,8 +768,6 @@ private:
         }
     };
 
-    DLLLOCAL void setExitCode(boost::system::error_code ec, int e);
-
     //! Child process.
     bp::process* m_process = nullptr;
 
@@ -771,6 +801,16 @@ private:
 
     //! Pipe used for reading child process's stderr.
     boost::asio::readable_pipe m_err_pipe;
+
+    //! Becomes readable when a child started by this object ends, without collecting its end; used by the I/O thread
+    /** A process descriptor (pidfd) on Linux, a kqueue with an \c EVFILT_PROC / \c NOTE_EXIT event on macOS; not open
+        where neither can be opened, when the end of the child is polled with @ref m_end_timer.  The I/O thread then
+        collects the end under mtx_process_status (see onEndWatch()).  Used only in the I/O thread once it runs.
+    */
+    boost::asio::posix::stream_descriptor m_end_watch;
+
+    //! Polls for the end of a child started by this object where @ref m_end_watch cannot be used; I/O thread only
+    boost::asio::steady_timer m_end_timer;
 
     //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
     QoreThreadLock m_async_write_lck;
@@ -872,6 +912,29 @@ private:
     */
     bool reaped = false;
 
+    //! True while sendVerifiedSignal() can tell that the PID belongs to the process; lock: mtx_process_status
+    /** Set for a child started by this object, whose end is collected only under mtx_process_status: a signal sent
+        under the lock before the end was collected reaches the child, or its zombie, which keeps its PID.  Cleared
+        when the child is found reaped elsewhere (ECHILD).  For a process attached by its PID, set only if a process
+        descriptor (@ref signal_fd) could be opened and used for it.
+    */
+    bool verified_signals = false;
+
+    //! True if the process descriptors of the object are not opened; read from an environment variable
+    //! (QORE_PROCESS_TEST_NO_PIDFD) when the object is made, so that tests can check the paths used without them
+    bool test_no_pidfd = false;
+
+    //! The path of a FIFO that the I/O thread opens for reading and reads until its end once the child has ended and
+    //! before it collects the end; read from an environment variable (QORE_PROCESS_TEST_REAP_LATCH), for tests only
+    std::string test_reap_latch;
+
+    //! Reads the test settings above from the environment
+    DLLLOCAL void readTestSettings();
+
+    //! Opens a process descriptor for the given process, or returns -1 if it cannot be opened, or on platforms
+    //! without them
+    DLLLOCAL int openPidFd(int pid) const;
+
     //! A process descriptor (pidfd) of the process, through which it is signaled; lock: mtx_process_status
     /** Opened on Linux when the process is started (before anything can reap it) or attached by its PID, and closed
         when it is reaped; a signal sent through it can only reach that process, even if its PID has been reused.  -1
@@ -887,6 +950,38 @@ private:
 
     //! Marks the process as reaped, taking mtx_process_status
     DLLLOCAL void markReaped();
+
+    //! Marks the process as reaped elsewhere (ECHILD for a child started by this object); mtx_process_status must
+    //! be held
+    /** The object can no longer tell that the PID belongs to the process, so @ref verified_signals is cleared
+    */
+    DLLLOCAL void setReapedElsewhere();
+
+    //! Collects the end of a child of this process if it has ended, without blocking; mtx_process_status must be held
+    /** @return 1 if the end has been collected now or before, or the child was found reaped elsewhere, 0 if it has
+        not ended, or -1 with \c errno set for an error
+    */
+    DLLLOCAL int reapLocked(int pid);
+
+    //! Waits until a child started by this object ends and collects it under mtx_process_status
+    /** The end is waited for without the lock and without collecting it (\c waitid() with \c WNOWAIT); it is
+        collected with reapLocked().  Called only when the I/O thread does not watch the child.
+
+        @return true if the end has been collected, or the child was found reaped elsewhere; false if an exception
+        was raised
+    */
+    DLLLOCAL bool reapBlocking(int pid, ExceptionSink* xsink);
+
+    //! Sends a signal as described for sendVerifiedSignal(); mtx_process_status must be held
+    /** @param err set to the error if PSR_ERROR is returned
+
+        @return a ProcessSignalResultCode
+    */
+    DLLLOCAL int signalVerifiedLocked(int pid, int sig, int& err);
+
+    //! Waits until the end of the process killed by terminate() has been collected, as terminate() did before it
+    //! stopped waiting; used by terminateTree()
+    DLLLOCAL bool waitKilledEnd(ExceptionSink* xsink);
 
     //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
     DLLLOCAL void releaseProcess();
@@ -915,24 +1010,51 @@ private:
     DLLLOCAL void setEndStatus(int status);
 
     //! Sets exit_code and term_signal from the status that the process object collected, if it has collected one
-    /** mtx_process_status must be held.  The process object collects the end under the lock in terminate() and in
-        running() for a process that no I/O thread waits for.  When the I/O thread has stopped waiting for a child
-        without reporting its end, wait() and running() collect it without the lock (the wait of wait() blocks until
-        the process ends) and read the status under the lock afterwards; a terminate() in another thread at the same
-        time can then collect it too, and only one of the waits gets the status.
+    /** mtx_process_status must be held.  The process object (bp::process) collects the end only in running(), under
+        the lock, for a process that no I/O thread waits for; every other collection of the end of a child started by
+        this object is made with reapLocked(), also under the lock.
     */
     DLLLOCAL void setCollectedEndStatus();
 
     //! Running flag; lock: mtx_process_status, cond: cond_process_status
     bool running_flag = false;
 
-    //! True while the background I/O thread runs the asio context, in which the child is waited for
-    /** While it is set, only the I/O thread reaps the child, with the asynchronous wait of the process object, which
-        reports the end with setExitCode(); other threads wait for the report (waitForEndReport()): the process object
-        is not thread-safe, and its synchronous waits (wait(), running(), terminate()) would reap the child and write
-        its exit status while the I/O thread does.  lock: mtx_process_status, cond: cond_process_status
+    //! True while the background I/O thread runs the asio context, in which the end of the child is watched
+    /** While it is set, the I/O thread watches the end of the child (onEndWatch()), collects it under the lock and
+        reports it; other threads that need the end wait for the report (waitForEndReport()).  Any thread may collect
+        the end of a child that has ended under the lock (reapLocked()), and the I/O thread then only reports it.
+        lock: mtx_process_status, cond: cond_process_status
     */
     bool io_running = false;
+
+    //! Starts watching the end of the child in the I/O thread; called before the I/O thread is started
+    DLLLOCAL void startEndWatch();
+
+    //! Checks the end of the child at the next interval of @ref m_end_timer; I/O thread only
+    DLLLOCAL void armEndTimer();
+
+    //! Called in the I/O thread when @ref m_end_watch or @ref m_end_timer completes
+    /** If the child has ended, its end is collected under mtx_process_status and reported with reportEndLocked();
+        otherwise the end is checked again later.
+
+        @param ec the error of the wait
+        @param from_watch true if @ref m_end_watch completed, false for @ref m_end_timer
+    */
+    DLLLOCAL void onEndWatch(const boost::system::error_code& ec, bool from_watch);
+
+    //! Cancels the watch of the end of the child; I/O thread only (posted by detach())
+    DLLLOCAL void cancelEndWatch();
+
+    //! The I/O thread no longer watches the end of the child: it has been collected, or the child has been detached;
+    //! mtx_process_status must be held
+    DLLLOCAL void reportEndLocked();
+
+    //! Test hook: waits until the FIFO in @ref test_reap_latch has been opened for writing and closed, once the child
+    //! has ended; I/O thread only
+    /** @return false if the child has not ended yet: the latch is not used, and the end of the child must not be
+        collected before the next check, as the child may end meanwhile
+    */
+    DLLLOCAL bool holdReapLatch();
 
     //! Waits until the I/O thread has reported the end of the child, or no longer runs the asio context
     /** @param lock holds mtx_process_status

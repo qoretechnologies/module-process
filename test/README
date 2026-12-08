@@ -87,3 +87,21 @@ The test interposer (parent-exit-kill-fixture.c, preloaded) kills the parent fro
 ("before") and at setpgid() ("during") on Linux, and on macOS from the child at the fork() of its watcher ("before")
 and from the watcher at its kqueue() ("during").  The ends of the processes are waited for with a process descriptor
 (Linux) or a kqueue (macOS).
+
+verified-signal.qtest checks Process::sendVerifiedSignal(), Process::terminateVerified() and
+Process::hasVerifiedSignals(), and that Process::terminate() does not wait for the end of the process
+(qoretechnologies/qore#8835).  Two environment variables, read when a Process object is made, are for tests only:
+
+- QORE_PROCESS_TEST_NO_PIDFD (any non-empty value): the object opens no process descriptor (pidfd_open()), so that
+  the paths used without one (macOS, Linux before 5.3) are checked on Linux too: a child started by the object is
+  signaled by its PID, its end is polled by the background I/O thread, and a process attached by its PID cannot be
+  verified
+- QORE_PROCESS_TEST_REAP_LATCH (the path of a FIFO): once the child started by the object has ended, its background
+  I/O thread opens the FIFO for reading and reads it to its end before it collects the end of the child, so that a
+  test can check the child while it is a zombie whose end has not been collected, without timing
+
+On Linux, the case of a child that cannot end once it has been killed mounts a FUSE file system that never answers a
+read (fuse-blocked-read.py, with fusermount3 or fusermount, which need no root where /dev/fuse can be opened); a
+reader of it that is killed waits uninterruptibly (D state) until the file system aborts the read.  The case is
+skipped where /dev/fuse, fusermount or python3 is not available.  Set VERIFIED_SIGNAL_RACE_ITERATIONS to change the
+number of iterations of the race case in each mode (default 100), for example under valgrind or ThreadSanitizer.

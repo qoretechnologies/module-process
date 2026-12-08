@@ -137,6 +137,23 @@
     - The \c kill_on_parent_exit option is supported on macOS too: a watcher process that the child starts
       before it runs the command kills the child's process group when the parent process ends, however it ends
       (<a href="https://github.com/qoretechnologies/qore/issues/8398">issue 8398</a>)
+    - Added @ref Qore::Process::Process::sendVerifiedSignal() "Process::sendVerifiedSignal()",
+      @ref Qore::Process::Process::terminateVerified() "Process::terminateVerified()" and
+      @ref Qore::Process::Process::hasVerifiedSignals() "Process::hasVerifiedSignals()": a signal is sent only if it
+      can only reach the process that the object refers to, and the
+      @ref Qore::Process::ProcessSignalResult "ProcessSignalResult" returned tells whether it was sent, the process
+      has ended, or the identity of the process cannot be verified (a process attached by its PID without a process
+      descriptor, as on macOS, or a child reaped elsewhere); the background thread of a process now collects the end
+      of the child under the lock under which the child is signaled, so that no signal can reach a reused PID
+      (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
+    - <b>Behaviour change:</b> @ref Qore::Process::Process::terminate() "Process::terminate()" no longer blocks: it
+      sends \c SIGKILL and returns, and the end of the process is collected by
+      @ref Qore::Process::Process::wait() "wait()" and @ref Qore::Process::Process::running() "running()".  Process
+      2.x callers that read @ref Qore::Process::Process::exitCode() "exitCode()" or
+      @ref Qore::Process::Process::running() "running()" right after \c terminate() must call \c wait() first.
+      Previously, for a process that was not detached, \c terminate() returned only once the end of the process had
+      been collected, and a process that could not end (ex: in an uninterruptible wait) blocked the caller
+      indefinitely (<a href="https://github.com/qoretechnologies/qore/issues/8835">issue 8835</a>)
 
     - Documentation builds use public Qore declarations with current CMake and Doxygen.
 
