@@ -4847,10 +4847,11 @@ static int process_tree_read_parents(std::unordered_map<pid_t, pid_t>& parents, 
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
             parents[pids[i]] = static_cast<pid_t>(info.pbi_ppid);
         } else {
-            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, and with EPERM for a process of
-            // another user, which sysctl() still reports (qoretechnologies/qore#8976, qoretechnologies/qore#8980)
+            // proc_pidinfo() fails with ESRCH for a zombie and an exiting process, which sysctl() still reports
+            // (qoretechnologies/qore#8976); a process of another user (EPERM) is left out, as it may not be signaled,
+            // and the tree would wait for its end
             struct kinfo_proc kp;
-            if (darwin_bsdinfo_refused(errno) && darwin_read_kinfo(pids[i], kp) > 0) {
+            if (errno == ESRCH && darwin_read_kinfo(pids[i], kp) > 0) {
                 parents[pids[i]] = kp.kp_eproc.e_ppid;
             }
         }

@@ -2127,10 +2127,11 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
 
     @note
     - implemented on Linux (<tt>/proc</tt>) and macOS (<tt>proc_pidinfo()</tt>, and <tt>sysctl()</tt> for a process
-      that has ended or is exiting)
+      that has ended or is exiting, and, unless the caller is root, for a process of another user)
     - a zombie (a process that has ended and whose parent has not collected its end yet) is reported with the state
       \c Z and the parent, group, user and start time that it had; on macOS its name is its short name (at most 16
-      bytes), as the kernel keeps no other for it
+      bytes), as the kernel keeps no other for it; the same applies on macOS to a process of another user, unless the
+      caller is root
 
     @see HAVE_PROCESS_GETINFO
 
