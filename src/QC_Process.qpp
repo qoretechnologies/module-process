@@ -1893,7 +1893,8 @@ printf("Child processes: %y\n", children);
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
 
-    @note On Linux, this uses /proc/PID/task/PID/children if available, otherwise scans /proc
+    @note On Linux, this reads the children of every thread of the process (/proc/PID/task/TID/children) if
+    available, otherwise scans /proc
 */
 list<int> Process::getChildPids() {
     return priv->getChildPids(xsink);
