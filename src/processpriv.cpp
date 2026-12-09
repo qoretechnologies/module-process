@@ -1409,12 +1409,13 @@ void ProcessPriv::processArgs(const QoreListNode* arguments, std::vector<std::st
     }
 }
 
-void ProcessPriv::prepareStdinBuffer() {
+size_t ProcessPriv::prepareStdinBuffer() {
     // fill stdin vector
-    m_in_buf.extract(m_in_vec, 4096);
+    size_t n = m_in_buf.extract(m_in_vec, 4096);
 
     // create new ASIO buffer
     m_in_asiobuf = boost::asio::buffer(m_in_vec);
+    return n;
 }
 
 void ProcessPriv::prepareClosures() {
@@ -1471,8 +1472,7 @@ void ProcessPriv::prepareClosures() {
         }
 
         // check if there is new data ready to be written
-        if (m_in_buf.size()) {
-            prepareStdinBuffer();
+        if (prepareStdinBuffer()) {
             boost::asio::async_write(m_in_pipe, m_in_asiobuf, m_on_stdin_complete);
             return;
         }
@@ -2926,24 +2926,27 @@ void ProcessPriv::stopStdinFeeder() {
 }
 
 void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
-    stopStdinFeeder();
+    {
+        std::lock_guard<std::mutex> flck(m_finalize_mtx);
+        stopStdinFeeder();
 
-    // the asio context is stopped in the process handler unless the process has been detached
-    if (detached_pid) {
-        m_asio_ctx.stop();
-        try {
-            m_asio_ctx.run();
-        } catch (const std::exception& ex) {
-            printd(0, "exception in m_asio_ctx.run() in ProcessPriv::finalizeStreams(): %s", ex.what());
+        // the asio context is stopped in the process handler unless the process has been detached
+        if (detached_pid) {
+            m_asio_ctx.stop();
+            try {
+                m_asio_ctx.run();
+            } catch (const std::exception& ex) {
+                printd(0, "exception in m_asio_ctx.run() in ProcessPriv::finalizeStreams(): %s", ex.what());
+            }
         }
-    }
 
-    // wait for futures
-    if (m_stdin_feeder_future.valid()) {
-        m_stdin_feeder_future.get();
-    }
-    if (!m_out_vec.empty() && m_asio_ctx_run_future.valid()) {
-        m_asio_ctx_run_future.get();
+        // wait for futures
+        if (m_stdin_feeder_future.valid()) {
+            m_stdin_feeder_future.get();
+        }
+        if (!m_out_vec.empty() && m_asio_ctx_run_future.valid()) {
+            m_asio_ctx_run_future.get();
+        }
     }
 
     stream_cnt.waitForZero(xsink);
@@ -3904,8 +3907,10 @@ void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
     if (m_async_write_running)
         return;
 
-    // if there is not, start a new one
-    prepareStdinBuffer();
+    // if there is not, start a new one if data is still pending in m_in_buf
+    if (!prepareStdinBuffer()) {
+        return;
+    }
     boost::asio::async_write(m_in_pipe, m_in_asiobuf, m_on_stdin_complete);
     ++m_async_write_running;
 }
