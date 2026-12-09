@@ -1,0 +1,174 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%requires Util
+%requires process
+
+%exec-class ConcurrentWriteWaitTest
+
+#! Regression and stress test for qore#8900:
+#! - F2: concurrent Process::write() vs async write-completion handler reading InputBuffer::size()
+#! - F1: concurrent Process::wait() calls racing in ProcessPriv::finalizeStreams() on std::future::get()
+class ConcurrentWriteWaitTest inherits QUnit::Test {
+    constructor() : Test("ConcurrentWriteWaitTest", "1.0", \ARGV) {
+        addTestCase("F2: concurrent write() stress test with small and large chunks", \testConcurrentWrites());
+        addTestCase("F1: concurrent wait() stress test (without and with stdin stream)", \testConcurrentWait());
+        set_return_value(main());
+    }
+
+    testConcurrentWrites() {
+        # Test both small chunks (high frequency write/completion overlap) and >4KB chunks
+        foreach list<int> cfg in (((4, 150, 64), (4, 40, 5000))) {
+            int nthreads = cfg[0];
+            int writes_per_thread = cfg[1];
+            int chunk_size = cfg[2];
+            int expected_bytes = nthreads * writes_per_thread * chunk_size;
+
+            Process p("cat");
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                }
+                p.wait();
+            }
+
+            # Reader thread drains stdout so the pipe never fills and deadlocks
+            int read_bytes = 0;
+            Counter reader_done(1);
+            *hash<ExceptionInfo> reader_ex;
+            background sub () {
+                on_exit reader_done.dec();
+                try {
+                    while (True) {
+                        *binary b = p.readStdoutBinary(65536, 50);
+                        if (b) {
+                            read_bytes += b.size();
+                        } else if (!p.running()) {
+                            # drain any remaining buffered bytes after exit
+                            while (*binary tail = p.readStdoutBinary(65536)) {
+                                read_bytes += tail.size();
+                            }
+                            break;
+                        }
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    reader_ex = ex;
+                }
+            }();
+
+            # Synchronize writer threads so they hammer write() simultaneously
+            Mutex start_m();
+            Condition start_c();
+            bool go = False;
+            Counter ready(nthreads);
+            Counter writers_done(nthreads);
+            Mutex err_m();
+            list<hash<ExceptionInfo>> writer_errs = ();
+
+            string payload = strmul("x", chunk_size);
+            for (int t = 0; t < nthreads; ++t) {
+                background sub () {
+                    on_exit writers_done.dec();
+                    ready.dec();
+                    {
+                        AutoLock al(start_m);
+                        while (!go) {
+                            start_c.wait(start_m);
+                        }
+                    }
+                    try {
+                        for (int i = 0; i < writes_per_thread; ++i) {
+                            p.write(payload);
+                        }
+                    } catch (hash<ExceptionInfo> ex) {
+                        AutoLock al(err_m);
+                        writer_errs += ex;
+                    }
+                }();
+            }
+
+            ready.waitForZero();
+            {
+                AutoLock al(start_m);
+                go = True;
+                start_c.broadcast();
+            }
+
+            writers_done.waitForZero();
+            p.closeStdin();
+            p.wait();
+            reader_done.waitForZero();
+
+            assertEq((), writer_errs, sprintf("no writer errors (chunk=%d)", chunk_size));
+            assertNothing(reader_ex, sprintf("no reader error (chunk=%d)", chunk_size));
+            assertEq(0, p.exitCode(), sprintf("cat exited 0 (chunk=%d)", chunk_size));
+            assertEq(expected_bytes, read_bytes, sprintf("all %d bytes echoed (chunk=%d)", expected_bytes, chunk_size));
+        }
+    }
+
+    testConcurrentWait() {
+        int iterations = 25;
+        int waiters = 4;
+
+        for (int iter = 0; iter < iterations; ++iter) {
+            bool use_stdin_stream = (iter % 2 == 1);
+            Process p = use_stdin_stream
+                ? new Process("cat", (), {"stdin": new StringInputStream("hello-wait-" + string(iter))})
+                : new Process("/bin/sh", ("-c", "echo ok-" + string(iter)));
+
+            Mutex start_m();
+            Condition start_c();
+            bool go = False;
+            Counter ready(waiters);
+            Counter done(waiters);
+            Mutex err_m();
+            list<hash<ExceptionInfo>> errs = ();
+
+            for (int w = 0; w < waiters; ++w) {
+                bool timed = (w % 2 == 1);
+                background sub () {
+                    on_exit done.dec();
+                    ready.dec();
+                    {
+                        AutoLock al(start_m);
+                        while (!go) {
+                            start_c.wait(start_m);
+                        }
+                    }
+                    try {
+                        if (timed) {
+                            bool ok = p.wait(10000);
+                            if (!ok) {
+                                AutoLock al(err_m);
+                                errs += <ExceptionInfo>{"err": "WAIT-TIMEOUT", "desc": "timed wait returned False"};
+                            }
+                        } else {
+                            p.wait();
+                        }
+                    } catch (hash<ExceptionInfo> ex) {
+                        AutoLock al(err_m);
+                        errs += ex;
+                    }
+                }();
+            }
+
+            ready.waitForZero();
+            {
+                AutoLock al(start_m);
+                go = True;
+                start_c.broadcast();
+            }
+
+            done.waitForZero();
+            assertEq((), errs, sprintf("no concurrent wait() errors (iter=%d, stdin_stream=%y)", iter,
+                use_stdin_stream));
+            assertEq(0, p.exitCode(), sprintf("child exited 0 (iter=%d)", iter));
+            string expected = use_stdin_stream ? ("hello-wait-" + string(iter)) : ("ok-" + string(iter) + "\n");
+            assertEq(expected, p.readStdout(1024), sprintf("stdout intact (iter=%d)", iter));
+        }
+    }
+}

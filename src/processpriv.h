@@ -325,8 +325,8 @@ private:
     //! Process exe arguments passed through constructor.
     DLLLOCAL void processArgs(const QoreListNode* arguments, std::vector<std::string>& out);
 
-    //! Prepare stdin ASIO buffer for use in async_write operation.
-    DLLLOCAL void prepareStdinBuffer();
+    //! Prepare stdin ASIO buffer for use in async_write operation; returns the number of bytes extracted.
+    DLLLOCAL size_t prepareStdinBuffer();
 
     DLLLOCAL void prepareClosures();
 
@@ -450,6 +450,7 @@ private:
 
         //! Get size of data currently in buffer.
         DLLLOCAL size_t size() {
+            std::lock_guard<std::mutex> lock(m_mtx);
             return m_buf.size();
         }
 
@@ -811,6 +812,9 @@ private:
 
     //! Polls for the end of a child started by this object where @ref m_end_watch cannot be used; I/O thread only
     boost::asio::steady_timer m_end_timer;
+
+    //! Mutex serializing finalizeStreams() future joins across concurrent wait() callers (qore#8900)
+    std::mutex m_finalize_mtx{};
 
     //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
     QoreThreadLock m_async_write_lck;
