@@ -221,8 +221,16 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             \testDeterministicDetachDuringWait());
         addTestCase("S2'/S3': deferral fault hooks (alloc, thread, register) do not abort or segfault",
             \testDeferralFaultHooks());
-        addTestCase("S5: main thread exiting while deferred destroy is pending",
+        addTestCase("S5/F3: main thread exiting while deferred destroy is pending runs stream destructor",
             \testMainExitDuringDeferredDestroy());
+        addTestCase("F2: synchronous destructor does not hold constructor_serializer across finalizeStreams()",
+            \testSyncDestructorDoesNotHoldSerializerAcrossFinalize());
+        addTestCase("F4: register_failed resets on subsequent deferred destroy",
+            \testRegisterFailedResetsOnSubsequentDefer());
+        addTestCase("B1/fu5: concurrent deferred destroy while reaper is busy runs both stream destructors (20x)",
+            \testConcurrentDeferredDestroyWhileReaperBusy());
+        addTestCase("S1/S2/fu5: deterministic reaper attach hold point blocks caller until Program attach",
+            \testReaperAttachHoldPointDeterministic());
         set_return_value(main());
     }
 
@@ -893,8 +901,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
     }
 
     testDeferralFaultHooks() {
-        # S2'/S3': Inject allocation failure, thread creation failure, and foreign-thread registration failure
+        # S2'/S3'/F1: Inject allocation failure, thread creation failure, and foreign-thread registration failure
         # on the deferred destruction path in isolated child processes; none may abort or segfault.
+        # Stream S defines a Qore destructor() and main drops its reference to s so that a mutant running
+        # finalizeStreams()/deref() on an unregistered thread (M16) segfaults (rc=139) instead of silently passing.
         foreach string mode in ("alloc", "thread", "register") {
             string script = sprintf(
 "%modern\n"
@@ -902,6 +912,7 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "setenv(\"QORE_PROCESS_TEST_DEFER_FAIL\", \"%s\");\n"
 "class S inherits OutputStream {\n"
 "    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); }\n"
+"    destructor() { stderr.printf(\"STREAM_DTOR_RAN\\n\"); }\n"
 "    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
 "    close() {}\n"
 "    write(binary d) {\n"
@@ -918,23 +929,38 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "p.write(\"go\\n\");\n"
 "Counter c = s.c;\n"
 "remove p;\n"
+"remove s;\n"
 "c.waitForZero();\n", mode);
             hash<auto> res = runSubprocessScript(script);
             assertFalse(res.signalled, sprintf("deferral fault mode=%s must not crash/abort (stderr=%y)",
                 mode, res.stderr));
             assertEq(0, res.exit_code, sprintf("deferral fault mode=%s exited cleanly (stderr=%y)",
                 mode, res.stderr));
+            assertFalse(res.stderr.find("STREAM_DTOR_RAN") >= 0,
+                sprintf("deferral fault mode=%s must abandon without running Qore stream destructor (stderr=%y)",
+                    mode, res.stderr));
         }
     }
 
     testMainExitDuringDeferredDestroy() {
-        # S5: Main thread exits immediately while a deferred destroy is in flight (exercises registration
-        # handshake keeping qore_cleanup() from tearing down QorePrograms prematurely).
-        string script =
+        # S5/F3: Main thread exits immediately while a deferred destroy is in flight; the reaper's registration
+        # and QoreExternalProgramContextHelper handshake holds the owning Program alive so S::destructor()
+        # completes cleanly before Program teardown (kills mutant M12).
+        TmpDir td("main-exit-defer-");
+        for (int i = 0; i < 5; ++i) {
+            string marker = td.path + DirSep + sprintf("dtor-%d.txt", i);
+            string script = sprintf(
 "%modern\n"
 "%requires process\n"
 "class S inherits OutputStream {\n"
-"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); }\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); string mk; }\n"
+"    constructor(string m_) { mk = m_; }\n"
+"    destructor() {\n"
+"        File f();\n"
+"        f.open2(mk, O_CREAT | O_WRONLY | O_TRUNC);\n"
+"        f.write(\"DTOR_RAN\\n\");\n"
+"        f.close();\n"
+"    }\n"
 "    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
 "    close() {}\n"
 "    write(binary d) {\n"
@@ -945,19 +971,334 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "        delete p;\n"
 "    }\n"
 "}\n"
-"S s();\n"
+"S s(%y);\n"
 "Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
 "s.setp(p);\n"
 "p.write(\"go\\n\");\n"
 "Counter c = s.c;\n"
 "remove p;\n"
-"c.waitForZero();\n";
-        for (int i = 0; i < 5; ++i) {
+"remove s;\n"
+"c.waitForZero();\n", marker);
             hash<auto> res = runSubprocessScript(script);
             assertFalse(res.signalled, sprintf("main exit during deferred destroy iter=%d must not crash (stderr=%y)",
                 i, res.stderr));
             assertEq(0, res.exit_code, sprintf("main exit during deferred destroy iter=%d exited 0 (stderr=%y)",
                 i, res.stderr));
+            assertTrue(is_file(marker), sprintf("stream destructor must have run before exit (iter=%d)", i));
+            assertEq("DTOR_RAN\n", ReadOnlyFile::readTextFile(marker),
+                sprintf("stream destructor wrote marker (iter=%d)", i));
+        }
+    }
+
+    testSyncDestructorDoesNotHoldSerializerAcrossFinalize() {
+        # F2: Deterministic hold-point test (zero sleeps) verifying that the synchronous Process::destructor()
+        # does NOT hold constructor_serializer across finalizeStreams() (kills mutant M15).
+        TmpDir td("sync-dtor-fin-");
+        string fifo_path = td.path + DirSep + "fin-enter";
+        assertEq(0, mkfifo(fifo_path), "mkfifo");
+
+        string script = sprintf(
+"%modern\n"
+"%requires process\n"
+"class S inherits OutputStream {\n"
+"    public { Counter cb_entered(1); Counter allow_construct(1); *int child_ec; *hash<ExceptionInfo> ex; bool done; }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        cb_entered.dec();\n"
+"        allow_construct.waitForZero();\n"
+"        try {\n"
+"            Process p2(\"/bin/sh\", (\"-c\", \"exit 7\"));\n"
+"            p2.wait();\n"
+"            child_ec = p2.exitCode();\n"
+"        } catch (hash<ExceptionInfo> e) {\n"
+"            ex = e;\n"
+"        }\n"
+"    }\n"
+"}\n"
+"File f();\n"
+"f.open2(%y, O_RDWR);\n"
+"on_exit f.close();\n"
+"S s();\n"
+"*Process p;\n"
+"{\n"
+"    setenv(\"QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO\", %y);\n"
+"    on_exit unsetenv(\"QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO\");\n"
+"    p = new Process(\"/bin/sh\", (\"-c\", \"read l; echo hi\"), {\"stdout\": s});\n"
+"}\n"
+"p.write(\"go\\n\");\n"
+"s.cb_entered.waitForZero();\n"
+"Counter dtor_done(1);\n"
+"background sub () {\n"
+"    on_exit dtor_done.dec();\n"
+"    delete p;\n"
+"}();\n"
+"binary sig = f.readBinary(1);\n"
+"if (sig.size() != 1) { stderr.printf(\"BAD_SIG\\n\"); exit(2); }\n"
+"s.allow_construct.dec();\n"
+"dtor_done.waitForZero();\n"
+"if (s.ex) { stderr.printf(\"EX: %%y\\n\", s.ex); exit(3); }\n"
+"if (s.child_ec != 7) { stderr.printf(\"BAD_EC: %%y\\n\", s.child_ec); exit(4); }\n",
+            fifo_path, fifo_path);
+        Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
+        bool done = child.wait(15s);
+        if (!done) {
+            child.terminate();
+            child.wait(5s);
+        }
+        string err = child.readStderr(4096) ?? "";
+        assertTrue(done, sprintf("synchronous destructor + callback construct must not deadlock (stderr=%y)", err));
+        assertFalse(child.signalled(), sprintf("child must not crash (stderr=%y)", err));
+        assertEq(0, child.exitCode(), sprintf("child exited 0 with replacement Process exit code 7 (stderr=%y)", err));
+    }
+
+    testRegisterFailedResetsOnSubsequentDefer() {
+        # F4: After a failed foreign-thread registration sets failed_seq, a subsequent deferred destroy
+        # (with registration working) must NOT be woken by the prior failure and must still wait for
+        # registration + Program attach before returning, so the second stream's destructor runs cleanly
+        # at main-thread exit.
+        TmpDir td("reg-fail-reset-");
+        for (int i = 0; i < 5; ++i) {
+            string marker = td.path + DirSep + sprintf("dtor2-%d.txt", i);
+            string script = sprintf(
+"%modern\n"
+"%requires process\n"
+"class S1 inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); }\n"
+"    destructor() { stderr.printf(\"S1_DTOR_UNEXPECTED\\n\"); }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit c.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"class S2 inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); string mk; }\n"
+"    constructor(string m_) { mk = m_; }\n"
+"    destructor() {\n"
+"        File f();\n"
+"        f.open2(mk, O_CREAT | O_WRONLY | O_TRUNC);\n"
+"        f.write(\"DTOR_RAN_2\\n\");\n"
+"        f.close();\n"
+"    }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit c.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"# First deferred destroy fails registration -> sets failed_seq and abandons p1\n"
+"{\n"
+"    setenv(\"QORE_PROCESS_TEST_DEFER_FAIL\", \"register\");\n"
+"    S1 s1();\n"
+"    Process p1(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s1});\n"
+"    unsetenv(\"QORE_PROCESS_TEST_DEFER_FAIL\");\n"
+"    s1.setp(p1);\n"
+"    p1.write(\"go\\n\");\n"
+"    Counter c1 = s1.c;\n"
+"    remove p1;\n"
+"    remove s1;\n"
+"    c1.waitForZero();\n"
+"}\n"
+"# Second deferred destroy has normal registration -> must not skip handshake wait\n"
+"S2 s2(%y);\n"
+"Process p2(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s2});\n"
+"s2.setp(p2);\n"
+"p2.write(\"go\\n\");\n"
+"Counter c2 = s2.c;\n"
+"remove p2;\n"
+"remove s2;\n"
+"c2.waitForZero();\n", marker);
+            hash<auto> res = runSubprocessScript(script);
+            assertFalse(res.signalled, sprintf("second defer after register failure iter=%d must not crash (stderr=%y)",
+                i, res.stderr));
+            assertEq(0, res.exit_code, sprintf("second defer after register failure iter=%d exited 0 (stderr=%y)",
+                i, res.stderr));
+            assertFalse(res.stderr.find("S1_DTOR_UNEXPECTED") >= 0,
+                sprintf("abandoned S1 destructor must not run iter=%d (stderr=%y)", i, res.stderr));
+            assertTrue(is_file(marker), sprintf("second stream destructor must run before main exits (iter=%d)", i));
+            assertEq("DTOR_RAN_2\n", ReadOnlyFile::readTextFile(marker),
+                sprintf("second stream destructor wrote marker (iter=%d)", i));
+        }
+    }
+
+    testConcurrentDeferredDestroyWhileReaperBusy() {
+        # B1 (fu5): Two Processes in one Program, each deleted from its own OutputStream::write().
+        # A's stream destructor runs on a reaper worker and blocks until B's callback has deferred B;
+        # then main exits immediately.  Because a second worker is spawned when the first is busy,
+        # B attaches to Program promptly without deadlocking or dropping B's stream destructor (20/20).
+        TmpDir td("concurrent-defer-busy-");
+        for (int i = 0; i < 20; ++i) {
+            string marker = td.path + DirSep + sprintf("b-%d.txt", i);
+            string script = sprintf(
+"%modern\n"
+"%requires process\n"
+"class SA inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); Counter in_dtor; Counter release; }\n"
+"    constructor(Counter i_, Counter r_) { in_dtor = i_; release = r_; }\n"
+"    destructor() { in_dtor.dec(); release.waitForZero(); }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit c.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"class SB inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter wait_a; Counter bdone; string mk; }\n"
+"    constructor(Counter w_, Counter b_, string m_) { wait_a = w_; bdone = b_; mk = m_; }\n"
+"    destructor() { File f(); f.open2(mk, O_CREAT | O_WRONLY | O_TRUNC); f.write(\"B\\n\"); f.close(); }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit bdone.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        wait_a.waitForZero();\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"Counter in_dtor(1);\n"
+"Counter release(1);\n"
+"Counter bdone(1);\n"
+"{\n"
+"    SB s(in_dtor, bdone, %y);\n"
+"    Process p(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s});\n"
+"    s.setp(p);\n"
+"    p.write(\"go\\n\");\n"
+"}\n"
+"{\n"
+"    SA s(in_dtor, release);\n"
+"    Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
+"    s.setp(p);\n"
+"    p.write(\"go\\n\");\n"
+"    Counter c = s.c;\n"
+"    remove p;\n"
+"    remove s;\n"
+"    c.waitForZero();\n"
+"}\n"
+"bdone.waitForZero();\n"
+"release.dec();\n", marker);
+            Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
+            bool done = child.wait(15s);
+            if (!done) {
+                child.terminate();
+                child.wait(5s);
+            }
+            string err = child.readStderr(4096) ?? "";
+            assertTrue(done, sprintf("concurrent defer while reaper busy iter=%d must not deadlock (stderr=%y)", i, err));
+            assertFalse(child.signalled(), sprintf("iter=%d must not crash (stderr=%y)", i, err));
+            assertEq(0, child.exitCode(), sprintf("iter=%d exited 0 (stderr=%y)", i, err));
+            assertTrue(is_file(marker), sprintf("B's stream destructor must run before exit (iter=%d)", i));
+            assertEq("B\n", ReadOnlyFile::readTextFile(marker), sprintf("B's marker matches (iter=%d)", i));
+        }
+    }
+
+    testReaperAttachHoldPointDeterministic() {
+        # S1/S2 (fu5): Deterministic hold point (QORE_PROCESS_TEST_REAPER_ATTACH_FIFO = ready:go) placed after
+        # q_register_foreign_thread() and before QoreExternalProgramContextHelper.  Asserts deterministically
+        # (zero sleeps) that defer_process_priv_destroy() stays blocked until Program attach completes, both
+        # on a fresh defer (kills MB) and after a prior registration failure (kills M-F4).
+        TmpDir td("reaper-attach-hold-");
+        foreach bool after_reg_fail in (False, True) {
+            string tag = after_reg_fail ? "after-reg-fail" : "fresh";
+            string ready_fifo = td.path + DirSep + "ready-" + tag;
+            string go_fifo = td.path + DirSep + "go-" + tag;
+            string marker = td.path + DirSep + "dtor-" + tag + ".txt";
+            assertEq(0, mkfifo(ready_fifo), "mkfifo ready " + tag);
+            assertEq(0, mkfifo(go_fifo), "mkfifo go " + tag);
+            string spec = ready_fifo + ":" + go_fifo;
+            string prefix = after_reg_fail ?
+                "class S1 inherits OutputStream {\n"
+                "    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); }\n"
+                "    destructor() { stderr.printf(\"S1_UNEXPECTED\\n\"); }\n"
+                "    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+                "    close() {}\n"
+                "    write(binary d) {\n"
+                "        if (done) { return; }\n"
+                "        done = True;\n"
+                "        on_exit c.dec();\n"
+                "        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+                "        delete p;\n"
+                "    }\n"
+                "}\n"
+                "{\n"
+                "    setenv(\"QORE_PROCESS_TEST_DEFER_FAIL\", \"register\");\n"
+                "    S1 s1();\n"
+                "    Process p1(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s1});\n"
+                "    unsetenv(\"QORE_PROCESS_TEST_DEFER_FAIL\");\n"
+                "    s1.setp(p1);\n"
+                "    p1.write(\"go\\n\");\n"
+                "    Counter c1 = s1.c;\n"
+                "    remove p1;\n"
+                "    remove s1;\n"
+                "    c1.waitForZero();\n"
+                "}\n" : "";
+            string script = sprintf(
+"%modern\n"
+"%requires process\n"
+"%s"
+"class S2 inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); string mk; }\n"
+"    constructor(string m_) { mk = m_; }\n"
+"    destructor() { File f(); f.open2(mk, O_CREAT | O_WRONLY | O_TRUNC); f.write(\"HELD_OK\\n\"); f.close(); }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit c.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"File rf();\n"
+"rf.open2(%y, O_RDWR);\n"
+"on_exit rf.close();\n"
+"File gf();\n"
+"gf.open2(%y, O_RDWR);\n"
+"on_exit gf.close();\n"
+"S2 s2(%y);\n"
+"setenv(\"QORE_PROCESS_TEST_REAPER_ATTACH_FIFO\", %y);\n"
+"Process p2(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s2});\n"
+"unsetenv(\"QORE_PROCESS_TEST_REAPER_ATTACH_FIFO\");\n"
+"s2.setp(p2);\n"
+"p2.write(\"go\\n\");\n"
+"Counter c2 = s2.c;\n"
+"remove p2;\n"
+"remove s2;\n"
+"# Wait until the reaper worker has registered and reached the hold point right before Program attach\n"
+"binary sig = rf.readBinary(1);\n"
+"if (sig.size() != 1) { stderr.printf(\"BAD_SIG\\n\"); exit(2); }\n"
+"# Callback MUST still be blocked inside defer_process_priv_destroy() (not yet settled)\n"
+"if (c2.getCount() != 1) { stderr.printf(\"EARLY_RETURN cnt=%%d\\n\", c2.getCount()); exit(3); }\n"
+"gf.write(binary(\"g\"));\n"
+"c2.waitForZero();\n", prefix, ready_fifo, go_fifo, marker, spec);
+            Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
+            bool done = child.wait(15s);
+            if (!done) {
+                child.terminate();
+                child.wait(5s);
+            }
+            string err = child.readStderr(4096) ?? "";
+            assertTrue(done, sprintf("reaper attach hold (%s) must not deadlock (stderr=%y)", tag, err));
+            assertFalse(child.signalled(), sprintf("reaper attach hold (%s) must not crash (stderr=%y)", tag, err));
+            assertEq(0, child.exitCode(), sprintf("reaper attach hold (%s) exited 0 (stderr=%y)", tag, err));
+            assertTrue(is_file(marker), sprintf("reaper attach hold (%s) ran stream destructor", tag));
+            assertEq("HELD_OK\n", ReadOnlyFile::readTextFile(marker), sprintf("reaper attach hold (%s) marker", tag));
         }
     }
 }

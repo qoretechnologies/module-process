@@ -621,8 +621,12 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 #define TEST_REAP_LATCH_ENV "QORE_PROCESS_TEST_REAP_LATCH"
 //! Test setting: the path of a FIFO signaled (non-blocking 1-byte write) when wait()/wait(timeout) enters its wait
 #define TEST_WAIT_ENTER_FIFO_ENV "QORE_PROCESS_TEST_WAIT_ENTER_FIFO"
+//! Test setting: the path of a FIFO signaled (non-blocking 1-byte write) when finalizeStreams() enters its join
+#define TEST_FINALIZE_ENTER_FIFO_ENV "QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO"
 //! Test setting: injects a fault ("alloc", "thread", or "register") on the deferred destruction path
 #define TEST_DEFER_FAIL_ENV "QORE_PROCESS_TEST_DEFER_FAIL"
+//! Test setting: "ready_fifo:go_fifo" hold point before the deferred reaper attaches to QoreProgram
+#define TEST_REAPER_ATTACH_FIFO_ENV "QORE_PROCESS_TEST_REAPER_ATTACH_FIFO"
 
 //! The test settings, which the children started by the module do not inherit
 static const char* test_env_names[] = {
@@ -630,7 +634,9 @@ static const char* test_env_names[] = {
     TEST_PIDFD_EPERM_ENV,
     TEST_REAP_LATCH_ENV,
     TEST_WAIT_ENTER_FIFO_ENV,
+    TEST_FINALIZE_ENTER_FIFO_ENV,
     TEST_DEFER_FAIL_ENV,
+    TEST_REAPER_ATTACH_FIFO_ENV,
 };
 
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
@@ -1021,16 +1027,6 @@ void ProcessPriv::releaseProcess() {
     }
     delete m_process;
     m_process = nullptr;
-}
-
-int ProcessPriv::destructor(ExceptionSink* xsink) {
-    // rethrows any background exceptions
-    finalizeStreams(xsink);
-
-    // delete child process
-    releaseProcess();
-
-    return *xsink ? -1 : 0;
 }
 
 ResolvedCallReferenceNode* ProcessPriv::optsExecutor(const char* name, const QoreHashNode* oh, ExceptionSink* xsink) {
@@ -2203,6 +2199,18 @@ void ProcessPriv::readTestSettings() {
     if (!SystemEnvironment::get(TEST_WAIT_ENTER_FIFO_ENV, wait_fifo) && !wait_fifo.empty()) {
         test_wait_enter_fifo = wait_fifo.c_str();
     }
+    QoreString finalize_fifo;
+    if (!SystemEnvironment::get(TEST_FINALIZE_ENTER_FIFO_ENV, finalize_fifo) && !finalize_fifo.empty()) {
+        test_finalize_enter_fifo = finalize_fifo.c_str();
+    }
+    QoreString defer_fail;
+    if (!SystemEnvironment::get(TEST_DEFER_FAIL_ENV, defer_fail) && !defer_fail.empty()) {
+        test_defer_fail = defer_fail.c_str();
+    }
+    QoreString reaper_fifo;
+    if (!SystemEnvironment::get(TEST_REAPER_ATTACH_FIFO_ENV, reaper_fifo) && !reaper_fifo.empty()) {
+        test_reaper_attach_fifo = reaper_fifo.c_str();
+    }
 }
 
 void ProcessPriv::notifyTestWaitEnter() const {
@@ -2212,6 +2220,19 @@ void ProcessPriv::notifyTestWaitEnter() const {
     int fd = ::open(test_wait_enter_fifo.c_str(), O_WRONLY | O_NONBLOCK);
     if (fd >= 0) {
         char b = 'w';
+        ssize_t n = ::write(fd, &b, 1);
+        (void)n;
+        ::close(fd);
+    }
+}
+
+void ProcessPriv::notifyTestFinalizeEnter() const {
+    if (test_finalize_enter_fifo.empty()) {
+        return;
+    }
+    int fd = ::open(test_finalize_enter_fifo.c_str(), O_WRONLY | O_NONBLOCK);
+    if (fd >= 0) {
+        char b = 'f';
         ssize_t n = ::write(fd, &b, 1);
         (void)n;
         ::close(fd);
@@ -2979,6 +3000,9 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
                 printd(0, "exception in m_asio_ctx.run() in ProcessPriv::finalizeStreams(): %s", ex.what());
             }
         }
+
+        // notify test hook (if configured) right before joining background threads
+        notifyTestFinalizeEnter();
 
         // wait for futures
         if (m_stdin_feeder_future.valid()) {
