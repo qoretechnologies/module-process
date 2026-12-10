@@ -237,6 +237,8 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             \testDeferredReaperPchAllocCatchPath());
         addTestCase("N4/fu6: cross-Program concurrent deferred destroy while reaper is busy (warm-cross)",
             \testConcurrentDeferredDestroyCrossProgram());
+        addTestCase("B1/fu7: 300ms delay after p.write() still runs blocking destructor on reaper thread",
+            \testDelayedMainRunsBlockingDestructorOnReaper());
         set_return_value(main());
     }
 
@@ -932,10 +934,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "S s();\n"
 "Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
 "s.setp(p);\n"
-"p.write(\"go\\n\");\n"
 "Counter c = s.c;\n"
-"remove p;\n"
 "remove s;\n"
+"p.write(\"go\\n\");\n"
+"remove p;\n"
 "c.waitForZero();\n", mode);
             hash<auto> res = runSubprocessScript(script);
             assertFalse(res.signalled, sprintf("deferral fault mode=%s must not crash/abort (stderr=%y)",
@@ -980,10 +982,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "S s(%y);\n"
 "Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
 "s.setp(p);\n"
-"p.write(\"go\\n\");\n"
 "Counter c = s.c;\n"
-"remove p;\n"
 "remove s;\n"
+"p.write(\"go\\n\");\n"
+"remove p;\n"
 "c.waitForZero();\n", marker);
             hash<auto> res = runSubprocessScript(script);
             assertFalse(res.signalled, sprintf("main exit during deferred destroy iter=%d must not crash (stderr=%y)",
@@ -1109,20 +1111,20 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "    Process p1(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s1});\n"
 "    unsetenv(\"QORE_PROCESS_TEST_DEFER_FAIL\");\n"
 "    s1.setp(p1);\n"
-"    p1.write(\"go\\n\");\n"
 "    Counter c1 = s1.c;\n"
-"    remove p1;\n"
 "    remove s1;\n"
+"    p1.write(\"go\\n\");\n"
+"    remove p1;\n"
 "    c1.waitForZero();\n"
 "}\n"
 "# Second deferred destroy has normal registration -> must not skip handshake wait\n"
 "S2 s2(%y);\n"
 "Process p2(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s2});\n"
 "s2.setp(p2);\n"
-"p2.write(\"go\\n\");\n"
 "Counter c2 = s2.c;\n"
-"remove p2;\n"
 "remove s2;\n"
+"p2.write(\"go\\n\");\n"
+"remove p2;\n"
 "c2.waitForZero();\n", marker);
             hash<auto> res = runSubprocessScript(script);
             assertFalse(res.signalled, sprintf("second defer after register failure iter=%d must not crash (stderr=%y)",
@@ -1190,10 +1192,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "    SA s(in_dtor, release);\n"
 "    Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
 "    s.setp(p);\n"
-"    p.write(\"go\\n\");\n"
 "    Counter c = s.c;\n"
-"    remove p;\n"
 "    remove s;\n"
+"    p.write(\"go\\n\");\n"
+"    remove p;\n"
 "    c.waitForZero();\n"
 "}\n"
 "bdone.waitForZero();\n"
@@ -1247,10 +1249,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
                 "    Process p1(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s1});\n"
                 "    unsetenv(\"QORE_PROCESS_TEST_DEFER_FAIL\");\n"
                 "    s1.setp(p1);\n"
-                "    p1.write(\"go\\n\");\n"
                 "    Counter c1 = s1.c;\n"
-                "    remove p1;\n"
                 "    remove s1;\n"
+                "    p1.write(\"go\\n\");\n"
+                "    remove p1;\n"
                 "    c1.waitForZero();\n"
                 "}\n" : "";
             string script = sprintf(
@@ -1282,10 +1284,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "Process p2(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s2});\n"
 "unsetenv(\"QORE_PROCESS_TEST_REAPER_ATTACH_FIFO\");\n"
 "s2.setp(p2);\n"
-"p2.write(\"go\\n\");\n"
 "Counter c2 = s2.c;\n"
-"remove p2;\n"
 "remove s2;\n"
+"p2.write(\"go\\n\");\n"
+"remove p2;\n"
 "# Wait until the reaper worker has registered and reached the hold point right before Program attach\n"
 "binary sig = rf.readBinary(1);\n"
 "if (sig.size() != 1) { stderr.printf(\"BAD_SIG\\n\"); exit(2); }\n"
@@ -1360,10 +1362,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "    BurstStream s(in_dtor, release);\n"
 "    Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
 "    s.setp(p);\n"
-"    p.write(\"go\\n\");\n"
 "    cb_done += s.c;\n"
-"    remove p;\n"
 "    remove s;\n"
+"    p.write(\"go\\n\");\n"
+"    remove p;\n"
 "}\n"
 "unsetenv(\"QORE_PROCESS_TEST_REAPER_SHRINK_FIFO\");\n"
 "# All 3 callbacks must settle and all 3 destructors must be active concurrently (proving 3 workers)\n"
@@ -1374,17 +1376,18 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "if (!sf.isDataAvailable(5000)) { stderr.printf(\"NO_SHRINK\\n\"); exit(4); }\n"
 "binary sig = sf.readBinary(1);\n"
 "if (sig != binary(\"1\")) { stderr.printf(\"BAD_SHRINK_SIG %%y\\n\", sig); exit(5); }\n"
-"# Confirm the single remaining idle worker still processes a subsequent deferred destroy\n"
+"# Confirm the single remaining idle worker still processes a subsequent deferred destroy without spawning a new thread\n"
 "{\n"
 "    AfterStream s(%y);\n"
 "    Process p(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s});\n"
 "    s.setp(p);\n"
-"    p.write(\"go\\n\");\n"
 "    Counter c = s.c;\n"
-"    remove p;\n"
 "    remove s;\n"
+"    p.write(\"go\\n\");\n"
+"    remove p;\n"
 "    c.waitForZero();\n"
-"}\n", shrink_fifo, shrink_fifo, marker);
+"}\n"
+"if (sf.isDataAvailable(0)) { stderr.printf(\"POST_SHRINK_SPAWN\\n\"); exit(6); }\n", shrink_fifo, shrink_fifo, marker);
         Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
         bool done = child.wait(15s);
         if (!done) {
@@ -1441,20 +1444,20 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "    Process p1(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s1});\n"
 "    unsetenv(\"QORE_PROCESS_TEST_DEFER_FAIL\");\n"
 "    s1.setp(p1);\n"
-"    p1.write(\"go\\n\");\n"
 "    Counter c1 = s1.c;\n"
-"    remove p1;\n"
 "    remove s1;\n"
+"    p1.write(\"go\\n\");\n"
+"    remove p1;\n"
 "    c1.waitForZero();\n"
 "}\n"
 "{\n"
 "    S2 s2(%y);\n"
 "    Process p2(\"/bin/sh\", (\"-c\", \"read l; echo y\"), {\"stdout\": s2});\n"
 "    s2.setp(p2);\n"
-"    p2.write(\"go\\n\");\n"
 "    Counter c2 = s2.c;\n"
-"    remove p2;\n"
 "    remove s2;\n"
+"    p2.write(\"go\\n\");\n"
+"    remove p2;\n"
 "    c2.waitForZero();\n"
 "}\n", marker);
         Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
@@ -1504,10 +1507,10 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 "    SA s(i, r);\n"
 "    Process p(\\\"/bin/sh\\\", (\\\"-c\\\", \\\"read l; echo x\\\"), {\\\"stdout\\\": s});\n"
 "    s.setp(p);\n"
-"    p.write(\\\"go\\\\n\\\");\n"
 "    Counter c = s.c;\n"
-"    remove p;\n"
 "    remove s;\n"
+"    p.write(\\\"go\\\\n\\\");\n"
+"    remove p;\n"
 "    c.waitForZero();\n"
 "}\n"
 "\";\n"
@@ -1553,5 +1556,60 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             assertTrue(is_file(marker), sprintf("cross-Program B destructor must run before exit (iter=%d)", i));
             assertEq("B\n", ReadOnlyFile::readTextFile(marker), sprintf("cross-Program B marker matches (iter=%d)", i));
         }
+    }
+
+    testDelayedMainRunsBlockingDestructorOnReaper() {
+        # B1 (fu7): Regression check for the B1 timing race.  Injects a 300 ms delay on main right after
+        # p.write("go\n") (before remove p).  With main's stream reference dropped BEFORE p.write(), the
+        # blocking stream destructors must all run on reaper threads (gettid() != main_tid) and never deadlock.
+        string script =
+"%modern\n"
+"%requires process\n"
+"int main_tid = gettid();\n"
+"class BurstStream inherits OutputStream {\n"
+"    public { *Process p; Mutex m(); Condition cv(); bool done; Counter c(1); Counter in_dtor; Counter release; int mtid; }\n"
+"    constructor(Counter i, Counter r, int mt) { in_dtor = i; release = r; mtid = mt; }\n"
+"    destructor() {\n"
+"        if (gettid() == mtid) { stderr.printf(\"DTOR_ON_MAIN tid=%d\\n\", gettid()); exit(7); }\n"
+"        in_dtor.dec();\n"
+"        release.waitForZero();\n"
+"    }\n"
+"    setp(Process pp) { AutoLock al(m); p = pp; cv.broadcast(); }\n"
+"    close() {}\n"
+"    write(binary d) {\n"
+"        if (done) { return; }\n"
+"        done = True;\n"
+"        on_exit c.dec();\n"
+"        { AutoLock al(m); while (!p) { cv.wait(m); } }\n"
+"        delete p;\n"
+"    }\n"
+"}\n"
+"int n = 3;\n"
+"Counter in_dtor(n);\n"
+"Counter release(1);\n"
+"list<Counter> cb_done = ();\n"
+"for (int i = 0; i < n; ++i) {\n"
+"    BurstStream s(in_dtor, release, main_tid);\n"
+"    Process p(\"/bin/sh\", (\"-c\", \"read l; echo x\"), {\"stdout\": s});\n"
+"    s.setp(p);\n"
+"    cb_done += s.c;\n"
+"    remove s;\n"
+"    p.write(\"go\\n\");\n"
+"    usleep(300ms);\n"
+"    remove p;\n"
+"}\n"
+"foreach Counter c in (cb_done) { c.waitForZero(); }\n"
+"in_dtor.waitForZero();\n"
+"release.dec();\n";
+        Process child(QORE_ARGV[0], ("-b", "--enable-debug", "-e", script), {"env": Process::getEnvironment()});
+        bool done = child.wait(15s);
+        if (!done) {
+            child.terminate();
+            child.wait(5s);
+        }
+        string err = child.readStderr(4096) ?? "";
+        assertTrue(done, sprintf("300ms delayed main must not deadlock (stderr=%y)", err));
+        assertFalse(child.signalled(), sprintf("300ms delayed main must not crash (stderr=%y)", err));
+        assertEq(0, child.exitCode(), sprintf("300ms delayed main exited 0 (stderr=%y)", err));
     }
 }
