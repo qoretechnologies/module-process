@@ -623,10 +623,12 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 #define TEST_WAIT_ENTER_FIFO_ENV "QORE_PROCESS_TEST_WAIT_ENTER_FIFO"
 //! Test setting: the path of a FIFO signaled (non-blocking 1-byte write) when finalizeStreams() enters its join
 #define TEST_FINALIZE_ENTER_FIFO_ENV "QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO"
-//! Test setting: injects a fault ("alloc", "thread", or "register") on the deferred destruction path
+//! Test setting: injects a fault ("alloc", "thread", "register", or "pchalloc") on the deferred destruction path
 #define TEST_DEFER_FAIL_ENV "QORE_PROCESS_TEST_DEFER_FAIL"
 //! Test setting: "ready_fifo:go_fifo" hold point before the deferred reaper attaches to QoreProgram
 #define TEST_REAPER_ATTACH_FIFO_ENV "QORE_PROCESS_TEST_REAPER_ATTACH_FIFO"
+//! Test setting: path of a FIFO signaled with '1' when the deferred reaper worker pool shrinks back to 1 idle worker
+#define TEST_REAPER_SHRINK_FIFO_ENV "QORE_PROCESS_TEST_REAPER_SHRINK_FIFO"
 
 //! The test settings, which the children started by the module do not inherit
 static const char* test_env_names[] = {
@@ -637,6 +639,7 @@ static const char* test_env_names[] = {
     TEST_FINALIZE_ENTER_FIFO_ENV,
     TEST_DEFER_FAIL_ENV,
     TEST_REAPER_ATTACH_FIFO_ENV,
+    TEST_REAPER_SHRINK_FIFO_ENV,
 };
 
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
@@ -2210,6 +2213,10 @@ void ProcessPriv::readTestSettings() {
     QoreString reaper_fifo;
     if (!SystemEnvironment::get(TEST_REAPER_ATTACH_FIFO_ENV, reaper_fifo) && !reaper_fifo.empty()) {
         test_reaper_attach_fifo = reaper_fifo.c_str();
+    }
+    QoreString shrink_fifo;
+    if (!SystemEnvironment::get(TEST_REAPER_SHRINK_FIFO_ENV, shrink_fifo) && !shrink_fifo.empty()) {
+        test_reaper_shrink_fifo = shrink_fifo.c_str();
     }
 }
 
