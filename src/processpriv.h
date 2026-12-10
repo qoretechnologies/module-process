@@ -140,10 +140,13 @@ public:
 
     DLLLOCAL ProcessPriv(const char* command, const QoreListNode* arguments, const QoreHashNode* opts, ExceptionSink* xsink);
 
-    DLLLOCAL int destructor(ExceptionSink* xsink);
-
     //! Joins the background I/O and stdin-feeder threads and rethrows any pending background exceptions
     DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
+
+    //! Returns the cached QORE_PROCESS_TEST_DEFER_FAIL setting (read once at construction, for tests only)
+    DLLLOCAL const std::string& getTestDeferFail() const {
+        return test_defer_fail;
+    }
 
     //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
     DLLLOCAL void releaseProcess();
@@ -1028,11 +1031,22 @@ private:
     //! read from QORE_PROCESS_TEST_WAIT_ENTER_FIFO, for tests only
     std::string test_wait_enter_fifo;
 
+    //! The path of a FIFO to which finalizeStreams() writes one byte (non-blocking) right before joining the
+    //! background threads; read from QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO, for tests only
+    std::string test_finalize_enter_fifo;
+
+    //! Fault-injection mode ("alloc", "thread", or "register") for the deferred destruction path;
+    //! read once at construction from QORE_PROCESS_TEST_DEFER_FAIL, for tests only
+    std::string test_defer_fail;
+
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();
 
     //! Test hook: writes one byte non-blockingly to test_wait_enter_fifo if configured
     DLLLOCAL void notifyTestWaitEnter() const;
+
+    //! Test hook: writes one byte non-blockingly to test_finalize_enter_fifo if configured
+    DLLLOCAL void notifyTestFinalizeEnter() const;
 
     //! Sends a signal through a process descriptor (pidfd_send_signal()); returns 0, or -1 with errno set (ENOSYS on
     //! platforms without it)

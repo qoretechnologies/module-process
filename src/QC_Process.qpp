@@ -161,7 +161,7 @@ public:
 };
 
 // the child fork handler of constructor_serializer (see QoreForkHandler.h): the lock is held while the launch
-// callbacks (user code) run and while the destructor waits for the background I/O thread, so fork() does not wait for
+// callbacks (user code) run and during releaseProcess(), so fork() does not wait for
 // it (QFR_MODULE_RESET); the child initializes it again, unlocked, and takes it again as often as the forking thread
 // held it, since the launcher itself forks while it is held and a callback can call fork(); a hold of another thread
 // of the parent does not exist in the child.  The handler runs in the child, where only the forking thread exists:
@@ -183,18 +183,28 @@ static void constructor_serializer_fork_child(void*) {
 // would throw std::system_error("Resource deadlock avoided") and abort; handing the ProcessPriv reference
 // to a dedicated reaper thread lets the callback unwind and then joins and destroys it with zero leaks.
 // The reaper registers as a Qore foreign thread while draining (and deregisters when idle so it never blocks
-// qore_cleanup()); defer_process_priv_destroy() waits for registration before returning so qore_cleanup()
-// cannot tear down QorePrograms while a ProcessPriv is still queued.  State is heap-allocated and abandoned
-// in the child across fork() via a QFR_MODULE_RESET fork handler.
+// qore_cleanup()) and enters QoreExternalProgramContextHelper on the owning QoreProgram before signaling
+// defer_process_priv_destroy() to return; that holds the Program alive against main-thread exit until
+// finalizeStreams() (and any Qore stream destructors) complete.  State is heap-allocated and abandoned
+// in the child across fork() via a QFR_MODULE_LEAF fork handler.
 namespace {
+struct DeferredItem {
+    ProcessPriv* priv;
+    QoreProgram* pgm;
+    uint64_t seq;
+};
+
 struct DeferredReaperState {
     std::mutex mtx;
     std::condition_variable cv;
-    std::vector<ProcessPriv*> queue;
+    std::vector<DeferredItem> queue;
+    uint64_t next_seq = 0;
+    uint64_t attached_seq = 0;
+    uint64_t failed_seq = 0;
     bool shutdown = false;
     bool started = false;
     bool registered = false;
-    bool register_failed = false;
+    bool draining = false;
     std::thread thread;
 };
 
@@ -204,7 +214,7 @@ DeferredReaperState* deferred_reaper_state = nullptr;
 void deferred_reaper_loop(DeferredReaperState* st) {
     bool is_reg = false;
     while (true) {
-        ProcessPriv* priv = nullptr;
+        DeferredItem item{nullptr, nullptr, 0};
         {
             std::unique_lock<std::mutex> lock(st->mtx);
             if (st->queue.empty()) {
@@ -229,51 +239,80 @@ void deferred_reaper_loop(DeferredReaperState* st) {
                 }
             }
             if (!is_reg && !st->queue.empty()) {
+                bool inject_reg_fail = (st->queue.front().priv->getTestDeferFail() == "register");
                 lock.unlock();
-                int rc = 0;
-                {
-                    QoreString fail_mode;
-                    if (!SystemEnvironment::get("QORE_PROCESS_TEST_DEFER_FAIL", fail_mode)
-                            && !strcmp(fail_mode.c_str(), "register")) {
-                        rc = -1;
-                    } else {
-                        rc = q_register_foreign_thread();
-                    }
-                }
+                int rc = inject_reg_fail ? -1 : q_register_foreign_thread();
                 lock.lock();
                 if (rc == 0) {
                     is_reg = true;
                     st->registered = true;
-                    st->register_failed = false;
                 } else {
-                    st->register_failed = true;
                     // Never run Qore destructors or ExceptionSink on an unregistered thread (would segfault);
                     // abandon queued ProcessPriv instances deliberately instead (qore#8900 fu3).
-                    while (!st->queue.empty()) {
-                        ProcessPriv* abandoned = st->queue.back();
-                        st->queue.pop_back();
+                    // Release ab.pgm->depDeref() BEFORE updating failed_seq and waking callers: every caller
+                    // whose item is in abandoned is still blocked in defer_process_priv_destroy() inside its
+                    // QoreProgram, so depDeref() cannot drop the last Program ref on this unregistered thread.
+                    std::vector<DeferredItem> abandoned;
+                    abandoned.swap(st->queue);
+                    uint64_t max_seq = abandoned.empty() ? 0 : abandoned.back().seq;
+                    lock.unlock();
+                    for (const DeferredItem& ab : abandoned) {
                         printd(0, "deferred_reaper_loop(): q_register_foreign_thread() failed (rc=%d); "
-                            "abandoning ProcessPriv %p without running Qore destructors\n", rc, abandoned);
+                            "abandoning ProcessPriv %p without running Qore destructors\n", rc, ab.priv);
+                        if (ab.pgm) {
+                            ab.pgm->depDeref();
+                        }
                     }
+                    lock.lock();
+                    if (max_seq > st->failed_seq) {
+                        st->failed_seq = max_seq;
+                    }
+                    st->cv.notify_all();
+                    continue;
                 }
                 st->cv.notify_all();
             }
             if (is_reg && !st->queue.empty()) {
-                priv = st->queue.back();
-                st->queue.pop_back();
+                item = st->queue.front();
+                st->queue.erase(st->queue.begin());
             }
         }
-        if (priv) {
-            ExceptionSink xsink;
-            // Do NOT hold constructor_serializer across finalizeStreams(): finalizeStreams() joins the I/O
-            // thread, which may still be running a user callback that constructs another Process (qore#8900 fu3).
-            priv->finalizeStreams(&xsink);
+        if (item.priv) {
             {
-                ConstructorSerializerHelper csh;
-                priv->releaseProcess();
+                ExceptionSink pgm_xs;
+                std::unique_ptr<QoreExternalProgramContextHelper> pch;
+                if (item.pgm) {
+                    pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, item.pgm));
+                    if (pgm_xs) {
+                        pgm_xs.clear();
+                        pch.reset();
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(st->mtx);
+                    st->attached_seq = item.seq;
+                    st->draining = true;
+                    st->cv.notify_all();
+                }
+                ExceptionSink xsink;
+                // Do NOT hold constructor_serializer across finalizeStreams(): finalizeStreams() joins the I/O
+                // thread, which may still be running a user callback that constructs another Process (qore#8900 fu3).
+                item.priv->finalizeStreams(&xsink);
+                {
+                    ConstructorSerializerHelper csh;
+                    item.priv->releaseProcess();
+                }
+                item.priv->deref();
+                xsink.clear();
             }
-            priv->deref();
-            xsink.clear();
+            if (item.pgm) {
+                item.pgm->depDeref();
+            }
+            {
+                std::lock_guard<std::mutex> lock(st->mtx);
+                st->draining = false;
+                st->cv.notify_all();
+            }
         }
     }
     if (is_reg) {
@@ -287,10 +326,10 @@ void deferred_reaper_loop(DeferredReaperState* st) {
 
 void defer_process_priv_destroy(ProcessPriv* priv) noexcept {
     priv->stopBackgroundThreadsForDefer();
+    QoreProgram* pgm = nullptr;
     try {
-        QoreString fail_mode;
-        bool has_fail_mode = !SystemEnvironment::get("QORE_PROCESS_TEST_DEFER_FAIL", fail_mode);
-        if (has_fail_mode && !strcmp(fail_mode.c_str(), "alloc")) {
+        const std::string& fail_mode = priv->getTestDeferFail();
+        if (fail_mode == "alloc") {
             throw std::bad_alloc();
         }
         DeferredReaperState* st = nullptr;
@@ -305,27 +344,39 @@ void defer_process_priv_destroy(ProcessPriv* priv) noexcept {
         // Start the reaper thread BEFORE pushing priv so a thread-creation failure cannot leave priv stranded
         // in st->queue with no thread to drain it (qore#8900 fu3).
         if (!st->started) {
-            if (has_fail_mode && !strcmp(fail_mode.c_str(), "thread")) {
+            if (fail_mode == "thread") {
                 throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
                     "injected thread creation failure");
             }
             st->shutdown = false;
-            st->register_failed = false;
             st->thread = std::thread(deferred_reaper_loop, st);
             st->started = true;
         }
-        st->queue.push_back(priv);
+        pgm = getProgram();
+        if (pgm) {
+            pgm->depRef();
+        }
+        uint64_t my_seq = ++st->next_seq;
+        st->queue.push_back(DeferredItem{priv, pgm, my_seq});
+        pgm = nullptr; // ownership transferred to queue
         st->cv.notify_one();
-        // Wait until the reaper is registered as a Qore foreign thread before returning to the calling
-        // background thread, so qore_cleanup()'s waitForAllThreads() cannot race ahead and tear down
-        // QorePrograms while priv is still queued or being destroyed.
-        st->cv.wait(lock, [st] {
-            return st->registered || st->register_failed || st->queue.empty();
+        // Wait until the reaper has registered and attached to the owning Program for this item (monotonic
+        // attached_seq >= my_seq), is already draining another item while registered (avoids deadlock on
+        // nested deferred destroys from a stream destructor), or failed registration for this item
+        // (monotonic failed_seq >= my_seq; a prior failure for an earlier seq never skips this wait).
+        st->cv.wait(lock, [st, my_seq] {
+            return st->attached_seq >= my_seq || (st->registered && st->draining) || st->failed_seq >= my_seq;
         });
     } catch (const std::exception& ex) {
+        if (pgm) {
+            pgm->depDeref();
+        }
         printd(0, "Process::destructor(): failed to defer destruction from background thread (%s); "
             "abandoning ProcessPriv %p to avoid self-join abort\n", ex.what(), priv);
     } catch (...) {
+        if (pgm) {
+            pgm->depDeref();
+        }
         printd(0, "Process::destructor(): failed to defer destruction from background thread; "
             "abandoning ProcessPriv %p to avoid self-join abort\n", priv);
     }
@@ -885,8 +936,9 @@ Process::copy() {
 
     @note When a \c Process object is destroyed from its own background \c OutputStream or \c InputStream callback
     thread, finalization is deferred to a dedicated reaper thread so it does not self-join or abort.  On that
-    deferred path, the background I/O context is stopped immediately (pending undelivered stream output is discarded)
-    and any background exceptions are cleared rather than rethrown to the callback.
+    deferred path, the background I/O context is stopped immediately (pending undelivered stream output is discarded),
+    any background exceptions are cleared rather than rethrown to the callback, and the reaper holds the owning
+    \c Program alive until stream finalization (including any Qore stream destructors) completes.
 */
 Process::destructor() {
     // an object made in a parent of the current process, which was created with fork(), is abandoned: the thread
