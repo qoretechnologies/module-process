@@ -148,6 +148,11 @@ public:
         return test_defer_fail;
     }
 
+    //! Returns the cached QORE_PROCESS_TEST_REAPER_ATTACH_FIFO setting ("ready_fifo:go_fifo", for tests only)
+    DLLLOCAL const std::string& getTestReaperAttachFifo() const {
+        return test_reaper_attach_fifo;
+    }
+
     //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
     DLLLOCAL void releaseProcess();
 
@@ -1038,6 +1043,10 @@ private:
     //! Fault-injection mode ("alloc", "thread", or "register") for the deferred destruction path;
     //! read once at construction from QORE_PROCESS_TEST_DEFER_FAIL, for tests only
     std::string test_defer_fail;
+
+    //! Optional "ready_fifo:go_fifo" hold point before reaper Program attach;
+    //! read once at construction from QORE_PROCESS_TEST_REAPER_ATTACH_FIFO, for tests only
+    std::string test_reaper_attach_fifo;
 
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();

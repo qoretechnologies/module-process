@@ -625,6 +625,8 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 #define TEST_FINALIZE_ENTER_FIFO_ENV "QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO"
 //! Test setting: injects a fault ("alloc", "thread", or "register") on the deferred destruction path
 #define TEST_DEFER_FAIL_ENV "QORE_PROCESS_TEST_DEFER_FAIL"
+//! Test setting: "ready_fifo:go_fifo" hold point before the deferred reaper attaches to QoreProgram
+#define TEST_REAPER_ATTACH_FIFO_ENV "QORE_PROCESS_TEST_REAPER_ATTACH_FIFO"
 
 //! The test settings, which the children started by the module do not inherit
 static const char* test_env_names[] = {
@@ -634,6 +636,7 @@ static const char* test_env_names[] = {
     TEST_WAIT_ENTER_FIFO_ENV,
     TEST_FINALIZE_ENTER_FIFO_ENV,
     TEST_DEFER_FAIL_ENV,
+    TEST_REAPER_ATTACH_FIFO_ENV,
 };
 
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
@@ -2203,6 +2206,10 @@ void ProcessPriv::readTestSettings() {
     QoreString defer_fail;
     if (!SystemEnvironment::get(TEST_DEFER_FAIL_ENV, defer_fail) && !defer_fail.empty()) {
         test_defer_fail = defer_fail.c_str();
+    }
+    QoreString reaper_fifo;
+    if (!SystemEnvironment::get(TEST_REAPER_ATTACH_FIFO_ENV, reaper_fifo) && !reaper_fifo.empty()) {
+        test_reaper_attach_fifo = reaper_fifo.c_str();
     }
 }
 
