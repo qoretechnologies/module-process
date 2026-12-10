@@ -153,6 +153,11 @@ public:
         return test_reaper_attach_fifo;
     }
 
+    //! Returns the cached QORE_PROCESS_TEST_REAPER_SHRINK_FIFO setting (for tests only)
+    DLLLOCAL const std::string& getTestReaperShrinkFifo() const {
+        return test_reaper_shrink_fifo;
+    }
+
     //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
     DLLLOCAL void releaseProcess();
 
@@ -1047,6 +1052,8 @@ private:
     //! Optional "ready_fifo:go_fifo" hold point before reaper Program attach;
     //! read once at construction from QORE_PROCESS_TEST_REAPER_ATTACH_FIFO, for tests only
     std::string test_reaper_attach_fifo;
+    //! read once at construction from QORE_PROCESS_TEST_REAPER_SHRINK_FIFO, for tests only
+    std::string test_reaper_shrink_fifo;
 
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();

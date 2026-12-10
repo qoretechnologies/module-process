@@ -35,6 +35,7 @@
 #include <qore/QoreForkHandler.h>
 
 #include <atomic>
+#include <list>
 #include <pthread.h>
 
 #ifdef HAVE_SYS_LOADAVG_H
@@ -186,7 +187,9 @@ static void constructor_serializer_fork_child(void*) {
 // blocks qore_cleanup()) and enters QoreExternalProgramContextHelper on the owning QoreProgram before marking
 // the item settled and waking defer_process_priv_destroy().  When all existing workers are busy, an extra
 // worker is spawned so every deferred item attaches promptly without blocking on another item's destructor
-// (qore#8900 fu5).  State is heap-allocated and abandoned in the child across fork() via a QFR_MODULE_LEAF
+// (qore#8900 fu5).  Excess workers exit once the queue drains and another worker is already idle, and are
+// joined by the remaining idle worker (or on module unload) so the pool shrinks back to one idle worker
+// (qore#8900 fu6).  State is heap-allocated and abandoned in the child across fork() via a QFR_MODULE_LEAF
 // fork handler.
 namespace {
 struct DeferredItem {
@@ -200,13 +203,30 @@ struct DeferredReaperState {
     std::condition_variable worker_cv;
     std::condition_variable settled_cv;
     std::vector<std::shared_ptr<DeferredItem>> queue;
-    std::vector<std::thread> threads;
+    std::list<std::thread> threads;
+    std::list<std::thread> exited_threads;
+    std::string shrink_fifo;
     size_t idle_workers = 0;
     bool shutdown = false;
 };
 
 QoreThreadLock deferred_reaper_state_lck;
 DeferredReaperState* deferred_reaper_state = nullptr;
+
+// Test-only notification: writes a single digit ('1') non-blockingly when the worker pool shrinks back to
+// one idle worker after joining exited workers (qore#8900 fu6).
+void notify_reaper_shrink_fifo(const char* path, size_t remaining) noexcept {
+    if (!path || !path[0]) {
+        return;
+    }
+    int fd = ::open(path, O_WRONLY | O_NONBLOCK);
+    if (fd >= 0) {
+        char b = (remaining < 10) ? static_cast<char>('0' + remaining) : '+';
+        ssize_t n = ::write(fd, &b, 1);
+        (void)n;
+        ::close(fd);
+    }
+}
 
 // Test-only hold point ("ready_fifo:go_fifo"): writes 1 byte non-blockingly to ready_fifo and blocks reading
 // 1 byte from go_fifo so tests can deterministically verify that defer_process_priv_destroy() does not return
@@ -258,9 +278,42 @@ void deferred_reaper_worker(DeferredReaperState* st) noexcept {
                 if (st->shutdown) {
                     return;
                 }
+                if (!st->exited_threads.empty()) {
+                    std::list<std::thread> to_join;
+                    to_join.splice(to_join.end(), st->exited_threads);
+                    lock.unlock();
+                    for (std::thread& t : to_join) {
+                        if (t.joinable()) {
+                            t.join();
+                        }
+                    }
+                    lock.lock();
+                    if (!st->shutdown && st->threads.size() == 1 && st->exited_threads.empty()
+                            && !st->shrink_fifo.empty()) {
+                        char sf_buf[PATH_MAX];
+                        snprintf(sf_buf, sizeof(sf_buf), "%s", st->shrink_fifo.c_str());
+                        lock.unlock();
+                        notify_reaper_shrink_fifo(sf_buf, 1);
+                        lock.lock();
+                    }
+                    continue;
+                }
+                if (st->idle_workers >= 1) {
+                    // Another worker is already idle in st->threads; splice this thread into exited_threads
+                    // (noexcept, zero allocations) and wake an idle worker to join it (qore#8900 fu6).
+                    const std::thread::id self_id = std::this_thread::get_id();
+                    for (auto it = st->threads.begin(); it != st->threads.end(); ++it) {
+                        if (it->get_id() == self_id) {
+                            st->exited_threads.splice(st->exited_threads.end(), st->threads, it);
+                            break;
+                        }
+                    }
+                    st->worker_cv.notify_one();
+                    return;
+                }
                 ++st->idle_workers;
                 st->worker_cv.wait(lock, [st] {
-                    return !st->queue.empty() || st->shutdown;
+                    return !st->queue.empty() || !st->exited_threads.empty() || st->shutdown;
                 });
                 --st->idle_workers;
             }
@@ -305,6 +358,9 @@ void deferred_reaper_worker(DeferredReaperState* st) noexcept {
                 ExceptionSink pgm_xs;
                 std::unique_ptr<QoreExternalProgramContextHelper> pch;
                 if (item->pgm) {
+                    if (item->priv->getTestDeferFail() == "pchalloc") {
+                        throw std::bad_alloc();
+                    }
                     pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, item->pgm));
                     if (pgm_xs) {
                         pgm_xs.clear();
@@ -380,6 +436,9 @@ void defer_process_priv_destroy(ProcessPriv* priv) noexcept {
         item->pgm = pgm;
 
         std::unique_lock<std::mutex> lock(st->mtx);
+        if (!priv->getTestReaperShrinkFifo().empty()) {
+            st->shrink_fifo = priv->getTestReaperShrinkFifo();
+        }
         // Spawn a worker BEFORE pushing item whenever no idle worker is free to pick it up promptly, so a
         // thread-creation failure cannot leave item stranded and concurrent deferrals never wait on another
         // item's destructor (qore#8900 fu3/fu5).
@@ -434,12 +493,13 @@ void process_shutdown_deferred_reaper() {
     if (!st) {
         return;
     }
-    std::vector<std::thread> to_join;
+    std::list<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lock(st->mtx);
         st->shutdown = true;
         st->worker_cv.notify_all();
-        to_join.swap(st->threads);
+        to_join.splice(to_join.end(), st->threads);
+        to_join.splice(to_join.end(), st->exited_threads);
     }
     for (std::thread& t : to_join) {
         if (t.joinable()) {
@@ -967,7 +1027,7 @@ Process::copy() {
     construct other \c Process objects without deadlocking).
 
     @note When a \c Process object is destroyed from its own background \c OutputStream or \c InputStream callback
-    thread, finalization is deferred to a dedicated reaper thread so it does not self-join or abort.  On that
+    thread, finalization is deferred to a reaper worker thread so it does not self-join or abort.  On that
     deferred path, the background I/O context is stopped immediately (pending undelivered stream output is discarded),
     any background exceptions are cleared rather than rethrown to the callback, and the reaper holds the owning
     \c Program alive until stream finalization (including any Qore stream destructors) completes.
