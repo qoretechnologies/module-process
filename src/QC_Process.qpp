@@ -178,6 +178,194 @@ static void constructor_serializer_fork_child(void*) {
     }
 }
 
+// Deferred ProcessPriv destroyer for the case where a Process object is deleted from its own background
+// I/O or stdin-feeder thread (qore#8900 fu2).  Joining the current thread's future inside ~ProcessPriv()
+// would throw std::system_error("Resource deadlock avoided") and abort; handing the ProcessPriv reference
+// to a dedicated reaper thread lets the callback unwind and then joins and destroys it with zero leaks.
+// The reaper registers as a Qore foreign thread while draining (and deregisters when idle so it never blocks
+// qore_cleanup()); defer_process_priv_destroy() waits for registration before returning so qore_cleanup()
+// cannot tear down QorePrograms while a ProcessPriv is still queued.  State is heap-allocated and abandoned
+// in the child across fork() via a QFR_MODULE_RESET fork handler.
+namespace {
+struct DeferredReaperState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<ProcessPriv*> queue;
+    bool shutdown = false;
+    bool started = false;
+    bool registered = false;
+    bool register_failed = false;
+    std::thread thread;
+};
+
+QoreThreadLock deferred_reaper_state_lck;
+DeferredReaperState* deferred_reaper_state = nullptr;
+
+void deferred_reaper_loop(DeferredReaperState* st) {
+    bool is_reg = false;
+    while (true) {
+        ProcessPriv* priv = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(st->mtx);
+            if (st->queue.empty()) {
+                if (is_reg) {
+                    st->registered = false;
+                    lock.unlock();
+                    q_deregister_foreign_thread();
+                    is_reg = false;
+                    lock.lock();
+                    if (!st->queue.empty()) {
+                        continue;
+                    }
+                }
+                if (st->shutdown) {
+                    break;
+                }
+                st->cv.wait(lock, [st] {
+                    return !st->queue.empty() || st->shutdown;
+                });
+                if (st->queue.empty() && st->shutdown) {
+                    break;
+                }
+            }
+            if (!is_reg && !st->queue.empty()) {
+                lock.unlock();
+                int rc = 0;
+                {
+                    QoreString fail_mode;
+                    if (!SystemEnvironment::get("QORE_PROCESS_TEST_DEFER_FAIL", fail_mode)
+                            && !strcmp(fail_mode.c_str(), "register")) {
+                        rc = -1;
+                    } else {
+                        rc = q_register_foreign_thread();
+                    }
+                }
+                lock.lock();
+                if (rc == 0) {
+                    is_reg = true;
+                    st->registered = true;
+                    st->register_failed = false;
+                } else {
+                    st->register_failed = true;
+                    // Never run Qore destructors or ExceptionSink on an unregistered thread (would segfault);
+                    // abandon queued ProcessPriv instances deliberately instead (qore#8900 fu3).
+                    while (!st->queue.empty()) {
+                        ProcessPriv* abandoned = st->queue.back();
+                        st->queue.pop_back();
+                        printd(0, "deferred_reaper_loop(): q_register_foreign_thread() failed (rc=%d); "
+                            "abandoning ProcessPriv %p without running Qore destructors\n", rc, abandoned);
+                    }
+                }
+                st->cv.notify_all();
+            }
+            if (is_reg && !st->queue.empty()) {
+                priv = st->queue.back();
+                st->queue.pop_back();
+            }
+        }
+        if (priv) {
+            ExceptionSink xsink;
+            // Do NOT hold constructor_serializer across finalizeStreams(): finalizeStreams() joins the I/O
+            // thread, which may still be running a user callback that constructs another Process (qore#8900 fu3).
+            priv->finalizeStreams(&xsink);
+            {
+                ConstructorSerializerHelper csh;
+                priv->releaseProcess();
+            }
+            priv->deref();
+            xsink.clear();
+        }
+    }
+    if (is_reg) {
+        {
+            std::lock_guard<std::mutex> lock(st->mtx);
+            st->registered = false;
+        }
+        q_deregister_foreign_thread();
+    }
+}
+
+void defer_process_priv_destroy(ProcessPriv* priv) noexcept {
+    priv->stopBackgroundThreadsForDefer();
+    try {
+        QoreString fail_mode;
+        bool has_fail_mode = !SystemEnvironment::get("QORE_PROCESS_TEST_DEFER_FAIL", fail_mode);
+        if (has_fail_mode && !strcmp(fail_mode.c_str(), "alloc")) {
+            throw std::bad_alloc();
+        }
+        DeferredReaperState* st = nullptr;
+        {
+            AutoLocker al(deferred_reaper_state_lck);
+            if (!deferred_reaper_state) {
+                deferred_reaper_state = new DeferredReaperState();
+            }
+            st = deferred_reaper_state;
+        }
+        std::unique_lock<std::mutex> lock(st->mtx);
+        // Start the reaper thread BEFORE pushing priv so a thread-creation failure cannot leave priv stranded
+        // in st->queue with no thread to drain it (qore#8900 fu3).
+        if (!st->started) {
+            if (has_fail_mode && !strcmp(fail_mode.c_str(), "thread")) {
+                throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again),
+                    "injected thread creation failure");
+            }
+            st->shutdown = false;
+            st->register_failed = false;
+            st->thread = std::thread(deferred_reaper_loop, st);
+            st->started = true;
+        }
+        st->queue.push_back(priv);
+        st->cv.notify_one();
+        // Wait until the reaper is registered as a Qore foreign thread before returning to the calling
+        // background thread, so qore_cleanup()'s waitForAllThreads() cannot race ahead and tear down
+        // QorePrograms while priv is still queued or being destroyed.
+        st->cv.wait(lock, [st] {
+            return st->registered || st->register_failed || st->queue.empty();
+        });
+    } catch (const std::exception& ex) {
+        printd(0, "Process::destructor(): failed to defer destruction from background thread (%s); "
+            "abandoning ProcessPriv %p to avoid self-join abort\n", ex.what(), priv);
+    } catch (...) {
+        printd(0, "Process::destructor(): failed to defer destruction from background thread; "
+            "abandoning ProcessPriv %p to avoid self-join abort\n", priv);
+    }
+}
+
+void deferred_reaper_fork_child(void* lock) {
+    // Abandon the parent's reaper state in the child without touching its mutex or thread handle.
+    deferred_reaper_state = nullptr;
+    qore_fork_child_thread_lock(lock);
+}
+} // anonymous namespace
+
+static QoreForkHandlerRegistration* deferred_reaper_fork_reg = nullptr;
+
+void process_shutdown_deferred_reaper() {
+    DeferredReaperState* st = nullptr;
+    {
+        AutoLocker al(deferred_reaper_state_lck);
+        st = deferred_reaper_state;
+        deferred_reaper_state = nullptr;
+    }
+    if (!st) {
+        return;
+    }
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lock(st->mtx);
+        if (st->started) {
+            st->shutdown = true;
+            st->cv.notify_all();
+            to_join = std::move(st->thread);
+            st->started = false;
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    delete st;
+}
+
 // the registration of the fork handler of constructor_serializer
 static QoreForkHandlerRegistration* constructor_serializer_fork_reg = nullptr;
 
@@ -187,7 +375,10 @@ int process_register_fork_handlers() {
     assert(!constructor_serializer_fork_reg);
     constructor_serializer_fork_reg = qore_register_fork_handler(QFR_MODULE_RESET, "process_constructor_serializer",
         nullptr, nullptr, constructor_serializer_fork_child, nullptr);
-    if (!constructor_serializer_fork_reg || process_priv_register_fork_handlers()) {
+    deferred_reaper_fork_reg = qore_register_fork_handler(QFR_MODULE_LEAF, "process_deferred_reaper",
+        qore_fork_prepare_thread_lock, qore_fork_parent_thread_lock, deferred_reaper_fork_child,
+        &deferred_reaper_state_lck);
+    if (!constructor_serializer_fork_reg || !deferred_reaper_fork_reg || process_priv_register_fork_handlers()) {
         process_unregister_fork_handlers();
         return -1;
     }
@@ -196,6 +387,8 @@ int process_register_fork_handlers() {
 
 void process_unregister_fork_handlers() {
     process_priv_unregister_fork_handlers();
+    qore_unregister_fork_handler(deferred_reaper_fork_reg);
+    deferred_reaper_fork_reg = nullptr;
     qore_unregister_fork_handler(constructor_serializer_fork_reg);
     constructor_serializer_fork_reg = nullptr;
 }
@@ -683,10 +876,17 @@ Process::copy() {
 
 //! Destroys the object; rethrows any pending exceptions thrown in background threads
 /**
-    @throw any Any pending exception thrown in background I/O threads will be rethrown in the destructor
+    @throw any Any pending exception thrown in background I/O threads will be rethrown in the destructor (except when
+    destroyed from the process's own background I/O or stdin-feeder callback thread; see note below)
 
-    @note this constructor is serialized to work around race conditions in multi-threaded contexts in
-    \c boost::process
+    @note Process handle teardown is serialized against process construction to work around race conditions in
+    multi-threaded contexts in \c boost::process (stream finalization runs outside that lock so stream callbacks may
+    construct other \c Process objects without deadlocking).
+
+    @note When a \c Process object is destroyed from its own background \c OutputStream or \c InputStream callback
+    thread, finalization is deferred to a dedicated reaper thread so it does not self-join or abort.  On that
+    deferred path, the background I/O context is stopped immediately (pending undelivered stream output is discarded)
+    and any background exceptions are cleared rather than rethrown to the callback.
 */
 Process::destructor() {
     // an object made in a parent of the current process, which was created with fork(), is abandoned: the thread
@@ -695,9 +895,20 @@ Process::destructor() {
     if (priv->inheritedByFork()) {
         return;
     }
+    // If the Process is being destroyed from its own background I/O or stdin-feeder thread, defer
+    // finalization and deref to a non-background reaper thread so ~ProcessPriv() never self-joins
+    // (which would abort with "Resource deadlock avoided") or frees ProcessPriv while on its stack
+    // (qore#8900 fu2).
+    if (priv->isOnBackgroundThread()) {
+        defer_process_priv_destroy(priv);
+        return;
+    }
+    // Do NOT hold constructor_serializer across finalizeStreams() so a stream callback running on the
+    // background thread can construct another Process without deadlocking (qore#8900 fu3).
+    priv->finalizeStreams(xsink);
     {
         ConstructorSerializerHelper csh;
-        priv->destructor(xsink);
+        priv->releaseProcess();
     }
     priv->deref();
 }
@@ -870,6 +1081,8 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @return \c True if child exited while waiting, otherwise return \c False
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
+    \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
  */
@@ -893,6 +1106,8 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @return \c True if child exited while waiting, \c False in case of timeout
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
+    \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
     if the process terminates in the timeout period
@@ -1245,7 +1460,8 @@ string sorted = p.readStdout(1000);
     @endcode
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
-    @throw PROCESS-CLOSESTDIN-ERROR in case of an error closing the stdin pipe
+    @throw PROCESS-CLOSESTDIN-ERROR in case of an error closing the stdin pipe, or if called from this
+    process's own background I/O thread while an async write is pending
 
     @note This method waits for any pending write operations to complete before closing stdin
  */
