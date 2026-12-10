@@ -152,6 +152,41 @@ class SelfJoinInputStream inherits InputStream {
     }
 }
 
+class CallbackOutputStream inherits OutputStream {
+    private {
+        code<nothing(binary)> cb;
+        *code<nothing()> dtor_cb;
+    }
+    constructor(code<nothing(binary)> c, *code<nothing()> d) {
+        cb = c;
+        dtor_cb = d;
+    }
+    destructor() {
+        if (dtor_cb) {
+            dtor_cb();
+        }
+    }
+    close() {}
+    write(binary data) {
+        cb(data);
+    }
+}
+
+class CallbackInputStream inherits InputStream {
+    private {
+        code<*binary(int)> cb;
+    }
+    constructor(code<*binary(int)> c) {
+        cb = c;
+    }
+    *binary read(int limit) {
+        return cb(limit);
+    }
+    int peek() {
+        return -1;
+    }
+}
+
 #! Regression and concurrency test for qore#8900 and follow-up hardening:
 #! - F2: concurrent Process::write() vs async write-completion handler
 #! - F1: concurrent Process::wait() / wait(timeout) calls racing in ProcessPriv::finalizeStreams()
@@ -168,6 +203,16 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             \testSelfJoinWaitFromOutputStream());
         addTestCase("self-join wait() from InputStream::read() raises PROCESS-WAIT-ERROR",
             \testSelfJoinWaitFromInputStream());
+        addTestCase("B1: delete Process from OutputStream::write() does not abort",
+            \testDeleteFromOutputStream());
+        addTestCase("B1: delete Process from InputStream::read() does not abort",
+            \testDeleteFromInputStream());
+        addTestCase("B2: running(), terminate(), terminateTree() from OutputStream::write() do not deadlock",
+            \testRunningAndTerminateFromOutputStream());
+        addTestCase("S2: closeStdin() after write() from OutputStream::write() raises PROCESS-CLOSESTDIN-ERROR",
+            \testCloseStdinFromOutputStream());
+        addTestCase("S3: reused TID after I/O thread exits can call wait() (kills stale-qtid mutant M4)",
+            \testReusedTidCanWaitAfterExit());
         addTestCase("concurrent detach() and wait() on detached_pid", \testConcurrentDetachAndWait());
         set_return_value(main());
     }
@@ -343,16 +388,326 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
         }
     }
 
+    testDeleteFromOutputStream() {
+        Mutex m();
+        Condition cv();
+        *Process proc;
+        bool done = False;
+        Counter finished(1);
+        *hash<ExceptionInfo> del_ex;
+
+        OutputStream s = new CallbackOutputStream(sub (binary d) {
+            if (done) {
+                return;
+            }
+            done = True;
+            on_exit finished.dec();
+            {
+                AutoLock al(m);
+                while (!proc) {
+                    cv.wait(m);
+                }
+            }
+            try {
+                delete proc;
+            } catch (hash<ExceptionInfo> ex) {
+                del_ex = ex;
+            }
+        });
+
+        Process p("/bin/sh", ("-c", "read l; echo x"), {"stdout": s});
+        {
+            AutoLock al(m);
+            proc = p;
+            cv.broadcast();
+        }
+        p.write("go\n");
+        remove p;
+        finished.waitForZero();
+        assertTrue(done, "OutputStream::write() ran and deleted Process");
+        assertNothing(del_ex, "deleting Process from OutputStream::write() threw no exception");
+
+        # Also verify when Process holds the ONLY reference to a Qore OutputStream subclass with a Qore destructor():
+        # the deferred reaper thread must be registered as a Qore foreign thread so destructor() runs safely.
+        {
+            Mutex m2();
+            Condition cv2();
+            *Process proc2;
+            bool done2 = False;
+            Counter dtor_ran(1);
+
+            Process p2("/bin/sh", ("-c", "read l; echo y"), {"stdout": new CallbackOutputStream(
+                sub (binary d) {
+                    if (done2) {
+                        return;
+                    }
+                    done2 = True;
+                    {
+                        AutoLock al(m2);
+                        while (!proc2) {
+                            cv2.wait(m2);
+                        }
+                    }
+                    delete proc2;
+                },
+                sub () {
+                    dtor_ran.dec();
+                })});
+            {
+                AutoLock al(m2);
+                proc2 = p2;
+                cv2.broadcast();
+            }
+            p2.write("go\n");
+            remove p2;
+            dtor_ran.waitForZero();
+            assertTrue(done2, "sole-owner OutputStream::write() deleted Process");
+            assertEq(0, dtor_ran.getCount(), "Qore OutputStream::destructor() ran cleanly on deferred reaper thread");
+        }
+    }
+
+    testDeleteFromInputStream() {
+        Mutex m();
+        Condition cv();
+        *Process proc;
+        bool done = False;
+        Counter finished(1);
+        *hash<ExceptionInfo> del_ex;
+
+        InputStream s = new CallbackInputStream(*binary sub (int limit) {
+            if (done) {
+                return NOTHING;
+            }
+            done = True;
+            on_exit finished.dec();
+            {
+                AutoLock al(m);
+                while (!proc) {
+                    cv.wait(m);
+                }
+            }
+            try {
+                delete proc;
+            } catch (hash<ExceptionInfo> ex) {
+                del_ex = ex;
+            }
+            return binary("x");
+        });
+
+        Process p("cat", (), {"stdin": s});
+        {
+            AutoLock al(m);
+            proc = p;
+            cv.broadcast();
+        }
+        remove p;
+        finished.waitForZero();
+        assertTrue(done, "InputStream::read() ran and deleted Process");
+        assertNothing(del_ex, "deleting Process from InputStream::read() threw no exception");
+    }
+
+    testRunningAndTerminateFromOutputStream() {
+        # 1. running() from OutputStream::write() after child has ended (exact B2 repro)
+        {
+            Mutex m();
+            Condition cv();
+            *Process proc;
+            bool done = False;
+            *bool is_running;
+            *hash<ExceptionInfo> cb_ex;
+
+            OutputStream s = new CallbackOutputStream(sub (binary d) {
+                if (done) {
+                    return;
+                }
+                done = True;
+                Process p_ref;
+                {
+                    AutoLock al(m);
+                    while (!proc) {
+                        cv.wait(m);
+                    }
+                    p_ref = proc;
+                }
+                Process::waitForTermination(p_ref.id());
+                try {
+                    is_running = p_ref.running();
+                } catch (hash<ExceptionInfo> ex) {
+                    cb_ex = ex;
+                }
+            });
+
+            Process p("/bin/sh", ("-c", "read l; printf x"), {"stdout": s});
+            {
+                AutoLock al(m);
+                proc = p;
+                cv.broadcast();
+            }
+            p.write("go\n");
+            p.wait();
+            assertTrue(done, "OutputStream::write() ran for running() check");
+            assertNothing(cb_ex, "running() from OutputStream::write() threw no exception");
+            assertFalse(is_running, "running() from OutputStream::write() returned False for ended child");
+        }
+
+        # 2. terminateTree() from OutputStream::write()
+        {
+            Mutex m();
+            Condition cv();
+            *Process proc;
+            bool done = False;
+            *bool term_res;
+            *hash<ExceptionInfo> cb_ex;
+
+            OutputStream s = new CallbackOutputStream(sub (binary d) {
+                if (done) {
+                    return;
+                }
+                done = True;
+                Process p_ref;
+                {
+                    AutoLock al(m);
+                    while (!proc) {
+                        cv.wait(m);
+                    }
+                    p_ref = proc;
+                }
+                try {
+                    term_res = p_ref.terminateTree();
+                } catch (hash<ExceptionInfo> ex) {
+                    cb_ex = ex;
+                }
+            });
+
+            Process p("/bin/sh", ("-c", "read l; echo x; exec sleep 60"), {"stdout": s});
+            {
+                AutoLock al(m);
+                proc = p;
+                cv.broadcast();
+            }
+            p.write("go\n");
+            p.wait();
+            assertTrue(done, "OutputStream::write() ran for terminateTree() check");
+            assertNothing(cb_ex, "terminateTree() from OutputStream::write() threw no exception");
+            assertTrue(term_res, "terminateTree() from OutputStream::write() returned True");
+            assertFalse(p.running(), "child is no longer running after terminateTree()");
+        }
+    }
+
+    testCloseStdinFromOutputStream() {
+        Mutex m();
+        Condition cv();
+        *Process proc;
+        bool done = False;
+        Counter cb_done(1);
+        *hash<ExceptionInfo> close_ex;
+
+        OutputStream s = new CallbackOutputStream(sub (binary d) {
+            if (done) {
+                return;
+            }
+            done = True;
+            on_exit cb_done.dec();
+            Process p_ref;
+            {
+                AutoLock al(m);
+                while (!proc) {
+                    cv.wait(m);
+                }
+                p_ref = proc;
+            }
+            p_ref.write("more\n");
+            try {
+                p_ref.closeStdin();
+            } catch (hash<ExceptionInfo> ex) {
+                close_ex = ex;
+            }
+        });
+
+        Process p("cat", (), {"stdout": s});
+        {
+            AutoLock al(m);
+            proc = p;
+            cv.broadcast();
+        }
+        p.write("first\n");
+        cb_done.waitForZero();
+        p.closeStdin();
+        p.wait();
+        assertTrue(done, "OutputStream::write() ran for closeStdin() check");
+        assertEq("PROCESS-CLOSESTDIN-ERROR", close_ex.err,
+            "closeStdin() after write() from OutputStream::write() raises PROCESS-CLOSESTDIN-ERROR");
+    }
+
+    testReusedTidCanWaitAfterExit() {
+        int io_tid = -1;
+        OutputStream s = new CallbackOutputStream(sub (binary d) {
+            if (io_tid == -1) {
+                io_tid = gettid();
+            }
+        });
+        Process p("/bin/sh", ("-c", "echo tid-test"), {"stdout": s});
+        p.wait();
+        assertGt(0, io_tid, "captured I/O thread TID");
+
+        # q_register_foreign_thread() calls get_thread_entry(true), which reuses the most recently released
+        # foreign-thread TID.  Start a second Process whose I/O thread reuses p's old io_tid and calls p.wait()
+        # on the finished first Process: if p's m_asio_qtid was not cleared on exit (mutant M4), p.wait()
+        # would falsely raise PROCESS-WAIT-ERROR.
+        bool reused = False;
+        *bool wait_rc;
+        *hash<ExceptionInfo> wait_ex;
+        for (int attempt = 0; attempt < 8 && !reused; ++attempt) {
+            OutputStream s2 = new CallbackOutputStream(sub (binary d) {
+                if (!reused && gettid() == io_tid) {
+                    reused = True;
+                    try {
+                        wait_rc = p.wait();
+                    } catch (hash<ExceptionInfo> ex) {
+                        wait_ex = ex;
+                    }
+                }
+            });
+            Process p2("/bin/sh", ("-c", "echo tid-reuse-" + string(attempt)), {"stdout": s2});
+            p2.wait();
+        }
+        assertTrue(reused, "a subsequent foreign I/O thread reused the first I/O thread's TID");
+        assertNothing(wait_ex, "reused TID calling wait() on finished Process must not raise PROCESS-WAIT-ERROR");
+        assertTrue(wait_rc, "reused TID calling wait() returned True");
+    }
+
     testConcurrentDetachAndWait() {
         for (int iter = 0; iter < 15; ++iter) {
             Process p("/bin/sh", ("-c", "echo detach-" + string(iter)));
+            int orig_pid = p.id();
             Mutex start_m();
             Condition start_c();
             bool go = False;
-            Counter ready(2);
-            Counter done(2);
+            Counter ready(3);
+            Counter done(3);
             Mutex err_m();
             list<hash<ExceptionInfo>> errs = ();
+            bool wait_rc = False;
+
+            # Two concurrent detach() threads + one wait() thread
+            for (int d = 0; d < 2; ++d) {
+                background sub () {
+                    on_exit done.dec();
+                    ready.dec();
+                    {
+                        AutoLock al(start_m);
+                        while (!go) {
+                            start_c.wait(start_m);
+                        }
+                    }
+                    try {
+                        p.detach();
+                    } catch (hash<ExceptionInfo> ex) {
+                        AutoLock al(err_m);
+                        errs += ex;
+                    }
+                }();
+            }
 
             background sub () {
                 on_exit done.dec();
@@ -364,24 +719,7 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
                     }
                 }
                 try {
-                    p.detach();
-                } catch (hash<ExceptionInfo> ex) {
-                    AutoLock al(err_m);
-                    errs += ex;
-                }
-            }();
-
-            background sub () {
-                on_exit done.dec();
-                ready.dec();
-                {
-                    AutoLock al(start_m);
-                    while (!go) {
-                        start_c.wait(start_m);
-                    }
-                }
-                try {
-                    p.wait();
+                    wait_rc = p.wait();
                 } catch (hash<ExceptionInfo> ex) {
                     AutoLock al(err_m);
                     errs += ex;
@@ -397,6 +735,9 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
 
             done.waitForZero();
             assertEq((), errs, sprintf("no concurrent detach/wait errors (iter=%d)", iter));
+            assertTrue(wait_rc, sprintf("wait() returned True (iter=%d)", iter));
+            assertFalse(p.running(), sprintf("process is not running after wait() (iter=%d)", iter));
+            assertEq(orig_pid, p.id(), sprintf("detached process kept its PID (iter=%d)", iter));
         }
     }
 }

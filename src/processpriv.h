@@ -293,6 +293,26 @@ public:
     //! Terminate the process and all its children
     DLLLOCAL bool terminateTree(ExceptionSink* xsink);
 
+    //! Returns true if the current thread is this Process's own I/O thread or stdin feeder thread.
+    DLLLOCAL bool isOnBackgroundThread() const {
+        int tid = q_gettid();
+        return tid > 0
+            && (m_asio_qtid.load(std::memory_order_acquire) == tid
+                || m_stdin_feeder_qtid.load(std::memory_order_acquire) == tid);
+    }
+
+    //! Returns true if the current thread is this Process's own I/O thread.
+    DLLLOCAL bool isOnAsioThread() const {
+        int tid = q_gettid();
+        return tid > 0 && m_asio_qtid.load(std::memory_order_acquire) == tid;
+    }
+
+    //! Signals the background threads to stop before handing destruction to the deferred reaper thread (qore#8900 fu2)
+    DLLLOCAL void stopBackgroundThreadsForDefer() {
+        stopStdinFeeder();
+        m_asio_ctx.stop();
+    }
+
 protected:
     DLLLOCAL virtual ~ProcessPriv();
 
@@ -816,14 +836,6 @@ private:
     */
     std::atomic<int> m_asio_qtid{-1};
     std::atomic<int> m_stdin_feeder_qtid{-1};
-
-    //! Returns true if the current thread is this Process's own I/O thread or stdin feeder thread.
-    DLLLOCAL bool isOnBackgroundThread() const {
-        int tid = q_gettid();
-        return tid > 0
-            && (m_asio_qtid.load(std::memory_order_acquire) == tid
-                || m_stdin_feeder_qtid.load(std::memory_order_acquire) == tid);
-    }
 
     //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
     QoreThreadLock m_async_write_lck;
