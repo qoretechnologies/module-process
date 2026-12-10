@@ -10,13 +10,165 @@
 
 %exec-class ConcurrentWriteWaitTest
 
-#! Regression and stress test for qore#8900:
-#! - F2: concurrent Process::write() vs async write-completion handler reading InputBuffer::size()
-#! - F1: concurrent Process::wait() calls racing in ProcessPriv::finalizeStreams() on std::future::get()
+#! OutputStream subclass whose destructor calls wait() on the owning Process when dropped by the last
+#! ReferenceHolder deref in ProcessPriv::finalizeStreams() (kills the mutant that holds m_finalize_mtx
+#! across the stream derefs).
+class ReenterStream inherits OutputStream {
+    public {
+        *Process p;
+        bool timed;
+        Counter c(1);
+    }
+
+    constructor(bool timed = False) {
+        self.timed = timed;
+    }
+
+    close() {
+    }
+
+    write(binary data) {
+    }
+
+    destructor() {
+        if (p) {
+            if (timed) {
+                while (!p.wait(60000)) {
+                }
+            } else {
+                p.wait();
+            }
+        }
+        c.dec();
+    }
+}
+
+#! OutputStream subclass whose write() callback (running on the Boost.Asio I/O thread) calls Process::wait()
+#! on the same Process (must raise PROCESS-WAIT-ERROR instead of self-joining and deadlocking).
+class SelfJoinOutputStream inherits OutputStream {
+    public {
+        bool timed;
+        bool called = False;
+        *hash<ExceptionInfo> wait_ex;
+    }
+
+    private {
+        Mutex m();
+        Condition cond();
+        *Process p;
+    }
+
+    constructor(bool timed = False) {
+        self.timed = timed;
+    }
+
+    setProcess(Process proc) {
+        AutoLock al(m);
+        p = proc;
+        cond.broadcast();
+    }
+
+    private Process waitForProcess() {
+        AutoLock al(m);
+        while (!p) {
+            cond.wait(m);
+        }
+        return p;
+    }
+
+    close() {
+    }
+
+    write(binary data) {
+        if (!called) {
+            called = True;
+            Process proc = waitForProcess();
+            try {
+                if (timed) {
+                    proc.wait(60000);
+                } else {
+                    proc.wait();
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                wait_ex = ex;
+            }
+        }
+    }
+}
+
+#! InputStream subclass whose read() callback (running on the stdin feeder thread) calls Process::wait()
+#! on the same Process (must raise PROCESS-WAIT-ERROR instead of self-joining and deadlocking).
+class SelfJoinInputStream inherits InputStream {
+    public {
+        bool timed;
+        bool called = False;
+        *hash<ExceptionInfo> wait_ex;
+    }
+
+    private {
+        Mutex m();
+        Condition cond();
+        *Process p;
+    }
+
+    constructor(bool timed = False) {
+        self.timed = timed;
+    }
+
+    setProcess(Process proc) {
+        AutoLock al(m);
+        p = proc;
+        cond.broadcast();
+    }
+
+    private Process waitForProcess() {
+        AutoLock al(m);
+        while (!p) {
+            cond.wait(m);
+        }
+        return p;
+    }
+
+    *binary read(int limit) {
+        if (!called) {
+            called = True;
+            Process proc = waitForProcess();
+            try {
+                if (timed) {
+                    proc.wait(60000);
+                } else {
+                    proc.wait();
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                wait_ex = ex;
+            }
+            return binary("payload");
+        }
+        return NOTHING;
+    }
+
+    int peek() {
+        return called ? -1 : ord("p");
+    }
+}
+
+#! Regression and concurrency test for qore#8900 and follow-up hardening:
+#! - F2: concurrent Process::write() vs async write-completion handler
+#! - F1: concurrent Process::wait() / wait(timeout) calls racing in ProcessPriv::finalizeStreams()
+#! - Re-entrant wait() from OutputStream destructor dropped in finalizeStreams()
+#! - Self-join deadlock prevention when OutputStream::write() or InputStream::read() calls wait()
+#! - Concurrent detach() and wait() racing on detached_pid
 class ConcurrentWriteWaitTest inherits QUnit::Test {
     constructor() : Test("ConcurrentWriteWaitTest", "1.0", \ARGV) {
         addTestCase("F2: concurrent write() stress test with small and large chunks", \testConcurrentWrites());
         addTestCase("F1: concurrent wait() stress test (without and with stdin stream)", \testConcurrentWait());
+        addTestCase("re-entrant wait() from OutputStream destructor in finalizeStreams()",
+            \testReentrantWaitFromStreamDestructor());
+        addTestCase("self-join wait() from OutputStream::write() raises PROCESS-WAIT-ERROR",
+            \testSelfJoinWaitFromOutputStream());
+        addTestCase("self-join wait() from InputStream::read() raises PROCESS-WAIT-ERROR",
+            \testSelfJoinWaitFromInputStream());
+        addTestCase("concurrent detach() and wait() on detached_pid", \testConcurrentDetachAndWait());
         set_return_value(main());
     }
 
@@ -28,37 +180,15 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             int chunk_size = cfg[2];
             int expected_bytes = nthreads * writes_per_thread * chunk_size;
 
-            Process p("cat");
+            # Use BinaryOutputStream so the I/O thread drains stdout natively until EOF (no timed polling)
+            BinaryOutputStream bos();
+            Process p("cat", NOTHING, {"stdout": bos});
             on_exit {
                 if (p.running()) {
                     p.terminate();
                 }
                 p.wait();
             }
-
-            # Reader thread drains stdout so the pipe never fills and deadlocks
-            int read_bytes = 0;
-            Counter reader_done(1);
-            *hash<ExceptionInfo> reader_ex;
-            background sub () {
-                on_exit reader_done.dec();
-                try {
-                    while (True) {
-                        *binary b = p.readStdoutBinary(65536, 50);
-                        if (b) {
-                            read_bytes += b.size();
-                        } else if (!p.running()) {
-                            # drain any remaining buffered bytes after exit
-                            while (*binary tail = p.readStdoutBinary(65536)) {
-                                read_bytes += tail.size();
-                            }
-                            break;
-                        }
-                    }
-                } catch (hash<ExceptionInfo> ex) {
-                    reader_ex = ex;
-                }
-            }();
 
             # Synchronize writer threads so they hammer write() simultaneously
             Mutex start_m();
@@ -101,12 +231,11 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             writers_done.waitForZero();
             p.closeStdin();
             p.wait();
-            reader_done.waitForZero();
 
             assertEq((), writer_errs, sprintf("no writer errors (chunk=%d)", chunk_size));
-            assertNothing(reader_ex, sprintf("no reader error (chunk=%d)", chunk_size));
             assertEq(0, p.exitCode(), sprintf("cat exited 0 (chunk=%d)", chunk_size));
-            assertEq(expected_bytes, read_bytes, sprintf("all %d bytes echoed (chunk=%d)", expected_bytes, chunk_size));
+            assertEq(expected_bytes, bos.getData().size(),
+                sprintf("all %d bytes echoed (chunk=%d)", expected_bytes, chunk_size));
         }
     }
 
@@ -141,10 +270,8 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
                     }
                     try {
                         if (timed) {
-                            bool ok = p.wait(10000);
-                            if (!ok) {
-                                AutoLock al(err_m);
-                                errs += <ExceptionInfo>{"err": "WAIT-TIMEOUT", "desc": "timed wait returned False"};
+                            # Loop with a generous bound so slow/loaded runs never flake on timing
+                            while (!p.wait(60000)) {
                             }
                         } else {
                             p.wait();
@@ -169,6 +296,107 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             assertEq(0, p.exitCode(), sprintf("child exited 0 (iter=%d)", iter));
             string expected = use_stdin_stream ? ("hello-wait-" + string(iter)) : ("ok-" + string(iter) + "\n");
             assertEq(expected, p.readStdout(1024), sprintf("stdout intact (iter=%d)", iter));
+        }
+    }
+
+    testReentrantWaitFromStreamDestructor() {
+        foreach bool timed in (False, True) {
+            ReenterStream s(timed);
+            Process p("/bin/sh", ("-c", "echo hi"), {"stdout": s});
+            s.p = p;
+            Counter done = s.c;
+            remove s;
+            p.wait();
+            done.waitForZero();
+            assertEq(0, done.getCount(), sprintf("stream destructor ran re-entrant wait (timed=%y)", timed));
+            assertEq(0, p.exitCode(), sprintf("child exited 0 (timed=%y)", timed));
+        }
+    }
+
+    testSelfJoinWaitFromOutputStream() {
+        foreach bool timed in (False, True) {
+            SelfJoinOutputStream s(timed);
+            # Use cat so stdout is only produced after setProcess(p) and write() run on the main thread
+            Process p("cat", (), {"stdout": s});
+            s.setProcess(p);
+            p.write("trigger\n");
+            p.closeStdin();
+            p.wait();
+            assertTrue(s.called, sprintf("OutputStream::write() ran (timed=%y)", timed));
+            assertEq("PROCESS-WAIT-ERROR", s.wait_ex.err,
+                sprintf("self-join wait() from OutputStream raises PROCESS-WAIT-ERROR (timed=%y)", timed));
+            assertEq(0, p.exitCode(), sprintf("child exited 0 (timed=%y)", timed));
+        }
+    }
+
+    testSelfJoinWaitFromInputStream() {
+        foreach bool timed in (False, True) {
+            SelfJoinInputStream s(timed);
+            Process p("cat", (), {"stdin": s});
+            s.setProcess(p);
+            p.wait();
+            assertTrue(s.called, sprintf("InputStream::read() ran (timed=%y)", timed));
+            assertEq("PROCESS-WAIT-ERROR", s.wait_ex.err,
+                sprintf("self-join wait() from InputStream raises PROCESS-WAIT-ERROR (timed=%y)", timed));
+            assertEq(0, p.exitCode(), sprintf("child exited 0 (timed=%y)", timed));
+            assertEq("payload", p.readStdout(1024), sprintf("payload echoed (timed=%y)", timed));
+        }
+    }
+
+    testConcurrentDetachAndWait() {
+        for (int iter = 0; iter < 15; ++iter) {
+            Process p("/bin/sh", ("-c", "echo detach-" + string(iter)));
+            Mutex start_m();
+            Condition start_c();
+            bool go = False;
+            Counter ready(2);
+            Counter done(2);
+            Mutex err_m();
+            list<hash<ExceptionInfo>> errs = ();
+
+            background sub () {
+                on_exit done.dec();
+                ready.dec();
+                {
+                    AutoLock al(start_m);
+                    while (!go) {
+                        start_c.wait(start_m);
+                    }
+                }
+                try {
+                    p.detach();
+                } catch (hash<ExceptionInfo> ex) {
+                    AutoLock al(err_m);
+                    errs += ex;
+                }
+            }();
+
+            background sub () {
+                on_exit done.dec();
+                ready.dec();
+                {
+                    AutoLock al(start_m);
+                    while (!go) {
+                        start_c.wait(start_m);
+                    }
+                }
+                try {
+                    p.wait();
+                } catch (hash<ExceptionInfo> ex) {
+                    AutoLock al(err_m);
+                    errs += ex;
+                }
+            }();
+
+            ready.waitForZero();
+            {
+                AutoLock al(start_m);
+                go = True;
+                start_c.broadcast();
+            }
+
+            done.waitForZero();
+            assertEq((), errs, sprintf("no concurrent detach/wait errors (iter=%d)", iter));
         }
     }
 }

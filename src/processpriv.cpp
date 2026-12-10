@@ -1766,8 +1766,12 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 stream_cnt.dec(nullptr);
                 return;
             }
-            ON_BLOCK_EXIT([registered] () {
+            if (registered) {
+                m_asio_qtid.store(q_gettid(), std::memory_order_release);
+            }
+            ON_BLOCK_EXIT([this, registered] () {
                 if (registered) {
+                    m_asio_qtid.store(-1, std::memory_order_release);
                     q_deregister_foreign_thread();
                 }
             });
@@ -1872,8 +1876,10 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         stdin_unregistered = true;
                         return;
                     }
-                    ON_BLOCK_EXIT([registered]() {
+                    m_stdin_feeder_qtid.store(q_gettid(), std::memory_order_release);
+                    ON_BLOCK_EXIT([this, registered]() {
                         if (registered) {
+                            m_stdin_feeder_qtid.store(-1, std::memory_order_release);
                             q_deregister_foreign_thread();
                         }
                     });
@@ -2758,7 +2764,8 @@ int ProcessPriv::id(ExceptionSink* xsink) {
     }
 
     try {
-        return detached_pid ? detached_pid : m_process->id();
+        int dpid = detached_pid.load(std::memory_order_acquire);
+        return dpid ? dpid : m_process->id();
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-ID-ERROR", "%s", ex.what());
     }
@@ -2790,16 +2797,17 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
     // a child started by this object that has been reaped elsewhere is neither checked nor collected by its PID, which
     // another child of this process may have taken; if the PID cannot be checked, it is checked as before (see
     // reapLocked())
-    if (!from_pid && !checkChildPidLocked(detached_pid ? detached_pid : child_pid)) {
+    int dpid = detached_pid.load(std::memory_order_acquire);
+    if (!from_pid && !checkChildPidLocked(dpid ? dpid : child_pid)) {
         return false;
     }
 
-    if (detached_pid) {
+    if (dpid) {
         int code = 0;
         while (true) {
-            int res = ::waitpid(detached_pid, &code, WNOHANG);
+            int res = ::waitpid(dpid, &code, WNOHANG);
             //printd(5, "ProcessPriv::running() detached PID %d; waitpid() result: %d code: %d exited: %d signaled: %d\n",
-            //    detached_pid, res, code, (int)WIFEXITED(code), (int)WIFSIGNALED(code));
+            //    dpid, res, code, (int)WIFEXITED(code), (int)WIFSIGNALED(code));
             if (res == -1) {
                 if (errno == EINTR) {
                     // interrupted by a signal, try again
@@ -2813,10 +2821,10 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
                         setReapedElsewhere();
                         return false;
                     }
-                    return checkAttachedPidLocked(detached_pid, xsink);
+                    return checkAttachedPidLocked(dpid, xsink);
                 }
                 xsink->raiseException("PROCESS-RUNNING-ERROR", "Cannot check detached process with PID %d: %s",
-                    detached_pid, strerror(errno));
+                    dpid, strerror(errno));
                 return false;
             } else if (!res) {
                 return true;
@@ -2926,12 +2934,19 @@ void ProcessPriv::stopStdinFeeder() {
 }
 
 void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
+    if (isOnBackgroundThread()) {
+        if (xsink && !*xsink) {
+            xsink->raiseException("PROCESS-WAIT-ERROR",
+                "cannot finalize Process streams from the process's own I/O or stdin feeder thread");
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> flck(m_finalize_mtx);
         stopStdinFeeder();
 
         // the asio context is stopped in the process handler unless the process has been detached
-        if (detached_pid) {
+        if (detached_pid.load(std::memory_order_acquire)) {
             m_asio_ctx.stop();
             try {
                 m_asio_ctx.run();
@@ -3021,6 +3036,11 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
     }
+    if (isOnBackgroundThread()) {
+        xsink->raiseException("PROCESS-WAIT-ERROR",
+            "cannot call Process::wait() from the process's own I/O or stdin feeder thread");
+        return false;
+    }
 
     // if the child has already exited, only the background I/O needs to finish; without waiting for it, output
     // could still be incomplete, and the I/O thread could still be running when this object is destroyed
@@ -3081,6 +3101,11 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
 
 bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
+        return false;
+    }
+    if (isOnBackgroundThread()) {
+        xsink->raiseException("PROCESS-WAIT-ERROR",
+            "cannot call Process::wait() from the process's own I/O or stdin feeder thread");
         return false;
     }
 
@@ -3196,8 +3221,9 @@ bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
             return false;
         }
         if (rc < 0) {
+            int dpid = detached_pid.load(std::memory_order_acquire);
             xsink->raiseErrnoException("PROCESS-WAIT-ERROR", errno, "cannot wait for the end of the process with "
-                "PID %d", detached_pid ? detached_pid : m_process->id());
+                "PID %d", dpid ? dpid : m_process->id());
             return false;
         }
         if (rc > 0) {
@@ -3254,7 +3280,7 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
     }
 
     // the handle of a detached process has been released and has no PID any more, so the process is detached once
-    if (detached_pid) {
+    if (detached_pid.load(std::memory_order_acquire)) {
         return true;
     }
 
@@ -3264,7 +3290,7 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
         {
             // the I/O thread reads it under the lock
             std::lock_guard<std::mutex> lock(mtx_process_status);
-            detached_pid = pid;
+            detached_pid.store(pid, std::memory_order_release);
         }
         // the I/O thread no longer watches the end of the child, which running() and wait() collect from now on; the
         // watch is cancelled in the I/O thread, which owns it (if the thread has ended, the handler is never run)
@@ -3282,7 +3308,7 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
     // descriptor already
     if (end_fd == -1) {
         if (from_pid) {
-            openEndFd(detached_pid);
+            openEndFd(detached_pid.load(std::memory_order_acquire));
         } else {
             // a child started by this object: a descriptor opened now by its PID could refer to another child of
             // this process that has taken the PID, if the child has been reaped elsewhere, so the one opened when the
@@ -3390,7 +3416,8 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
     }
 
 #ifdef HAVE_KILL
-    int pid = detached_pid ? detached_pid : m_process->id();
+    int dpid = detached_pid.load(std::memory_order_acquire);
+    int pid = dpid ? dpid : m_process->id();
     // CRITICAL: Validate PID before calling kill()
     // If pid is -1 (invalid/moved-from process), kill(-1, sig) would kill ALL user processes!
     // pid=0 would send signal to all processes in the process group.
@@ -3463,7 +3490,8 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
 
     // CRITICAL: Validate PID before calling kill()
     // If pid is -1 (invalid/moved-from process), kill(-1, sig) would kill ALL user processes!
-    int pid = detached_pid ? detached_pid : m_process->id();
+    int dpid = detached_pid.load(std::memory_order_acquire);
+    int pid = dpid ? dpid : m_process->id();
     if (pid <= 0) {
         xsink->raiseException("PROCESS-TERMINATE-ERROR", "cannot terminate invalid process (pid=%d)", pid);
         return false;
@@ -3678,7 +3706,8 @@ int ProcessPriv::sendVerifiedSignal(int sig, ExceptionSink* xsink, const char* e
     int err = 0;
     try {
         std::lock_guard<std::mutex> lock(mtx_process_status);
-        pid = detached_pid ? detached_pid : (child_pid ? child_pid : m_process->id());
+        int dpid = detached_pid.load(std::memory_order_acquire);
+        pid = dpid ? dpid : (child_pid ? child_pid : m_process->id());
         // CRITICAL: a non-positive PID has special meanings to kill()
         if (pid <= 0) {
             rc = PSR_ERROR;
@@ -4855,7 +4884,8 @@ QoreListNode* ProcessPriv::getChildPids(ExceptionSink* xsink) {
         return nullptr;
     }
 
-    int pid = detached_pid ? detached_pid : m_process->id();
+    int dpid = detached_pid.load(std::memory_order_acquire);
+    int pid = dpid ? dpid : m_process->id();
     return getChildPids(pid, xsink);
 }
 

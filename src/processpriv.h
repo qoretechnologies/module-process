@@ -448,12 +448,6 @@ private:
             return stream->read(dest, static_cast<int64>(n), xsink);
         }
 
-        //! Get size of data currently in buffer.
-        DLLLOCAL size_t size() {
-            std::lock_guard<std::mutex> lock(m_mtx);
-            return m_buf.size();
-        }
-
         //! Write data into the input buffer.
         DLLLOCAL void write(const char* src, size_t n) {
             // cannot be called if an input stream has been set already
@@ -816,6 +810,21 @@ private:
     //! Mutex serializing finalizeStreams() future joins across concurrent wait() callers (qore#8900)
     std::mutex m_finalize_mtx{};
 
+    //! Registered Qore TIDs of this Process's background I/O and stdin feeder threads (qore#8900 fu1)
+    /** Checked lock-free before acquiring @ref m_finalize_mtx or waiting on process status so user
+        stream callbacks on either thread cannot self-join and deadlock.
+    */
+    std::atomic<int> m_asio_qtid{-1};
+    std::atomic<int> m_stdin_feeder_qtid{-1};
+
+    //! Returns true if the current thread is this Process's own I/O thread or stdin feeder thread.
+    DLLLOCAL bool isOnBackgroundThread() const {
+        int tid = q_gettid();
+        return tid > 0
+            && (m_asio_qtid.load(std::memory_order_acquire) == tid
+                || m_stdin_feeder_qtid.load(std::memory_order_acquire) == tid);
+    }
+
     //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
     QoreThreadLock m_async_write_lck;
     QoreCondition m_async_write_cond;
@@ -1160,7 +1169,7 @@ private:
     int m_in_stream_fd = -1;
 
     //! The PID of a detached process; 0 if the process has not been detached
-    int detached_pid = 0;
+    std::atomic<int> detached_pid{0};
 
     //! True if the object was created from a PID; the background handler does not report the end of such a process
     bool from_pid = false;
