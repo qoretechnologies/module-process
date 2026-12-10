@@ -95,8 +95,10 @@
       async write is pending now raises \c PROCESS-CLOSESTDIN-ERROR instead of deadlocking; calling
       @ref Qore::Process::Process::running() "running()", @ref Qore::Process::Process::terminate() "terminate()",
       @ref Qore::Process::Process::terminateTree() "terminateTree()", or destroying the \c Process object from its
-      own background thread now completes safely instead of deadlocking or aborting
-      (<a href="https://github.com/qoretechnologies/qore/issues/8900">issue 8900</a>).
+      own background thread (including when the callback constructs another \c Process) now completes without
+      deadlocking or aborting (on the deferred destruction path, pending undelivered stream output is discarded and
+      background exceptions are cleared rather than rethrown to the callback;
+      <a href="https://github.com/qoretechnologies/qore/issues/8900">issue 8900</a>).
     - @ref Qore::Process::Process::wait() "wait()", @ref Qore::Process::Process::running() "running()" and
       @ref Qore::Process::Process::terminate() "terminate()" no longer collect the end of the child themselves while
       the background thread of the process waits for it, and \c terminate() reports \c SIGKILL as the exit code of the

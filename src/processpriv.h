@@ -142,6 +142,12 @@ public:
 
     DLLLOCAL int destructor(ExceptionSink* xsink);
 
+    //! Joins the background I/O and stdin-feeder threads and rethrows any pending background exceptions
+    DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
+
+    //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
+    DLLLOCAL void releaseProcess();
+
     //! Returns true if the object was made in a parent of the current process, which was created with fork()
     /** Such an object cannot be used: its background I/O thread does not exist in the current process, and its child
         process is a child of the parent.  It cannot be deleted either, since deleting it would wait for that thread
@@ -364,7 +370,6 @@ private:
             const resource_limits& limits,
             bool killOnParentExit);
 
-    DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
     DLLLOCAL void stopStdinFeeder();
 
     DLLLOCAL QoreStringNode* getString(QoreStringNode* str);
@@ -1018,8 +1023,16 @@ private:
     //! before it collects the end; read from an environment variable (QORE_PROCESS_TEST_REAP_LATCH), for tests only
     std::string test_reap_latch;
 
+    //! The path of a FIFO to which wait()/wait(timeout) writes one byte (non-blocking) right after acquiring
+    //! mtx_process_status and incrementing process_status_waiting, before entering cond_process_status.wait/wait_for;
+    //! read from QORE_PROCESS_TEST_WAIT_ENTER_FIFO, for tests only
+    std::string test_wait_enter_fifo;
+
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();
+
+    //! Test hook: writes one byte non-blockingly to test_wait_enter_fifo if configured
+    DLLLOCAL void notifyTestWaitEnter() const;
 
     //! Sends a signal through a process descriptor (pidfd_send_signal()); returns 0, or -1 with errno set (ENOSYS on
     //! platforms without it)
@@ -1080,9 +1093,6 @@ private:
     //! Waits until the end of the process killed by terminate() has been collected, as terminate() did before it
     //! stopped waiting; used by terminateTree()
     DLLLOCAL bool waitKilledEnd(ExceptionSink* xsink);
-
-    //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
-    DLLLOCAL void releaseProcess();
 
     //! Sends a signal to the process unless it has been reaped; mtx_process_status must be held
     /** @param via_fd if not null, set to true if the result came from the process descriptor (pidfd_send_signal()),

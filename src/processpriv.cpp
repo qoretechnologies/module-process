@@ -619,9 +619,19 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 #define TEST_PIDFD_EPERM_ENV "QORE_PROCESS_TEST_PIDFD_EPERM"
 //! Test setting: the path of a FIFO that the I/O thread reads once the child has ended, before it collects the end
 #define TEST_REAP_LATCH_ENV "QORE_PROCESS_TEST_REAP_LATCH"
+//! Test setting: the path of a FIFO signaled (non-blocking 1-byte write) when wait()/wait(timeout) enters its wait
+#define TEST_WAIT_ENTER_FIFO_ENV "QORE_PROCESS_TEST_WAIT_ENTER_FIFO"
+//! Test setting: injects a fault ("alloc", "thread", or "register") on the deferred destruction path
+#define TEST_DEFER_FAIL_ENV "QORE_PROCESS_TEST_DEFER_FAIL"
 
 //! The test settings, which the children started by the module do not inherit
-static const char* test_env_names[] = {TEST_NO_PIDFD_ENV, TEST_PIDFD_EPERM_ENV, TEST_REAP_LATCH_ENV};
+static const char* test_env_names[] = {
+    TEST_NO_PIDFD_ENV,
+    TEST_PIDFD_EPERM_ENV,
+    TEST_REAP_LATCH_ENV,
+    TEST_WAIT_ENTER_FIFO_ENV,
+    TEST_DEFER_FAIL_ENV,
+};
 
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
         m_asio_ctx(),
@@ -2189,6 +2199,23 @@ void ProcessPriv::readTestSettings() {
     if (!SystemEnvironment::get(TEST_REAP_LATCH_ENV, path) && !path.empty()) {
         test_reap_latch = path.c_str();
     }
+    QoreString wait_fifo;
+    if (!SystemEnvironment::get(TEST_WAIT_ENTER_FIFO_ENV, wait_fifo) && !wait_fifo.empty()) {
+        test_wait_enter_fifo = wait_fifo.c_str();
+    }
+}
+
+void ProcessPriv::notifyTestWaitEnter() const {
+    if (test_wait_enter_fifo.empty()) {
+        return;
+    }
+    int fd = ::open(test_wait_enter_fifo.c_str(), O_WRONLY | O_NONBLOCK);
+    if (fd >= 0) {
+        char b = 'w';
+        ssize_t n = ::write(fd, &b, 1);
+        (void)n;
+        ::close(fd);
+    }
 }
 
 int ProcessPriv::pidfdSendSignal(int fd, int sig) const {
@@ -2680,6 +2707,7 @@ bool ProcessPriv::waitForEndReport(std::unique_lock<std::mutex>& lock) {
     // running_flag so the caller collects the ended child directly under the lock (qore#8900 fu2).
     if (running_flag && io_running && !isOnAsioThread()) {
         ++process_status_waiting;
+        notifyTestWaitEnter();
         cond_process_status.wait(lock, [this] {
             return !running_flag || !io_running;
         });
@@ -3149,6 +3177,7 @@ bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
         if (running_flag && !reaped && io_running) {
             // wait for the process to finish
             ++process_status_waiting;
+            notifyTestWaitEnter();
             // use a predicate to handle spurious wakeups; a child found reaped elsewhere has ended too, and once the
             // I/O thread has stopped, the end is not reported
             cond_process_status.wait_for(lock, std::chrono::milliseconds(t),
