@@ -623,7 +623,7 @@ hashdecl Qore::Process::ProcessInfo {
     int pgid;
     //! the effective user ID of the process, if known
     *int uid;
-    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie or a process that is exiting)
+    //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie, a process that is exiting or, unless the caller is root, a process of another user)
     string name;
     //! the state: \c R running, \c S sleeping, \c T stopped, \c Z zombie, \c I being created (macOS); on Linux also \c D (uninterruptible wait) and the other letters of <tt>/proc/<pid>/stat</tt>; \c ? if unknown
     string state;
@@ -2291,6 +2291,7 @@ printf("My child processes: %y\n", children);
     @param pid the PID to get children for
 
     @return a list of child PIDs, including children that have ended and whose end has not been collected (zombies)
+    and children of other users
 
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
@@ -2537,10 +2538,11 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
 
     @note
     - implemented on Linux (<tt>/proc</tt>) and macOS (<tt>proc_pidinfo()</tt>, and <tt>sysctl()</tt> for a process
-      that has ended or is exiting)
+      that has ended or is exiting, and, unless the caller is root, for a process of another user)
     - a zombie (a process that has ended and whose parent has not collected its end yet) is reported with the state
       \c Z and the parent, group, user and start time that it had; on macOS its name is its short name (at most 16
-      bytes), as the kernel keeps no other for it
+      bytes), as the kernel keeps no other for it; the same applies on macOS to a process of another user, unless the
+      caller is root
 
     @see HAVE_PROCESS_GETINFO
 
@@ -2602,7 +2604,7 @@ bool codex = Process::getName(pid) == "codex";
     @param pid the PID of the process
 
     @return the process name: on Linux the \c comm field (at most 15 bytes), on macOS the process name (up to 32 bytes;
-    at most 16 for a zombie or a process that is exiting)
+    at most 16 for a zombie, a process that is exiting or, unless the caller is root, a process of another user)
 
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
