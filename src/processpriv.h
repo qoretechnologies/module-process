@@ -140,7 +140,26 @@ public:
 
     DLLLOCAL ProcessPriv(const char* command, const QoreListNode* arguments, const QoreHashNode* opts, ExceptionSink* xsink);
 
-    DLLLOCAL int destructor(ExceptionSink* xsink);
+    //! Joins the background I/O and stdin-feeder threads and rethrows any pending background exceptions
+    DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
+
+    //! Returns the cached QORE_PROCESS_TEST_DEFER_FAIL setting (read once at construction, for tests only)
+    DLLLOCAL const std::string& getTestDeferFail() const {
+        return test_defer_fail;
+    }
+
+    //! Returns the cached QORE_PROCESS_TEST_REAPER_ATTACH_FIFO setting ("ready_fifo:go_fifo", for tests only)
+    DLLLOCAL const std::string& getTestReaperAttachFifo() const {
+        return test_reaper_attach_fifo;
+    }
+
+    //! Returns the cached QORE_PROCESS_TEST_REAPER_SHRINK_FIFO setting (for tests only)
+    DLLLOCAL const std::string& getTestReaperShrinkFifo() const {
+        return test_reaper_shrink_fifo;
+    }
+
+    //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
+    DLLLOCAL void releaseProcess();
 
     //! Returns true if the object was made in a parent of the current process, which was created with fork()
     /** Such an object cannot be used: its background I/O thread does not exist in the current process, and its child
@@ -293,6 +312,26 @@ public:
     //! Terminate the process and all its children
     DLLLOCAL bool terminateTree(ExceptionSink* xsink);
 
+    //! Returns true if the current thread is this Process's own I/O thread or stdin feeder thread.
+    DLLLOCAL bool isOnBackgroundThread() const {
+        int tid = q_gettid();
+        return tid > 0
+            && (m_asio_qtid.load(std::memory_order_acquire) == tid
+                || m_stdin_feeder_qtid.load(std::memory_order_acquire) == tid);
+    }
+
+    //! Returns true if the current thread is this Process's own I/O thread.
+    DLLLOCAL bool isOnAsioThread() const {
+        int tid = q_gettid();
+        return tid > 0 && m_asio_qtid.load(std::memory_order_acquire) == tid;
+    }
+
+    //! Signals the background threads to stop before handing destruction to the deferred reaper thread (qore#8900 fu2)
+    DLLLOCAL void stopBackgroundThreadsForDefer() {
+        stopStdinFeeder();
+        m_asio_ctx.stop();
+    }
+
 protected:
     DLLLOCAL virtual ~ProcessPriv();
 
@@ -325,8 +364,8 @@ private:
     //! Process exe arguments passed through constructor.
     DLLLOCAL void processArgs(const QoreListNode* arguments, std::vector<std::string>& out);
 
-    //! Prepare stdin ASIO buffer for use in async_write operation.
-    DLLLOCAL void prepareStdinBuffer();
+    //! Prepare stdin ASIO buffer for use in async_write operation; returns the number of bytes extracted.
+    DLLLOCAL size_t prepareStdinBuffer();
 
     DLLLOCAL void prepareClosures();
 
@@ -344,7 +383,6 @@ private:
             const resource_limits& limits,
             bool killOnParentExit);
 
-    DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
     DLLLOCAL void stopStdinFeeder();
 
     DLLLOCAL QoreStringNode* getString(QoreStringNode* str);
@@ -446,11 +484,6 @@ private:
                 return 0;
             }
             return stream->read(dest, static_cast<int64>(n), xsink);
-        }
-
-        //! Get size of data currently in buffer.
-        DLLLOCAL size_t size() {
-            return m_buf.size();
         }
 
         //! Write data into the input buffer.
@@ -812,6 +845,16 @@ private:
     //! Polls for the end of a child started by this object where @ref m_end_watch cannot be used; I/O thread only
     boost::asio::steady_timer m_end_timer;
 
+    //! Mutex serializing finalizeStreams() future joins across concurrent wait() callers (qore#8900)
+    std::mutex m_finalize_mtx{};
+
+    //! Registered Qore TIDs of this Process's background I/O and stdin feeder threads (qore#8900 fu1)
+    /** Checked lock-free before acquiring @ref m_finalize_mtx or waiting on process status so user
+        stream callbacks on either thread cannot self-join and deadlock.
+    */
+    std::atomic<int> m_asio_qtid{-1};
+    std::atomic<int> m_stdin_feeder_qtid{-1};
+
     //! Lock and interruptible condition covering @ref m_async_write_running and @ref m_async_write_stopped.
     QoreThreadLock m_async_write_lck;
     QoreCondition m_async_write_cond;
@@ -993,8 +1036,33 @@ private:
     //! before it collects the end; read from an environment variable (QORE_PROCESS_TEST_REAP_LATCH), for tests only
     std::string test_reap_latch;
 
+    //! The path of a FIFO to which wait()/wait(timeout) writes one byte (non-blocking) right after acquiring
+    //! mtx_process_status and incrementing process_status_waiting, before entering cond_process_status.wait/wait_for;
+    //! read from QORE_PROCESS_TEST_WAIT_ENTER_FIFO, for tests only
+    std::string test_wait_enter_fifo;
+
+    //! The path of a FIFO to which finalizeStreams() writes one byte (non-blocking) right before joining the
+    //! background threads; read from QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO, for tests only
+    std::string test_finalize_enter_fifo;
+
+    //! Fault-injection mode ("alloc", "thread", or "register") for the deferred destruction path;
+    //! read once at construction from QORE_PROCESS_TEST_DEFER_FAIL, for tests only
+    std::string test_defer_fail;
+
+    //! Optional "ready_fifo:go_fifo" hold point before reaper Program attach;
+    //! read once at construction from QORE_PROCESS_TEST_REAPER_ATTACH_FIFO, for tests only
+    std::string test_reaper_attach_fifo;
+    //! read once at construction from QORE_PROCESS_TEST_REAPER_SHRINK_FIFO, for tests only
+    std::string test_reaper_shrink_fifo;
+
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();
+
+    //! Test hook: writes one byte non-blockingly to test_wait_enter_fifo if configured
+    DLLLOCAL void notifyTestWaitEnter() const;
+
+    //! Test hook: writes one byte non-blockingly to test_finalize_enter_fifo if configured
+    DLLLOCAL void notifyTestFinalizeEnter() const;
 
     //! Sends a signal through a process descriptor (pidfd_send_signal()); returns 0, or -1 with errno set (ENOSYS on
     //! platforms without it)
@@ -1055,9 +1123,6 @@ private:
     //! Waits until the end of the process killed by terminate() has been collected, as terminate() did before it
     //! stopped waiting; used by terminateTree()
     DLLLOCAL bool waitKilledEnd(ExceptionSink* xsink);
-
-    //! Deletes the process object; a reaped child is released first, so that the object does not signal its PID
-    DLLLOCAL void releaseProcess();
 
     //! Sends a signal to the process unless it has been reaped; mtx_process_status must be held
     /** @param via_fd if not null, set to true if the result came from the process descriptor (pidfd_send_signal()),
@@ -1156,7 +1221,7 @@ private:
     int m_in_stream_fd = -1;
 
     //! The PID of a detached process; 0 if the process has not been detached
-    int detached_pid = 0;
+    std::atomic<int> detached_pid{0};
 
     //! True if the object was created from a PID; the background handler does not report the end of such a process
     bool from_pid = false;

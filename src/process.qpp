@@ -40,6 +40,7 @@ DLLLOCAL QoreClass* initProcessClass(QoreNamespace& ns);
 // the fork handlers of the process-wide locks of the module (QC_Process.qpp)
 DLLLOCAL int process_register_fork_handlers();
 DLLLOCAL void process_unregister_fork_handlers();
+DLLLOCAL void process_shutdown_deferred_reaper();
 
 DLLLOCAL TypedHashDecl* init_hashdecl_MemorySummaryInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_ProcessInfo(QoreNamespace& ns);
@@ -75,6 +76,7 @@ static void process_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, Excep
 }
 
 void process_module_delete() {
+    process_shutdown_deferred_reaper();
     process_unregister_fork_handlers();
 }
 
