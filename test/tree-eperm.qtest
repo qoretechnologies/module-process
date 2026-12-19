@@ -1,0 +1,165 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::terminateTree() does not wait for a descendant that it may not signal (qoretechnologies/qore#8983).  The
+# process R has a child D in a session of its own (so that the kill of the process group of R does not reach it),
+# and D a shell with a child E.  Run by run-tree-eperm.py on Linux and macOS with tree-eperm-fixture.c preloaded,
+# every signal to D fails with EPERM, as for the root child of sudo: terminateTree() returns, E and the shell are
+# killed, and D is left running.  Without the fix, terminateTree() waited for the end of D, which never came.  Run
+# directly, the test runs the runner, and checks that D is killed with the tree without the fixture.
+
+%modern
+
+%requires process
+%requires QUnit
+
+%exec-class TreeEpermTest
+
+class TreeEpermTest inherits QUnit::Test {
+    public {
+        #! a bound for waits that end at once unless the code under test is broken; long enough for valgrind
+        const Bound = 60s;
+
+        #! the code of D: it starts a session of its own, prints its PID, starts a shell with a child E, which prints
+        #! E's PID, and then stays
+        const DCode = "setsid(); printf(\"D %d\\n\", getpid()); flush(); "
+            "system(\"sleep 1000 & echo E $!; wait\"); sleep(1000);";
+
+        #! the script of R: it starts D and waits for it
+        const Script = "\"$TREE_EPERM_QORE\" -e \"$TREE_EPERM_D\" & wait";
+    }
+
+    constructor() : QUnit::Test("TreeEperm", "1.0") {
+        addTestCase("a descendant that may not be signaled", \epermTest());
+        addTestCase("the tree without the fixture", \plainTest());
+        set_return_value(main());
+    }
+
+    #! True if the command is found in PATH; Process::searchPath() raises PROCESS-SEARCH-PATH-ERROR when it is not
+    static bool haveCommand(string cmd) {
+        try {
+            return exists Process::searchPath(cmd);
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    #! returns the information of the process, or nothing if it does not exist
+    static *hash<auto> getInfo(int pid) {
+        try {
+            return Process::getInfo(pid);
+        } catch (hash<ExceptionInfo> ex) {
+            return;
+        }
+    }
+
+    static skipUnlessTree(QUnit::Test t) {
+        if (Qore::PlatformOS != "Linux" && Qore::PlatformOS != "Darwin") {
+            t.testSkip("descendants are only collected on Linux and macOS");
+        }
+    }
+
+    #! under the runner, the fixture case; run directly, the runner runs it with the fixture in every execution mode
+    epermTest() {
+        TreeEpermTest::skipUnlessTree(self);
+        if (ENV.TREE_EPERM_PIDS) {
+            runTree(ENV.TREE_EPERM_PIDS);
+            return;
+        }
+        if (!TreeEpermTest::haveCommand("python3") || !TreeEpermTest::haveCommand("cc")) {
+            testSkip("python3 and cc are needed to build and preload the fixture");
+        }
+        hash<ProcessResult> res = Process::run("python3", ("-B", "-W", "error",
+            get_script_dir() + "run-tree-eperm.py", "--module", get_module_hash().process.filename,
+            "--qore", Process::getExecutablePath()));
+        if (m_options.verbose) {
+            printf("%s%s", res.stdout, res.stderr);
+        }
+        assertEq(0, res.exit_code, res.stdout + res.stderr);
+        assertRegex("All tree EPERM checks passed", res.stdout);
+    }
+
+    #! without the fixture, D is killed with the tree
+    plainTest() {
+        TreeEpermTest::skipUnlessTree(self);
+        if (ENV.TREE_EPERM_PIDS) {
+            testSkip("the runner runs the fixture case in this process");
+        }
+        runTree();
+    }
+
+    #! runs the tree; with the fixture if @p pids_file is set
+    runTree(*string pids_file) {
+        # the processes started here do not load the fixture
+        Process p("/bin/sh", ("-c", Script), {
+            "env": (ENV - ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "TREE_EPERM_PIDS")) + {
+                "TREE_EPERM_QORE": QORE_ARGV[0],
+                "TREE_EPERM_D": DCode,
+            },
+        });
+        *int dpid;
+        *int dstart;
+        on_exit {
+            # the fixture stops refusing the signals to D, which is ended here if it still runs
+            if (pids_file) {
+                File f();
+                f.open2(pids_file, O_CREAT | O_TRUNC | O_WRONLY);
+                f.close();
+            }
+            if (p.running()) {
+                p.terminateTree();
+            }
+            if (dpid) {
+                *hash<auto> info = TreeEpermTest::getInfo(dpid);
+                if (info && info.state !~ /^[ZX]/ && info.start_time == dstart) {
+                    Process d(dpid);
+                    d.terminate();
+                }
+            }
+        }
+        string out = "";
+        *string dstr;
+        *string estr;
+        date deadline = now_us() + milliseconds(Bound);
+        while ((!exists dstr || !exists estr) && now_us() < deadline) {
+            *string data = p.readStdout(256, 1s);
+            if (data) {
+                out += data;
+            }
+            dstr = (out =~ x/D ([0-9]+)\n/)[0];
+            estr = (out =~ x/E ([0-9]+)\n/)[0];
+        }
+        assertNeq(NOTHING, dstr, sprintf("the PID of D has been printed: %y", out));
+        assertNeq(NOTHING, estr, sprintf("the PID of E has been printed: %y", out));
+        if (!exists dstr || !exists estr) {
+            return;
+        }
+        dpid = dstr.toInt();
+        int epid = estr.toInt();
+        dstart = TreeEpermTest::getInfo(dpid).start_time;
+        assertNeq(NOTHING, dstart, "the start time of D has been read");
+        assertEq(p.id(), Process::getParentPid(dpid), "D is a child of R");
+        if (pids_file) {
+            File f();
+            f.open2(pids_file, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(sprintf("%d %d\n", dpid, getpid()));
+            f.close();
+        }
+
+        date start = now_us();
+        assertTrue(p.terminateTree(), "terminateTree()");
+        date elapsed = now_us() - start;
+        assertTrue(elapsed < Bound, sprintf("terminateTree() returned in %y", elapsed));
+        assertFalse(p.running(), "R has ended");
+
+        string estate = TreeEpermTest::getInfo(epid).state ?? "";
+        assertTrue(estate == "" || estate =~ /^[ZX]/, sprintf("E (PID %d) has ended (state: %y)", epid, estate));
+        *hash<auto> dinfo = TreeEpermTest::getInfo(dpid);
+        string dstate = dinfo.start_time == dstart ? dinfo.state : "";
+        if (pids_file) {
+            # D may not be signaled: it was neither stopped nor killed
+            assertTrue(dstate != "" && dstate !~ /^[TZX]/, sprintf("D (PID %d) runs (state: %y)", dpid, dstate));
+        } else {
+            assertTrue(dstate == "" || dstate =~ /^[ZX]/, sprintf("D (PID %d) has ended (state: %y)", dpid, dstate));
+        }
+    }
+}
