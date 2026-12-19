@@ -52,6 +52,13 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	/usr/bin/qore -l $(CURDIR)/$(builddir)/process-api-$$(/usr/bin/qore --latest-module-api).qmod test/process.qtest -v
 endif
 
+override_dh_install:
+	dh_install
+	# The module's documentation index (QORE_INSTALL_MODULE_DOXYGEN_TAG) exists only when documentation was built.
+	if test -f debian/tmp/usr/share/qore/module-tags/process.tag; then \
+		dh_install -pqore-process-module-doc --autodest usr/share/qore/module-tags/process.tag; \
+	fi
+
 override_dh_installdocs:
 	dh_installdocs -pqore-process-module
 ifneq (,$(build_docs))
