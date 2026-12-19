@@ -85,10 +85,15 @@ class ChildPidsThreadsTest inherits QUnit::Test {
         ChildPidsThreadsTest::skipUnlessSupported(self);
         Queue started();
         Counter running(1);
+        *Process sentinel;
         background sub () {
             on_exit running.dec();
             try {
-                started.push(ChildPidsThreadsTest::startChild());
+                Process child = ChildPidsThreadsTest::startChild();
+                if (Qore::PlatformOS == "Linux") {
+                    sentinel = new Process("sleep", ("1000",), {"kill_on_parent_exit": True});
+                }
+                started.push(child);
             } catch (hash<ExceptionInfo> ex) {
                 started.push(sprintf("%s: %s", ex.err, ex.desc));
             }
@@ -99,8 +104,15 @@ class ChildPidsThreadsTest inherits QUnit::Test {
             return;
         }
         on_exit ChildPidsThreadsTest::endChild(p);
-        # the thread that started the child has ended
-        assertEq(0, running.waitForZero(Bound), "the thread has ended");
+        assertEq(0, running.waitForZero(Bound), "the worker left its body");
+        # on_exit runs before native thread exit. Linux could move the child after the scan read the main
+        # thread's children and before it read the worker's. Wait for the kernel to kill and let us reap
+        # the worker's other child during reparenting. On macOS kill_on_parent_exit tracks the whole process.
+        if (sentinel) {
+            on_exit ChildPidsThreadsTest::endChild(sentinel);
+            assertTrue(sentinel.wait(Bound), "the launching thread exited");
+            assertEq(SIGKILL, sentinel.termSignal(), "the kernel ended the sentinel");
+        }
         list<int> kids = Process::getChildPids(getpid());
         assertTrue(inlist(p.id(), kids), sprintf("child %d of a thread that has ended is listed in %y", p.id(),
             kids));
