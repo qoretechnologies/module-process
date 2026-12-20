@@ -9,6 +9,9 @@
       command and argument passed through the shell so glob (<tt>*</tt>, <tt>?</tt>, <tt>[...]</tt>), comment
       (<tt>#</tt>), tilde (<tt>~</tt>), empty-string, and other special arguments reach each command unchanged
       (<a href="https://github.com/qoretechnologies/module-process/issues/88">issue 88</a>).
+      A leading <tt>NAME=value</tt> token is now the command name, not an environment assignment, so
+      <tt>("FOO=bar", "cmd")</tt> fails; use <tt>("env", "FOO=bar", "cmd")</tt> to set an environment variable for a
+      command
 
     @section process_v2_2 process v2.2
     - Added libqore streaming API support for child process standard I/O

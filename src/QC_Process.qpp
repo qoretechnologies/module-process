@@ -2378,6 +2378,8 @@ printf("Output: %s\n", result.stdout);
     - If any process fails, the ok field will be False
     - Each command and argument is passed literally without shell expansion (globbing, variable expansion, comments, or
       tilde expansion)
+    - A leading \c NAME=value token is the command name, not an environment assignment; to set an environment
+      variable for one command, run it with \c env, as in <tt>("env", "FOO=bar", "cmd")</tt>
 */
 static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> commands) [flags=NAMED_ARGS] {
     if (!commands || !commands->size()) {
