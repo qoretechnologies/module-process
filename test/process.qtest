@@ -174,6 +174,7 @@ public class Main inherits QUnit::Test {
         addTestCase("Invalid process tests", \invalidProcessTests());
         addTestCase("Terminate tree test", \terminateTreeTest());
         addTestCase("Pipeline test", \pipelineTest());
+        addTestCase("Pipeline argument quoting test", \pipelineQuotingTest());
         addTestCase("Resource limits test", \resourceLimitsTest());
         addTestCase("getCommandLine test", \getCommandLineTest());
         addTestCase("getStartTime test", \getStartTimeTest());
@@ -2374,6 +2375,112 @@ public class Main inherits QUnit::Test {
             assertThrows("PROCESS-PIPELINE-ERROR", sub () {
                 Process::pipeline(());
             });
+        }
+    }
+
+    pipelineQuotingTest() {
+        # Issue #88: every argument in a multi-stage pipeline must reach its command unchanged,
+        # matching Process::run() and single-stage Process::pipeline() — no glob, comment, tilde,
+        # variable, command substitution, or empty-argument stripping by the shell.
+        list<string> special_args = (
+            "/*",
+            "/et?",
+            "/[e]tc",
+            "*.qr",
+            "*",
+            "?",
+            "[a-z]",
+            "#comment",
+            "a#b",
+            "~",
+            "~/foo",
+            "~root",
+            "hello world",
+            "a\tb",
+            "it's",
+            "'",
+            "''",
+            "'a'b'",
+            "a\"b",
+            "a\\b",
+            "$HOME",
+            "$(echo pwned)",
+            "`echo pwned`",
+            "; echo pwned",
+            "| cat",
+            "&",
+            "> /dev/null",
+            "< /dev/null",
+            "(sub)",
+            "line1\nline2",
+            "a\rb",
+            "{a,b}",
+            "!foo",
+            "FOO=bar",
+        );
+
+        # Verify each argument individually (especially '#' which would comment out '| cat' if unquoted)
+        foreach string arg in (special_args) {
+            list<string> cmd = ("printf", "<%s>", arg);
+            hash<ProcessResult> direct = Process::pipeline((cmd,));
+            hash<ProcessResult> piped = Process::pipeline((cmd, ("cat",)));
+            assertTrue(direct.ok, sprintf("single-stage pipeline ok for %y", arg));
+            assertTrue(piped.ok, sprintf("two-stage pipeline ok for %y", arg));
+            assertEq(0, piped.exit_code, sprintf("two-stage exit_code 0 for %y", arg));
+            assertEq(sprintf("<%s>", arg), direct.stdout, sprintf("single-stage literal round-trip for %y", arg));
+            assertEq(direct.stdout, piped.stdout, sprintf("two-stage matches single-stage for %y", arg));
+        }
+
+        # Verify multiple special arguments together in one command (e.g. glob + #comment + trailing arg)
+        {
+            list<string> cmd = ("printf", "[%s]", "/*", "/et?", "/[e]tc", "#b", "~", "after");
+            hash<ProcessResult> direct = Process::pipeline((cmd,));
+            hash<ProcessResult> piped = Process::pipeline((cmd, ("cat",)));
+            assertTrue(piped.ok, "multi-arg special pipeline ok");
+            assertEq(0, piped.exit_code, "multi-arg special pipeline exit_code 0");
+            assertEq("[/*][/et?][/[e]tc][#b][~][after]", direct.stdout, "single-stage multi-arg literal");
+            assertEq(direct.stdout, piped.stdout, "two-stage multi-arg matches single-stage");
+        }
+
+        # Verify empty-string argument is preserved as '' in multi-stage pipeline
+        {
+            hash<ProcessResult> piped = Process::pipeline((
+                ("printf", "[%s]", "before", "", "after"),
+                ("cat",),
+            ));
+            assertTrue(piped.ok, "empty-arg pipeline ok");
+            assertEq(0, piped.exit_code, "empty-arg pipeline exit_code 0");
+            assertEq("[before][][after]", piped.stdout, "empty-arg preserved in multi-stage pipeline");
+        }
+
+        # Verify quoting in downstream pipeline stages (stage 2 and stage 3)
+        {
+            hash<ProcessResult> result = Process::pipeline((
+                ("printf", "%s\n", "keep /* #b ~ 'q'"),
+                ("grep", "-F", "/* #b ~ 'q'"),
+                ("cat",),
+            ));
+            assertTrue(result.ok, "downstream stage quoting ok");
+            assertEq(0, result.exit_code, "downstream stage quoting exit_code 0");
+            assertEq("keep /* #b ~ 'q'\n", result.stdout, "downstream stage received literal pattern");
+        }
+
+        # Verify command name (argv[0]) with spaces, single quote, glob, '#' and '~' is also quoted
+        {
+            TmpDir td("process-pipe-quote-");
+            string script_path = td.path + "/cmd 'a' * # ~.sh";
+            {
+                File f();
+                f.open2(script_path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+                f.write("#!/bin/sh\nprintf 'argv1=<%s> argv2=<%s>\\n' \"$1\" \"$2\"\n");
+            }
+            hash<ProcessResult> result = Process::pipeline((
+                (script_path, "/*", "#tail"),
+                ("cat",),
+            ));
+            assertTrue(result.ok, "special command path pipeline ok");
+            assertEq(0, result.exit_code, "special command path exit_code 0");
+            assertEq("argv1=</*> argv2=<#tail>\n", result.stdout, "special command path executed with literal args");
         }
     }
 

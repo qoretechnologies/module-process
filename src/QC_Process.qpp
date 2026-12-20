@@ -2376,6 +2376,10 @@ printf("Output: %s\n", result.stdout);
     - stderr from all processes is collected and combined in the result
     - The exit code in the result is from the last process in the pipeline
     - If any process fails, the ok field will be False
+    - Each command and argument is passed literally without shell expansion (globbing, variable expansion, comments, or
+      tilde expansion)
+    - A leading \c NAME=value token is the command name, not an environment assignment; to set an environment
+      variable for one command, run it with \c env, as in <tt>("env", "FOO=bar", "cmd")</tt>
 */
 static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> commands) [flags=NAMED_ARGS] {
     if (!commands || !commands->size()) {
@@ -2405,20 +2409,18 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
     }
 
     // For multiple commands, use shell to create the pipeline
-    // Build shell command: cmd1 arg1 | cmd2 arg2 | cmd3 arg3
-    QoreStringNode* shellCmd = new QoreStringNode;
+    // Build shell command: 'cmd1' 'arg1' | 'cmd2' 'arg2' | 'cmd3' 'arg3'
+    SimpleRefHolder<QoreStringNode> shellCmd(new QoreStringNode);
     bool first = true;
 
     ConstListIterator cmdIter(commands);
     size_t cmd_i = 0;
     while (cmdIter.next()) {
         if (!(++cmd_i % 100) && qore_check_cancel(xsink, "Process::pipeline")) {
-            shellCmd->deref();
             return QoreValue();
         }
         QoreValue cmdVal = cmdIter.getValue();
         if (cmdVal.getType() != NT_LIST) {
-            shellCmd->deref();
             xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a list, got %s",
                 cmdVal.getTypeName());
             return QoreValue();
@@ -2426,7 +2428,6 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
 
         const QoreListNode* cmd = cmdVal.get<const QoreListNode>();
         if (!cmd || !cmd->size()) {
-            shellCmd->deref();
             xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a non-empty list");
             return QoreValue();
         }
@@ -2436,53 +2437,33 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
         }
         first = false;
 
-        // Add command and arguments (with proper quoting)
+        // Add command and arguments, single-quoting every token so the shell passes each
+        // argument unchanged (no glob, comment, tilde, variable, or empty-arg stripping)
         for (size_t i = 0; i < cmd->size(); i++) {
             if (i && !(i % 100) && qore_check_cancel(xsink, "Process::pipeline")) {
-                shellCmd->deref();
                 return QoreValue();
             }
-            if (i > 0) shellCmd->concat(' ');
+            if (i > 0) {
+                shellCmd->concat(' ');
+            }
 
             QoreStringValueHelper argStr(cmd->retrieveEntry(i));
             const char* arg = argStr->c_str();
 
-            // Check if quoting is needed
-            bool needsQuote = false;
+            // Always single-quote, escaping any embedded single quotes as '\''
+            shellCmd->concat('\'');
             size_t char_i = 0;
             for (const char* p = arg; *p; p++) {
                 if (!(++char_i % 100) && qore_check_cancel(xsink, "Process::pipeline")) {
-                    shellCmd->deref();
                     return QoreValue();
                 }
-                if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'' ||
-                    *p == '|' || *p == '&' || *p == ';' || *p == '<' || *p == '>' ||
-                    *p == '(' || *p == ')' || *p == '$' || *p == '`' || *p == '\\' ||
-                    *p == '\n') {
-                    needsQuote = true;
-                    break;
+                if (*p == '\'') {
+                    shellCmd->concat("'\\''");
+                } else {
+                    shellCmd->concat(*p);
                 }
             }
-
-            if (needsQuote) {
-                // Use single quotes, escaping any single quotes in the string
-                shellCmd->concat('\'');
-                char_i = 0;
-                for (const char* p = arg; *p; p++) {
-                    if (!(++char_i % 100) && qore_check_cancel(xsink, "Process::pipeline")) {
-                        shellCmd->deref();
-                        return QoreValue();
-                    }
-                    if (*p == '\'') {
-                        shellCmd->concat("'\\''");
-                    } else {
-                        shellCmd->concat(*p);
-                    }
-                }
-                shellCmd->concat('\'');
-            } else {
-                shellCmd->concat(arg);
-            }
+            shellCmd->concat('\'');
         }
     }
 
@@ -2491,9 +2472,7 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
     opts->setKeyValue("shell", true, xsink);
 
     // Use the shell command directly with the shell option
-    QoreHashNode* result = ProcessPriv::run(shellCmd->c_str(), nullptr, *opts, 0, xsink);
-    shellCmd->deref();
-    return result;
+    return ProcessPriv::run(shellCmd->c_str(), nullptr, *opts, 0, xsink);
 }
 
 //! Returns a value that identifies when a process started, to tell a reused PID apart
