@@ -189,6 +189,8 @@ public class Main inherits QUnit::Test {
         addTestCase("a child starts with the default signal state", \childSignalStateTest());
         addTestCase("a timed read ends with the output", \timedReadEndsWithOutputTest());
         addTestCase("a wait returns when a detached or attached process ends", \waitUnwatchedProcessTest());
+        addTestCase("wait watches close even when the child already exited", \waitWatchTest());
+        addTestCase("concurrent waits on a detached or attached process", \sharedWaitTest());
         addTestCase("a detached process is tracked by its own PID", \detachedProcessTrackingTest());
         addTestCase("a wait on a detached or attached process ends with a cancellation", \waitUnwatchedCancelTest());
         addTestCase("an output File stays open and owned by the caller", \outputFileOwnershipTest());
@@ -1120,6 +1122,97 @@ public class Main inherits QUnit::Test {
 
         assertEq("stdout", stdoutFile.readLine());
         assertEq("stderr", stderrFile.readLine());
+    }
+
+    # Hold the child until detach() has stopped the normal end watch. Let it exit before the first wait,
+    # when macOS can no longer register NOTE_EXIT. Neither a failed registration nor a successful one
+    # should leave a descriptor behind once the objects are gone.
+    waitWatchTest() {
+        if (PlatformOS !~ /Linux|Darwin/) {
+            testSkip("end descriptors are used on Linux and macOS");
+        }
+        *int fds;
+        for (int i = 0; i < 6; ++i) {
+            {
+                Process p("cat");
+                p.detach();
+                int pid = p.id();
+                p.closeStdin();
+                int deadline = clock_get_monotonic_us() + 5000000;
+                while (Process::checkPid(pid) && clock_get_monotonic_us() < deadline) {
+                    usleep(1000);
+                }
+                bool ended = !Process::checkPid(pid);
+                assertTrue(p.wait(5s));
+                assertTrue(ended, "child exited before wait");
+                assertEq(0, p.exitCode());
+                if (PlatformOS == "Darwin") {
+                    assertThrows("PROCESS-CONSTRUCTOR-ERROR", sub () { Process gone(pid); });
+                }
+            }
+            {
+                Process p("cat");
+                p.detach();
+                Process a(p.id());
+                assertFalse(p.wait(0));
+                assertFalse(a.wait(0));
+                p.closeStdin();
+                assertTrue(a.wait(5s));
+                assertTrue(p.wait(5s));
+            }
+            if (HAVE_PROCESS_GETDESCRIPTORCOUNT) {
+                # Count after the first wait has allocated the calling thread's cancellation channel.
+                if (!i) {
+                    fds = Process::getDescriptorCount();
+                } else {
+                    assertEq(fds, Process::getDescriptorCount(), "wait descriptors closed");
+                }
+            }
+        }
+    }
+
+    # All waiters share one end descriptor. A timeout must leave it armed, and no waiter may consume
+    # the notification needed by the others (qoretechnologies/qore#8982).
+    sharedWaitTest() {
+        string fifo = makeFifo();
+        on_exit unlink(fifo);
+        foreach bool attached in (False, True) {
+            Process child("head", ("-c", "1", fifo));
+            child.detach();
+            Process p = attached ? new Process(child.id()) : child;
+            Queue started();
+            Queue results();
+            for (int i = 0; i < 8; ++i) {
+                background sub () {
+                    started.push(True);
+                    try {
+                        results.push(p.wait(10s));
+                    } catch (hash<ExceptionInfo> ex) {
+                        results.push(ex.err);
+                    }
+                }();
+            }
+            for (int i = 0; i < 8; ++i) {
+                started.get();
+            }
+            bool early = p.wait(100ms);
+            releaseFifoReader(fifo);
+            list<auto> ended = ();
+            for (int i = 0; i < 8; ++i) {
+                ended += results.get();
+            }
+            assertFalse(early);
+            foreach auto result in (ended) {
+                assertEq(True, result);
+            }
+            assertTrue(p.wait(0));
+            assertEq(0, p.exitCode());
+            if (attached) {
+                # The attached object collected the status. The original owner must not wait on a reused PID.
+                assertTrue(child.wait(0));
+                assertThrows("PROCESS-STATUS-ERROR", \child.exitCode());
+            }
+        }
     }
 
     waitUnwatchedProcessTest() {

@@ -2284,7 +2284,7 @@ int ProcessPriv::openPidFd(int pid) const {
 }
 
 #if defined(__APPLE__) && defined(__MACH__)
-//! Returns a kqueue that becomes readable when the given child ends, or -1 if it cannot be made
+//! Returns a kqueue that becomes readable when the given process ends, or -1 if it cannot be made
 /** kevent() fails with ESRCH for a child that is a zombie or exiting (it finds the process with proc_find(), which
     skips exiting processes; qoretechnologies/qore#7969): its end is then polled
 */
@@ -3227,20 +3227,12 @@ bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
                 });
             --process_status_waiting;
         }
-        if (running_flag && !reaped) {
-            if (io_running) {
-                return false;
-            }
-            // the I/O thread has stopped without reporting the end: it is collected by running() for the rest of
-            // the timeout
-            lock.unlock();
-            int64 remaining = t - std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            if (!pollForEnd(remaining < 0 ? 0 : remaining, xsink)) {
-                return false;
-            }
-        } else if (detached_pid.load(std::memory_order_acquire) && !reaped) {
-            // detach() raced in during wait_for() and onEndWatch() cleared running_flag without reaping
+        if (running_flag && !reaped && io_running) {
+            return false;
+        }
+        // The I/O thread stopped without reporting the end, or detach() raced with wait_for() and cleared
+        // running_flag without reaping. Wait for the process itself for the rest of the timeout.
+        if (!reaped && (running_flag || detached_pid.load(std::memory_order_acquire))) {
             lock.unlock();
             int64 remaining = t - std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start).count();
@@ -3268,6 +3260,9 @@ void ProcessPriv::openEndFd(int pid) {
     assert(end_fd == -1);
     // without it (before Linux 5.3), the process is polled
     end_fd = openPidFd(pid);
+#elif defined(__APPLE__) && defined(__MACH__) && defined(_QORE_HAS_CANCELLABLE_POLL)
+    assert(end_fd == -1);
+    end_fd = open_exit_kqueue(pid);
 #endif
 }
 
@@ -3280,6 +3275,21 @@ bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
         if (reaped) {
             return true;
         }
+#if defined(__APPLE__) && defined(__MACH__) && defined(_QORE_HAS_CANCELLABLE_POLL)
+        // The I/O thread owns and closes its watch. Give all waiters a separate kqueue and leave NOTE_EXIT
+        // pending so that every poll sees it. A child reaped elsewhere may already have lost its PID to another
+        // process: verify its identity *after* registration, before publishing the descriptor to other waiters.
+        if (!from_pid && end_fd == -1 && child_start_known) {
+            openEndFd(child_pid);
+            if (end_fd != -1 && checkChildPidLocked(child_pid) != 1) {
+                ::close(end_fd);
+                end_fd = -1;
+                if (reaped) {
+                    return true;
+                }
+            }
+        }
+#endif
         fd = end_fd;
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-WAIT-ERROR", "%s", ex.what());
@@ -3320,7 +3330,7 @@ bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
         }
         if (rc > 0) {
             // the process has ended; running() collects the exit code of a detached child of this process.
-            // On Linux, a pidfd can become POLLIN-readable slightly before waitid(WNOHANG) reports it ended;
+            // A Linux pidfd or macOS NOTE_EXIT may be readable before the child can be collected;
             // if running() still returns true, finish waiting via pollForEnd() so wait() never returns
             // before the child is collected (qore#8900 fu2).
             if (!running(xsink)) {
@@ -3407,10 +3417,10 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
             if (from_pid) {
                 openEndFd(pid);
             } else {
+#if defined(__linux__) && defined(SYS_pidfd_open) && defined(_QORE_HAS_CANCELLABLE_POLL)
                 // a child started by this object: a descriptor opened now by its PID could refer to another child of
                 // this process that has taken the PID, if the child has been reaped elsewhere, so the one opened when
                 // the child was started is copied (without one, the end is polled with running(), which checks the PID)
-#if defined(__linux__) && defined(SYS_pidfd_open) && defined(_QORE_HAS_CANCELLABLE_POLL)
                 if (signal_fd != -1) {
                     end_fd = ::fcntl(signal_fd, F_DUPFD_CLOEXEC, 0);
                 }

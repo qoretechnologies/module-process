@@ -1230,8 +1230,9 @@ private:
     const unsigned fork_generation = process_fork_generation.load(std::memory_order_relaxed);
 
     //! A descriptor that becomes readable when a process whose end the background handler does not report ends
-    /** A pidfd on Linux with a libqore that provides qore_cancellable_poll(), opened when the process is detached or
-        attached by its PID, so that a PID reused after the process ended is never taken for it; -1 otherwise
+    /** A Linux pidfd or macOS kqueue with a libqore that provides qore_cancellable_poll(), or -1 without a watch.
+        Opened on attachment by PID, on detach (Linux), or at the first wait outside the I/O thread (macOS).
+        Once published it remains open until destruction, even when a waiter times out or is cancelled.
     */
     int end_fd = -1;
     //! the write end of the pipe of the kill_on_parent_exit option on macOS (see launchChild()), or -1
@@ -1251,7 +1252,7 @@ private:
     */
     DLLLOCAL bool waitForEnd(int64 ms, ExceptionSink* xsink);
 
-    //! Polls until the process ends or the timeout expires; used only where there is no @ref end_fd
+    //! Polls until the process ends or the timeout expires; used without a watch or after an early notification
     /** @param ms the timeout in milliseconds; a negative value polls until the process ends
 
         @return true if the process ended; false if the timeout expired, or if an exception was raised
