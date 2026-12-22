@@ -5,6 +5,9 @@
     @tableofcontents
 
     @section process_v2_3 process v2.3
+    - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
+      process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
+      (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).
     - <b>Behaviour change:</b> @ref Qore::Process::Process::pipeline() "Process::pipeline()" now single-quotes every
       command and argument passed through the shell so glob (<tt>*</tt>, <tt>?</tt>, <tt>[...]</tt>), comment
       (<tt>#</tt>), tilde (<tt>~</tt>), empty-string, and other special arguments reach each command unchanged

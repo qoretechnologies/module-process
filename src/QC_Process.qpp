@@ -1237,6 +1237,11 @@ bool Process::running() {
 
 //! Wait for the child process to exit.
 /**
+    With or without a timeout, a wait for a detached process or one attached by PID uses a Linux process
+    descriptor or a macOS kqueue (\c NOTE_EXIT). The process is checked at intervals of up to 10 ms if a
+    cancellable watch is unavailable (for example, registration failed because the process was already exiting,
+    or a detached child's identity could not be verified), or if the notification precedes the exit status.
+
     @par Example:
     @code{.py}
 Process p("sleep", 3);
