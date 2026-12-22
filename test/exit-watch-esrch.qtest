@@ -97,7 +97,13 @@ class ExitWatchEsrchTest inherits QUnit::Test {
             # the end of the process is collected only once it has ended (see the fixture), when its tree is gone
             testSkip("run by the runner where the registration for the end of every child fails");
         }
-        Process p("bash", ("-c", "set -m; sleep 100 & echo $!; wait"));
+        # On macOS, killing the shell orphans the stopped descendant's process group. Ignore the SIGHUP
+        # sent with SIGCONT so that only the deferred SIGKILL ends it. The child publishes its PID after
+        # installing the trap and keeps both its PID and the ignored disposition across exec.
+        string cmd = PlatformOS == "Darwin"
+            ? "set -m; /bin/sh -c 'trap \"\" HUP; echo $$; exec sleep 100' & wait"
+            : "set -m; sleep 100 & echo $!; wait";
+        Process p("bash", ("-c", cmd));
         *string out = p.readStdout(64, Bound);
         *string line = (out ?? "") =~ x/([0-9]+)/[0];
         assertNeq(NOTHING, line, sprintf("the PID of the descendant has been printed: %y", out));
