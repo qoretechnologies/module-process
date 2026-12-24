@@ -32,7 +32,7 @@ sub set_last_pid(int pid) {
 #! returns once a process started now has a later start time than @p start (Linux counts it in clock ticks): a
 #! process started after this cannot have the start time of a process that started at @p start
 sub next_tick(int start) {
-    date deadline = now_us() + milliseconds(Bound);
+    date deadline = now_us() + Bound;
     while (now_us() < deadline) {
         Process q("sleep", 60);
         int s = Process::getStartTime(q.id());
@@ -86,7 +86,7 @@ list<string> sub reuse(bool no_pidfd, string kind, string dir) {
         # open for writing without blocking fails (ENXIO), and it is retried at short intervals: a blocking open in
         # another thread would end that thread, and the thread that Qore may start to join it could take the PID
         # that is to be reused
-        date deadline = now_us() + milliseconds(Bound);
+        date deadline = now_us() + Bound;
         while (True) {
             try {
                 lf.open2(latch, O_WRONLY | O_NONBLOCK);
