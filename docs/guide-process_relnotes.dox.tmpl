@@ -12,7 +12,8 @@
       incomplete characters; the value \c "replace" returns only valid text, for logs and messages
     - @ref Qore::Process::Process::wait() "Process::wait()", with or without a timeout, ends at once when the waiting
       thread is cancelled, its program is interrupted or a time limit of its sandbox is reached, also for a child that
-      is not detached
+      is not detached; an object that is a local variable of the waiting code still waits for the child when it is
+      destroyed, unless @ref Qore::Process::Process::terminate() "Process::terminate()" is called
     - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
       process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
       (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).

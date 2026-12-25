@@ -1272,6 +1272,10 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
     the child is not affected by any of these three errors and can be waited for again
 
+    @note If the object is a local variable of the code that waits, that code only goes on after one of these three
+    errors when the child has ended, as the object waits for it when it is destroyed; call
+    @ref Qore::Process::Process::terminate() "terminate()" where the error is handled to go on at once
+
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
  */
 bool Process::wait() {
@@ -1300,6 +1304,10 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting
     @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
     the child is not affected by any of these three errors and can be waited for again
+
+    @note If the object is a local variable of the code that waits, that code only goes on after one of these three
+    errors when the child has ended, as the object waits for it when it is destroyed; call
+    @ref Qore::Process::Process::terminate() "terminate()" where the error is handled to go on at once
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
     if the process terminates in the timeout period
