@@ -803,7 +803,7 @@ class VerifiedSignalTest inherits QUnit::Test {
             }
             # the killed reader waits uninterruptibly for the answer to its read; its state is polled, as nothing
             # reports the entry into an uninterruptible wait, and the poll is bounded
-            date deadline = now_us() + milliseconds(Bound);
+            date deadline = now_us() + Bound;
             while (VerifiedSignalTest::state(r.id()) != "D" && now_us() < deadline) {
                 usleep(10ms);
             }

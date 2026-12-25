@@ -119,7 +119,7 @@ class TreeEpermTest inherits QUnit::Test {
         string out = "";
         *string dstr;
         *string estr;
-        date deadline = now_us() + milliseconds(Bound);
+        date deadline = now_us() + Bound;
         while ((!exists dstr || !exists estr) && now_us() < deadline) {
             *string data = p.readStdout(256, 1s);
             if (data) {
