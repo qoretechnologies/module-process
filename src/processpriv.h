@@ -539,6 +539,7 @@ private:
         Raise,      //!< an INVALID-ENCODING exception
         Latin1,     //!< the string is tagged ISO-8859-1
         Keep,       //!< the string is tagged with the encoding of the output
+        Replace,    //!< a replacement character for each maximal invalid part
     };
 
     //! The result of a read of text
@@ -648,7 +649,8 @@ private:
             Text that is not valid in the encoding is handled as the text readers of Qore do: with \c Raise, the valid
             text before it is returned first, and then the invalid bytes are removed from the buffer and reported once,
             so that the output after them is read next.  When the output has ended, the first bytes of a character are
-            not valid, either.
+            not valid, either.  With \c Replace, the text is always valid and does not depend on how the output
+            arrives; see takeReplacedText().
 
             @param dest the string to append the text to; tagged ISO-8859-1 for text that is not valid with \c Latin1
             @param enc the encoding of the text
@@ -804,6 +806,9 @@ private:
 
         //! Moves text from the buffer to the string; expects that the mutex is locked; see readText()
         DLLLOCAL TextRead takeText(QoreString& dest, const QoreEncoding* enc, size_t n, InvalidText mode) {
+            if (mode == InvalidText::Replace && (enc->isMultiByte() || enc == QCS_USASCII)) {
+                return takeReplacedText(dest, enc, n);
+            }
             const char* p = m_buf.data();
             const size_t size = m_buf.size();
             const size_t limit = std::min(n, size);
@@ -857,6 +862,90 @@ private:
                 dest.setEncoding(QCS_ISO_8859_1);
             }
             m_buf.erase(0, end);
+            return TextRead::Text;
+        }
+
+        //! Returns the encoding with the byte order of the text in the buffer
+        /** In an encoding without a byte order, a byte order mark at the start gives it, otherwise it is big-endian, as
+            when %Qore converts or checks such text
+        */
+        DLLLOCAL const QoreEncoding* getByteOrderEncoding(const QoreEncoding* enc) const {
+            if (enc == QCS_UTF16) {
+                return m_buf.compare(0, 2, "\xff\xfe", 2) ? QCS_UTF16BE : QCS_UTF16LE;
+            }
+            if (!strcasecmp(enc->getCode(), "UTF-32")) {
+                return QEM.findCreate(m_buf.compare(0, 4, "\xff\xfe\0\0", 4) ? "UTF-32BE" : "UTF-32LE");
+            }
+            return enc;
+        }
+
+        //! Moves text from the buffer to the string with each invalid part replaced; expects that the mutex is locked
+        /** An invalid part is the longest start of a character that the bytes after it do not complete, or else one code
+            unit (the "maximal subpart" of the Unicode Standard); each one gives one U+FFFD, or a question mark in an
+            encoding without U+FFFD.  The result has at most \a n bytes, except for a single character.
+        */
+        DLLLOCAL TextRead takeReplacedText(QoreString& dest, const QoreEncoding* enc, size_t n) {
+            const char* p = m_buf.data();
+            const size_t size = m_buf.size();
+            const QoreEncoding* text_enc = getByteOrderEncoding(enc);
+            const size_t unit = std::max(text_enc->getMinCharWidth(), 1u);
+            // US-ASCII is not a multi-byte encoding, so it has no character function
+            auto get_char_len = [text_enc](const char* c, size_t len) -> qore_offset_t {
+                return text_enc == QCS_USASCII
+                    ? (static_cast<unsigned char>(*c) < 0x80 ? 1 : 0)
+                    : text_enc->getCharLen(c, len);
+            };
+            // the replacement; made when it is needed
+            QoreString replacement(text_enc);
+            // the bytes read, the start of the valid text that has not been added to the result, and the result's size
+            size_t pos = 0, start = 0, total = 0;
+            while (pos < size) {
+                // only whole code units are checked, so that the result does not depend on how a code unit arrives
+                const size_t rest = size - pos;
+                const size_t units = rest - rest % unit;
+                qore_offset_t len = units ? get_char_len(p + pos, units) : -1;
+                if (len > 0) {
+                    if (total && total + len > n) {
+                        break;
+                    }
+                    pos += len;
+                    total += len;
+                    continue;
+                }
+                if (len < 0 && !m_ended) {
+                    // the rest of the character has not arrived yet
+                    break;
+                }
+                size_t part = rest;
+                if (!len) {
+                    part = unit;
+                    while (part < units && get_char_len(p + pos, part + unit) < 0) {
+                        part += unit;
+                    }
+                }
+                if (replacement.empty()) {
+                    ExceptionSink xs;
+                    if (replacement.concatUnicode(0xfffd, &xs)) {
+                        xs.clear();
+                        replacement.clear();
+                        replacement.concatUnicode('?', &xs);
+                        xs.clear();
+                    }
+                }
+                if (total && total + replacement.size() > n) {
+                    break;
+                }
+                dest.concat(p + start, pos - start);
+                dest.concat(replacement.c_str(), replacement.size());
+                total += replacement.size();
+                pos += part;
+                start = pos;
+            }
+            if (!pos) {
+                return TextRead::None;
+            }
+            dest.concat(p + start, pos - start);
+            m_buf.erase(0, pos);
             return TextRead::Text;
         }
 

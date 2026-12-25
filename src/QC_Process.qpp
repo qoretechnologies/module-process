@@ -829,9 +829,15 @@ p.wait();
       @ref readStdout() and @ref readStderr(), as for the other @ref encoding_errors "readers of text".  Available since
       process 2.3.
       - \c "raise" (the default): the valid text before the invalid bytes is returned first; the next read raises an
-        \c INVALID-ENCODING exception once and skips them, and the read after it returns the output that follows
+        \c INVALID-ENCODING exception once and skips them, and the read after it returns the output that follows; the
+        number of exceptions depends on how the output arrives, as invalid bytes that arrive together give one
       - \c "latin1": the string read is returned with all of its bytes and the encoding \c ISO-8859-1
-      - \c "keep": the string read is returned with all of its bytes and the encoding of the \c encoding option
+      - \c "keep": the string read is returned with all of its bytes and the encoding of the \c encoding option; most
+        string operations refuse text that is not valid in its encoding, so convert it before you work with it
+      - \c "replace": valid text is returned as it is, and each invalid part, also a character that is cut off by the end
+        of the output, is replaced with U+FFFD, or with <tt>?</tt> in an encoding that does not have this character.  The
+        string read is always valid, does not depend on how the output arrives, and no exception is raised, so this is the
+        value for logs and messages.  It also applies to bytes that are not \c "ASCII" in this encoding.
     - \c shell: if @ref Qore::True "True", the command will be executed through the system shell (\c /bin/sh on
       POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command string
       is passed to \c "sh -c command".  Default is @ref Qore::False "False".

@@ -764,9 +764,11 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
             encoding_errors = InvalidText::Latin1;
         } else if (!strcmp(mode, "keep")) {
             encoding_errors = InvalidText::Keep;
+        } else if (!strcmp(mode, "replace")) {
+            encoding_errors = InvalidText::Replace;
         } else {
-            xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'encoding_errors' must be 'raise', 'latin1' "
-                "or 'keep'");
+            xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'encoding_errors' must be 'raise', 'latin1', "
+                "'keep' or 'replace'");
             return;
         }
     }
