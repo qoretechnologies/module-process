@@ -1,0 +1,342 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+/*  The text read from the output of a child process: complete characters only, each stream for itself, and what bytes
+    that are not valid in the encoding give.
+
+    The child is a shell that runs the commands written to its standard input, so that each step of a test decides which
+    bytes the child writes to which stream; printf is built into the shell and writes its output with one call.
+*/
+
+%modern
+
+%requires process
+%requires QUnit
+%requires Util
+
+%exec-class OutputTextTest
+
+class OutputTextTest inherits QUnit::Test {
+    private {
+        #! characters of two, three and four bytes, and one byte
+        const Chars = ("é", "ス", "😀", "x");
+
+        #! ends only a failing test
+        const Wait = 30s;
+
+        #! the number of times that the child of the thread test writes its characters
+        const Count = 20000;
+
+        #! the children of the test case
+        list<Process> processes = ();
+    }
+
+    constructor() : QUnit::Test("OutputText", "1.0", \ARGV) {
+        addTestCase("characters cut at each byte, both streams", \cutTest());
+        addTestCase("characters cut by the size of the read", \sizeTest());
+        addTestCase("binary reads", \binaryTest());
+        addTestCase("invalid bytes: raise", \raiseTest());
+        addTestCase("invalid bytes: latin1 and keep", \optionTest());
+        addTestCase("character cut by the end of the output", \endTest());
+        addTestCase("the end of a block", \blockTest());
+        addTestCase("other encodings", \encodingTest());
+        addTestCase("threads", \threadTest());
+        addTestCase("option values", \optionErrorTest());
+        set_return_value(main());
+    }
+
+    private Process shell(*hash<auto> opts) {
+        return start("sh", opts);
+    }
+
+    private Process start(string cmd, *hash<auto> opts) {
+        Process p(cmd, opts);
+        processes += p;
+        return p;
+    }
+
+    #! Ends the children of the test case, also when it failed: a child that waits for input is not waited for
+    tearDown() {
+        on_exit processes = ();
+        foreach Process p in (processes) {
+            if (p.running()) {
+                p.terminate();
+            }
+            p.wait();
+        }
+    }
+
+    #! Lets the child write the bytes to its standard output or error
+    private put(Process p, binary data, bool err = False) {
+        string octal;
+        for (int i = 0; i < data.size(); ++i) {
+            octal += sprintf("\\%03o", data[i]);
+        }
+        p.write(sprintf("printf '%s'%s\n", octal, err ? " >&2" : ""));
+    }
+
+    private *string get(Process p, bool err, int size = 100, timeout wait = Wait) {
+        return err ? p.readStderr(size, wait) : p.readStdout(size, wait);
+    }
+
+    cutTest() {
+        Process p = shell();
+        on_exit {
+            p.closeStdin();
+            p.wait();
+        }
+        foreach string out in (Chars) {
+            foreach string err in (Chars) {
+                binary bo = binary(out);
+                binary be = binary(err);
+                for (int i = 0; i < bo.size(); ++i) {
+                    for (int j = 0; j < be.size(); ++j) {
+                        string info = sprintf("%s %d, %s %d", out, i, err, j);
+                        # the first bytes come with a character before them, which says that they have arrived
+                        put(p, binary("o") + bo.substr(0, i));
+                        put(p, binary("e") + be.substr(0, j), True);
+                        assertEq("o", get(p, False), info);
+                        assertEq("e", get(p, True), info);
+                        assertNothing(p.readStdout(100), info);
+                        assertNothing(p.readStderr(100), info);
+                        put(p, bo.substr(i) + binary("!"));
+                        put(p, be.substr(j) + binary("?"), True);
+                        # the end of the character and the character after it are written with one call
+                        assertEq(out + "!", get(p, False), info);
+                        assertEq(err + "?", get(p, True), info);
+                    }
+                }
+            }
+        }
+        # a wait for the rest of a character ends with the timeout, and the first bytes stay
+        put(p, binary("o") + binary("ス").substr(0, 1));
+        assertEq("o", get(p, False));
+        assertNothing(get(p, False, 100, 10ms));
+        put(p, binary("ス").substr(1));
+        # the rest can arrive after the read has started to wait
+        assertEq("ス", get(p, False));
+    }
+
+    sizeTest() {
+        Process p = shell();
+        put(p, binary("ス😀aé"));
+        p.closeStdin();
+        p.wait();
+        # a single character is returned in any case, and otherwise no more than the size
+        assertEq("ス", p.readStdout(1));
+        assertEq("😀", p.readStdout(3));
+        assertEq("a", p.readStdout(2));
+        assertEq("é", p.readStdout(2));
+        assertNothing(p.readStdout(1));
+
+        p = shell();
+        put(p, binary("ス😀aé"));
+        p.closeStdin();
+        p.wait();
+        assertEq("ス", p.readStdout(6));
+        assertEq("😀aé", p.readStdout(7));
+    }
+
+    #! The first bytes of a character can be read with a binary read, in order
+    binaryTest() {
+        Process p = shell();
+        put(p, binary("oス").substr(0, 3));
+        assertEq("o", get(p, False));
+        assertNothing(p.readStdout(100));
+        assertEq(binary("ス").substr(0, 2), p.readStdoutBinary(100));
+        put(p, binary("ab"));
+        assertEq("ab", get(p, False));
+        p.closeStdin();
+        p.wait();
+        assertNothing(p.readStdout(100));
+        assertNothing(p.readStderr(100));
+    }
+
+    #! The output before and after invalid bytes arrives, however much follows
+    raiseTest() {
+        foreach bool err in ((False, True)) {
+            Process p = shell();
+            on_exit {
+                p.closeStdin();
+                p.wait();
+            }
+            # a byte that starts no character, bytes without a start, an overlong form, a start with a wrong next byte
+            foreach binary bad in ((<ff>, <8080>, <c0af>, <e2>, <fffefdfcfb>)) {
+                put(p, binary("ab") + bad + binary("cス"), err);
+                assertEq("ab", get(p, err), bad.toHex());
+                assertThrows("INVALID-ENCODING", err ? "readStderr" : "readStdout", sub () { get(p, err); });
+                assertEq("cス", get(p, err), bad.toHex());
+            }
+            for (int i = 0; i < 100; ++i) {
+                put(p, binary(string(i) + "ス"), err);
+                assertEq(string(i) + "ス", get(p, err));
+            }
+            # the other stream is not affected
+            put(p, <ff>, err);
+            put(p, binary("ok"), !err);
+            assertEq("ok", get(p, !err));
+            assertThrows("INVALID-ENCODING", sub () { get(p, err); });
+            assertNothing(p.readStdout(100));
+            assertNothing(p.readStderr(100));
+        }
+
+        # one error for each read, for the bytes in its limit
+        Process p = shell();
+        put(p, <ffffffff> + binary("a"));
+        p.closeStdin();
+        p.wait();
+        assertThrows("INVALID-ENCODING", \p.readStdout(), 3);
+        assertThrows("INVALID-ENCODING", \p.readStdout(), 3);
+        assertEq("a", p.readStdout(3));
+    }
+
+    optionTest() {
+        foreach string mode in (("latin1", "keep")) {
+            Process p = shell({"encoding_errors": mode});
+            binary data = binary("ab") + <ff> + binary("cス") + <e2>;
+            put(p, data);
+            # the first byte of a character at the end waits for the rest
+            string s = get(p, False);
+            assertEq(data.substr(0, 7), binary(s), mode);
+            assertEq(mode == "keep" ? "UTF-8" : "ISO-8859-1", s.encoding(), mode);
+            # the next text is valid
+            put(p, <82ac>);
+            s = get(p, False);
+            assertEq("€", s, mode);
+            assertEq("UTF-8", s.encoding(), mode);
+            p.closeStdin();
+            p.wait();
+        }
+    }
+
+    endTest() {
+        hash<auto> modes = {
+            "raise": NOTHING,
+            "latin1": "ISO-8859-1",
+            "keep": "UTF-8",
+        };
+        foreach string mode in (keys modes) {
+            foreach binary part in ((<e2>, <e282>, <f09f98>)) {
+                Process p = shell({"encoding_errors": mode});
+                put(p, binary("a") + part);
+                put(p, part, True);
+                p.closeStdin();
+                p.wait();
+                if (mode == "raise") {
+                    assertEq("a", p.readStdout(100));
+                    assertThrows("INVALID-ENCODING", \p.readStdout(), 100);
+                    assertThrows("INVALID-ENCODING", \p.readStderr(), (100, Wait));
+                } else {
+                    string s = p.readStdout(100);
+                    assertEq(binary("a") + part, binary(s), mode);
+                    assertEq(modes{mode}, s.encoding(), mode);
+                    assertEq(part, binary(p.readStderr(100, Wait)), mode);
+                }
+                assertNothing(p.readStdout(100));
+                assertNothing(p.readStderr(100, Wait));
+            }
+        }
+    }
+
+    #! The module reads the output in blocks; the text does not depend on where they end
+    blockTest() {
+        # the output is longer than several blocks and is written with a few calls: the invalid byte, or the character,
+        # is moved over the end of each possible block size
+        foreach int size in ((512, 1024, 4096, 8192, 65536)) {
+            foreach int d in ((-3, -2, -1, 0, 1)) {
+                string a = strmul("a", size + d);
+                string info = sprintf("%d %d", size, d);
+                foreach bool valid in ((True, False)) {
+                    Process p = start("cat");
+                    p.write(binary(a) + (valid ? binary("😀") : <ff>) + binary("b"));
+                    p.closeStdin();
+                    string s = "";
+                    int errors = 0;
+                    while (True) {
+                        try {
+                            *string part = p.readStdout(size, Wait);
+                            if (!part) {
+                                break;
+                            }
+                            s += part;
+                        } catch (hash<ExceptionInfo> ex) {
+                            assertEq("INVALID-ENCODING", ex.err, info);
+                            ++errors;
+                            assertEq(a, s, info);
+                        }
+                    }
+                    p.wait();
+                    assertEq(a + (valid ? "😀" : "") + "b", s, info);
+                    assertEq(valid ? 0 : 1, errors, info);
+                }
+            }
+        }
+    }
+
+    encodingTest() {
+        # a single-byte encoding is not checked
+        foreach string enc in (("ASCII", "ISO-8859-1")) {
+            Process p = shell({"encoding": enc});
+            put(p, <61ffe282>);
+            assertEq(<61ffe282>, binary(get(p, False)), enc);
+            p.closeStdin();
+            p.wait();
+        }
+
+        # two code units, cut in each byte; then a code unit that is no character
+        Process p = shell({"encoding": "UTF-16LE"});
+        binary data = binary(convert_encoding("😀", "UTF-16LE"));
+        assertEq(4, data.size());
+        for (int i = 1; i < 4; ++i) {
+            put(p, <6100> + data.substr(0, i));
+            assertEq(<6100>, binary(get(p, False)));
+            assertNothing(p.readStdout(100));
+            put(p, data.substr(i));
+            assertEq(data, binary(get(p, False)));
+        }
+        put(p, <00dc> + <6200>);
+        assertThrows("INVALID-ENCODING", sub () { get(p, False); });
+        assertEq(<6200>, binary(get(p, False)));
+        p.closeStdin();
+        p.wait();
+    }
+
+    #! Threads that read the same streams get each character once and whole
+    threadTest() {
+        Process p = shell();
+        p.write(sprintf("i=0; while [ $i -lt %d ]; do printf 'aé'; printf 'ス😀' >&2; i=$((i+1)); done\n", Count));
+        p.closeStdin();
+        Queue result();
+        list<int> tids = ();
+        for (int i = 0; i < 4; ++i) {
+            bool err = i % 2 == 1;
+            int size = 5 + i;
+            tids += background sub () {
+                hash<string, int> found = {};
+                try {
+                    while (*string s = get(p, err, size)) {
+                        for (int c = 0; c < s.length(); ++c) {
+                            ++found{s[c]};
+                        }
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    found{ex.err} = 1;
+                }
+                result.push(found);
+            }();
+        }
+        map thread_join($1), tids;
+        p.wait();
+        hash<string, int> all = {};
+        while (*hash<string, int> h = result.size() ? result.get() : NOTHING) {
+            map all{$1.key} += $1.value, h.pairIterator();
+        }
+        assertEq({"a": Count, "é": Count, "ス": Count, "😀": Count}, all);
+    }
+
+    optionErrorTest() {
+        assertThrows("PROCESS-OPTION-ERROR", "encoding_errors", sub () { shell({"encoding_errors": "ignore"}); });
+        assertThrows("PROCESS-OPTION-ERROR", "encoding_errors", sub () { shell({"encoding_errors": 1}); });
+    }
+}

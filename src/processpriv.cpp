@@ -749,6 +749,28 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
         enc = QEM.findCreate(str->c_str());
     }
 
+    if (opts && opts->existsKey("encoding_errors")) {
+        QoreValue n = opts->getKeyValue("encoding_errors");
+        if (n.getType() != NT_STRING) {
+            xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'encoding_errors' requires a 'string' "
+                "argument; type '%s' instead", n.getTypeName());
+            return;
+        }
+        QoreStringValueHelper str(n);
+        const char* mode = str->c_str();
+        if (!strcmp(mode, "raise")) {
+            encoding_errors = InvalidText::Raise;
+        } else if (!strcmp(mode, "latin1")) {
+            encoding_errors = InvalidText::Latin1;
+        } else if (!strcmp(mode, "keep")) {
+            encoding_errors = InvalidText::Keep;
+        } else {
+            xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'encoding_errors' must be 'raise', 'latin1' "
+                "or 'keep'");
+            return;
+        }
+    }
+
     // Handle shell option - wrap command in sh -c
     // Check this BEFORE optsPath since shell commands shouldn't be searched in PATH
     bool useShell = false;
@@ -3053,35 +3075,25 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
     }
 }
 
-QoreStringNode* ProcessPriv::getString(QoreStringNode* str) {
-    if (!enc->isMultiByte()) {
-        return str;
-    }
-
-    // first prepend any buffered bytes to the string
-    {
-        AutoLocker al(bg_lck);
-        if (!charbuf->empty()) {
-            str->prepend((const char*)charbuf->getPtr(), charbuf->size());
-            charbuf->clear();
+QoreStringNode* ProcessPriv::readText(OutputBuffer& buf, const char* meth, size_t n, int64 millis,
+        ExceptionSink* xsink) {
+    try {
+        SimpleRefHolder<QoreStringNode> str(new QoreStringNode(enc));
+        switch (buf.readText(**str, enc, n, millis, encoding_errors)) {
+            case TextRead::None:
+                break;
+            case TextRead::Text:
+                return str.release();
+            case TextRead::Invalid:
+                xsink->raiseException("INVALID-ENCODING", "Process::%s(): the output of the process has bytes that are "
+                    "not valid %s; they have been skipped, and the next read returns the output after them; see the "
+                    "'encoding_errors' option", meth, enc->getCode());
+                break;
         }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-READ-ERROR", "%s", ex.what());
     }
-
-    // check for an invalid trailing char
-    bool invalid = false;
-    size_t len = enc->getLength(str->c_str(), str->c_str() + str->size(), invalid);
-    if (invalid) {
-        printd(5, "ProcessPriv::getString() INVALID str: '%s' size: %d len: %d\n", str->c_str(), (int)str->size(), (int)len);
-        assert(str->size() > len);
-        // move invalid bytes to buffer
-        charbuf->append(str->c_str() + len, str->size() - len);
-        if (!len) {
-            str->deref();
-            return nullptr;
-        }
-        str->terminate(len);
-    }
-    return str;
+    return nullptr;
 }
 
 void ProcessPriv::getExitCode(ExceptionSink* xsink) {
@@ -3879,16 +3891,7 @@ QoreStringNode* ProcessPriv::readStderr(size_t n, ExceptionSink* xsink) {
     if (n <= 0)
         return nullptr;
 
-    try {
-        SimpleRefHolder<QoreStringNode> str(new QoreStringNode(enc));
-        size_t read = m_err_buf.read(*str, n);
-        if (read)
-            return getString(str.release());
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-READ-ERROR", "%s", ex.what());
-    }
-
-    return nullptr;
+    return readText(m_err_buf, "readStderr", n, 0, xsink);
 }
 
 QoreStringNode* ProcessPriv::readStderrTimeout(size_t n, int64 millis, ExceptionSink* xsink) {
@@ -3900,16 +3903,7 @@ QoreStringNode* ProcessPriv::readStderrTimeout(size_t n, int64 millis, Exception
     if (n <= 0)
         return nullptr;
 
-    try {
-        SimpleRefHolder<QoreStringNode> str(new QoreStringNode(enc));
-        size_t read = m_err_buf.readTimeout(*str, n, millis);
-        if (read)
-            return getString(str.release());
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-READ-ERROR", "%s", ex.what());
-    }
-
-    return nullptr;
+    return readText(m_err_buf, "readStderr", n, millis, xsink);
 }
 
 QoreStringNode* ProcessPriv::readStdout(size_t n, ExceptionSink* xsink) {
@@ -3921,16 +3915,7 @@ QoreStringNode* ProcessPriv::readStdout(size_t n, ExceptionSink* xsink) {
     if (n <= 0)
         return nullptr;
 
-    try {
-        SimpleRefHolder<QoreStringNode> str(new QoreStringNode(enc));
-        size_t read = m_out_buf.read(*str, n);
-        if (read)
-            return getString(str.release());
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-READ-ERROR", "%s", ex.what());
-    }
-
-    return nullptr;
+    return readText(m_out_buf, "readStdout", n, 0, xsink);
 }
 
 QoreStringNode* ProcessPriv::readStdoutTimeout(size_t n, int64 millis, ExceptionSink* xsink) {
@@ -3942,16 +3927,7 @@ QoreStringNode* ProcessPriv::readStdoutTimeout(size_t n, int64 millis, Exception
     if (n <= 0)
         return nullptr;
 
-    try {
-        SimpleRefHolder<QoreStringNode> str(new QoreStringNode(enc));
-        size_t read = m_out_buf.readTimeout(*str, n, millis);
-        if (read)
-            return getString(str.release());
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-READ-ERROR", "%s", ex.what());
-    }
-
-    return nullptr;
+    return readText(m_out_buf, "readStdout", n, millis, xsink);
 }
 
 BinaryNode* ProcessPriv::readStderrBinary(size_t n, ExceptionSink* xsink) {

@@ -26,11 +26,13 @@
 #define PROCESSPRIV_H
 
 // std
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
@@ -385,7 +387,11 @@ private:
 
     DLLLOCAL void stopStdinFeeder();
 
-    DLLLOCAL QoreStringNode* getString(QoreStringNode* str);
+    class OutputBuffer;
+
+    //! Reads text for Process::readStdout() and Process::readStderr() (\a meth)
+    DLLLOCAL QoreStringNode* readText(OutputBuffer& buf, const char* meth, size_t n, int64 millis,
+            ExceptionSink* xsink);
 
     DLLLOCAL void getExitCode(ExceptionSink* xsink);
 
@@ -528,6 +534,20 @@ private:
         QoreObject* stream_obj = nullptr;
     };
 
+    //! What text that is not valid in its encoding gives; the values of the \c encoding_errors option
+    enum class InvalidText : unsigned char {
+        Raise,      //!< an INVALID-ENCODING exception
+        Latin1,     //!< the string is tagged ISO-8859-1
+        Keep,       //!< the string is tagged with the encoding of the output
+    };
+
+    //! The result of a read of text
+    enum class TextRead : unsigned char {
+        None,       //!< there is no complete character
+        Text,       //!< text was read
+        Invalid,    //!< bytes that are not valid in the encoding were removed
+    };
+
     //! Thread-safe output buffer. Used for storing data from child process's stdout and stderr.
     class OutputBuffer final {
     public:
@@ -620,22 +640,46 @@ private:
             return doRead(dest, n);
         }
 
-        //! Read from the buffer to a Qore string and return instantly if there is no data.
-        DLLLOCAL size_t read(QoreString* dest, size_t n) {
+        //! Reads text from the buffer
+        /** Only complete characters are returned: a character of which only the first bytes have arrived stays in the
+            buffer until the rest arrives, so that a read of the other output stream, a read in another thread, or a
+            binary read cannot get or lose its bytes.
+
+            Text that is not valid in the encoding is handled as the text readers of Qore do: with \c Raise, the valid
+            text before it is returned first, and then the invalid bytes are removed from the buffer and reported once,
+            so that the output after them is read next.  When the output has ended, the first bytes of a character are
+            not valid, either.
+
+            @param dest the string to append the text to; tagged ISO-8859-1 for text that is not valid with \c Latin1
+            @param enc the encoding of the text
+            @param n the maximum number of bytes to read; a single character is returned in any case
+            @param millis the time to wait for text in milliseconds; 0 or negative: do not wait
+            @param mode what text that is not valid in the encoding gives
+
+            @return what was read
+        */
+        DLLLOCAL TextRead readText(QoreString& dest, const QoreEncoding* enc, size_t n, int64 millis,
+                InvalidText mode) {
             // cannot be called if an output stream has been set already
             assert(!stream);
 
-            if (!dest || !n)
-                return 0;
+            if (!n) {
+                return TextRead::None;
+            }
 
-            //std::lock_guard<std::mutex> lock(m_mutex);
+            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
             std::unique_lock<std::mutex> lock(m_mtx);
-
-            // return immediately if there is no data
-            if (m_buf.size() == 0)
-                return 0;
-
-            return doRead(dest, n);
+            while (true) {
+                TextRead rv = takeText(dest, enc, n, mode);
+                if (rv != TextRead::None || m_ended || millis <= 0) {
+                    return rv;
+                }
+                // wait until more data arrives, the output ends, or the timeout expires
+                const uint64_t seen = m_appends;
+                if (!m_timeout_sync.wait_until(lock, until, [this, seen] { return m_appends != seen || m_ended; })) {
+                    return TextRead::None;
+                }
+            }
         }
 
         //! Read from the buffer to a Qore string and return instantly if there is no data.
@@ -658,29 +702,6 @@ private:
 
         //! Read from the buffer and return if there is no data after timeout period. Does not add null character at the end.
         DLLLOCAL size_t readTimeout(char* dest, size_t n, int64 millis) {
-            // cannot be called if an output stream has been set already
-            assert(!stream);
-
-            if (!dest || !n)
-                return 0;
-
-            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
-            std::unique_lock<std::mutex> lock(m_mtx);
-
-            // wait if there is no data, until data arrives, the output ends, or the timeout expires
-            if (m_buf.size() == 0) {
-                m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
-
-                // return if there is still no data: the timeout expired, or the output has ended
-                if (m_buf.size() == 0)
-                    return 0;
-            }
-
-            return doRead(dest, n);
-        }
-
-        //! Read from the buffer and return if there is no data after timeout period.
-        DLLLOCAL size_t readTimeout(QoreString* dest, size_t n, int64 millis) {
             // cannot be called if an output stream has been set already
             assert(!stream);
 
@@ -749,6 +770,7 @@ private:
             } else {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 m_buf.append(src, n);
+                ++m_appends;
             }
 
             // notify outside of the lock
@@ -759,6 +781,8 @@ private:
         std::mutex m_mtx;
         std::condition_variable m_timeout_sync;
         std::string m_buf;
+        //! The number of times that data was appended, so that a reader sees new data whatever other readers took
+        uint64_t m_appends = 0;
         //! True when no more data will be appended
         bool m_ended = false;
 
@@ -778,15 +802,62 @@ private:
             return n;
         }
 
-        //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
-        DLLLOCAL size_t doRead(QoreString* dest, size_t n) {
-            // fix the read size
-            if (m_buf.size() < n)
-                n = m_buf.size();
-
-            dest->concat(m_buf.c_str(), n);
-            m_buf.erase(0, n);
-            return n;
+        //! Moves text from the buffer to the string; expects that the mutex is locked; see readText()
+        DLLLOCAL TextRead takeText(QoreString& dest, const QoreEncoding* enc, size_t n, InvalidText mode) {
+            const char* p = m_buf.data();
+            const size_t size = m_buf.size();
+            const size_t limit = std::min(n, size);
+            // the size of the code unit that is taken for an invalid character
+            const size_t unit = std::max(enc->getMinCharWidth(), 1u);
+            // the end of the text to return; text in an encoding that is not a multi-byte encoding is not checked
+            size_t end = enc->isMultiByte() ? 0 : limit;
+            bool valid = true;
+            while (end < limit) {
+                qore_offset_t offset = q_get_invalid_text_offset(enc, p + end, limit - end);
+                if (offset < 0) {
+                    end = limit;
+                    break;
+                }
+                const size_t start = end + offset;
+                // the length of the character with all the data that has arrived; negative if more is needed
+                qore_offset_t len = enc->getCharLen(p + start, size - start);
+                if (len > 0) {
+                    // the character is only cut by the limit
+                    end = start ? start : len;
+                    break;
+                }
+                if (len < 0 && !m_ended) {
+                    // the rest of the character has not arrived yet
+                    end = start;
+                    break;
+                }
+                if (mode == InvalidText::Raise) {
+                    if (start) {
+                        // the valid text is returned first
+                        end = start;
+                        break;
+                    }
+                    // one error for all invalid bytes in the limit that follow each other
+                    size_t skip = 0;
+                    do {
+                        skip += std::min(unit, size - skip);
+                        len = skip < limit ? enc->getCharLen(p + skip, size - skip) : 1;
+                    } while (!len || (len < 0 && m_ended));
+                    m_buf.erase(0, skip);
+                    return TextRead::Invalid;
+                }
+                valid = false;
+                end = start + std::min(unit, size - start);
+            }
+            if (!end) {
+                return TextRead::None;
+            }
+            dest.concat(p, end);
+            if (!valid && mode == InvalidText::Latin1) {
+                dest.setEncoding(QCS_ISO_8859_1);
+            }
+            m_buf.erase(0, end);
+            return TextRead::Text;
         }
 
         //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
@@ -867,7 +938,7 @@ private:
      */
     int m_async_write_running = 0;
 
-    //! Mutex for bg_xsink and atomic char reads
+    //! Mutex for bg_xsink
     QoreThreadLock bg_lck;
 
     //! The exceptions raised on the background I/O thread
@@ -904,8 +975,8 @@ private:
     //! Encoding for output strings
     const QoreEncoding* enc = QCS_DEFAULT;
 
-    //! Buffer for partial multi-byte characters
-    SimpleRefHolder<BinaryNode> charbuf = new BinaryNode;
+    //! What output that is not valid in the encoding gives in a string read
+    InvalidText encoding_errors = InvalidText::Raise;
 
     //! Counter for stream assignments
     QoreCounter stream_cnt;

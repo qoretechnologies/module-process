@@ -822,9 +822,16 @@ p.wait();
       @ref ProcessOutputStream); calling @ref write() or @ref closeStdin() throws \c PROCESS-STREAM-ERROR.  Cannot be
       combined with \c stdin (\c PROCESS-OPTION-ERROR).  Available since process 2.2.
     - \c encoding: a string specifying the character encoding for string output from @ref readStdout() and
-      @ref readStderr() methods (default: \c "UTF-8").  When using a multi-byte encoding, partial characters at
-      read boundaries will be buffered and prepended to the next read.  For binary data or non-text output, use
-      a single-byte encoding like \c "ASCII" or the binary read methods instead.
+      @ref readStderr() methods (default: \c "UTF-8").  In a multi-byte encoding, a read returns only complete characters:
+      a character of which only the first bytes have arrived is returned by a later read.  For binary data or non-text
+      output, use a single-byte encoding like \c "ASCII", which is not checked, or the binary read methods instead.
+    - \c encoding_errors: a string that says what output that is not valid in a multi-byte \c encoding gives in
+      @ref readStdout() and @ref readStderr(), as for the other @ref encoding_errors "readers of text".  Available since
+      process 2.3.
+      - \c "raise" (the default): the valid text before the invalid bytes is returned first; the next read raises an
+        \c INVALID-ENCODING exception once and skips them, and the read after it returns the output that follows
+      - \c "latin1": the string read is returned with all of its bytes and the encoding \c ISO-8859-1
+      - \c "keep": the string read is returned with all of its bytes and the encoding of the \c encoding option
     - \c shell: if @ref Qore::True "True", the command will be executed through the system shell (\c /bin/sh on
       POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command string
       is passed to \c "sh -c command".  Default is @ref Qore::False "False".
@@ -1733,21 +1740,21 @@ ProcessOutputStream Process::getStdinStream() {
     @param timeout timeout in milliseconds; if 0 or negative, the method will return immediately if there is no data available
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw INVALID-ENCODING the output is not valid in its encoding; see the \c encoding_errors option
     @throw PROCESS-READ-ERROR in case of read error
     @throw PROCESS-STREAM-ERROR in case the \a stdout option was used with an \c OutputStream argument in the
     constructor()
 
     @returns string with data or NOTHING if no data is available; the length of the returned value can exceed the
-    byte length requested in case of buffered partial multi-byte characters
+    byte length requested if a single multi-byte character is longer
 
     @note
     - This method will throw a \c PROCESS-STREAM-ERROR if an \c OutputStream argument was used in the \a stdout
       option in the constructor()
-    - This class will attempt to provide complete character output in the output read methods; if the string encoding
-      used is a multibyte encoding (like the default, \c UTF-8), then any partial characters read at the end of string
-      will be saved in a temporary buffer and prepended to the next read call.  If invalid character data is read from
-      stdout or stderr, this can result in output being buffered and not returned.  In such cases use a
-      single-character encoding (like \c ASCII) or use the binary read methods instead.
+    - In a multi-byte encoding (like the default, \c UTF-8), only complete characters are returned: a character of
+      which only the first bytes have arrived stays in the buffer of the stream until the rest arrives, or until it is
+      read with a binary read method.  See the \c encoding_errors option in the @ref process_options "process options"
+      for output that is not valid in its encoding, including a character that is cut off by the end of the output.
  */
 *string Process::readStdout(int bytes, timeout timeout = 0) [flags=NAMED_ARGS] {
     if (bytes < 0)
@@ -1776,21 +1783,21 @@ ProcessOutputStream Process::getStdinStream() {
     @param timeout timeout in milliseconds; if 0 or negative, the method will return immediately if there is no data available
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw INVALID-ENCODING the output is not valid in its encoding; see the \c encoding_errors option
     @throw PROCESS-READ-ERROR in case of read error
     @throw PROCESS-STREAM-ERROR in case the \a stderr option was used with an \c OutputStream argument in the
     constructor()
 
     @returns string with data or NOTHING if no data is available; the length of the returned value can exceed the
-    byte length requested in case of buffered partial multi-byte characters
+    byte length requested if a single multi-byte character is longer
 
     @note
     - This method will throw a \c PROCESS-STREAM-ERROR if an \c OutputStream argument was used in the \a stderr
       option in the constructor()
-    - This class will attempt to provide complete character output in the output read methods; if the string encoding
-      used is a multibyte encoding (like the default, \c UTF-8), then any partial characters read at the end of string
-      will be saved in a temporary buffer and prepended to the next read call.  If invalid character data is read from
-      stdout or stderr, this can result in output being buffered and not returned.  In such cases use a
-      single-character encoding (like \c ASCII) or use the binary read methods instead.
+    - In a multi-byte encoding (like the default, \c UTF-8), only complete characters are returned: a character of
+      which only the first bytes have arrived stays in the buffer of the stream until the rest arrives, or until it is
+      read with a binary read method.  See the \c encoding_errors option in the @ref process_options "process options"
+      for output that is not valid in its encoding, including a character that is cut off by the end of the output.
  */
 *string Process::readStderr(int bytes, timeout timeout = 0) [flags=NAMED_ARGS] {
     if (bytes < 0)
