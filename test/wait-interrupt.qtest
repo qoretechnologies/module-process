@@ -1,0 +1,222 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::wait() ends when the waiting thread is cancelled, when its program is interrupted and when a time limit of a
+# sandbox has passed; the child goes on running and can be waited for again.  The end of each wait is measured against
+# the end of the child, which runs until the test ends it: a wait that does not end is ended with the child after
+# Bound.
+
+%modern
+
+%requires process
+%requires QUnit
+%requires FsUtil
+
+%exec-class WaitInterruptTest
+
+class WaitInterruptTest inherits QUnit::Test {
+    public {
+        #! the time after which a wait that did not end is ended by ending the child
+        const Bound = 20s;
+
+        #! the code of the program that waits
+        const WaitCode = "%modern
+%requires process
+string sub do_wait(Process p, *timeout ms) {
+    try {
+        return sprintf('%y', exists ms ? p.wait(ms) : p.wait());
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+";
+    }
+
+    private {
+        TmpDir dir();
+        #! the FIFO to which wait() writes when it begins to wait for the end of a child
+        string fifo;
+        #! the children started by the test case
+        list<Process> children();
+    }
+
+    constructor() : QUnit::Test("WaitInterrupt", "1.0") {
+        fifo = dir.path + DirSep + "enter";
+        if (mkfifo(fifo)) {
+            throw "WAIT-INTERRUPT-ERROR", sprintf("cannot create %y: %s", fifo, strerror());
+        }
+        addTestCase("cancellation of the waiting thread", \cancelTest());
+        addTestCase("interrupt of the program", \interruptTest());
+        addTestCase("time limit of a sandbox", \timeLimitTest());
+        addTestCase("two waiting threads", \twoTest());
+        addTestCase("waits that are not interrupted", \normalTest());
+        set_return_value(main());
+    }
+
+    #! starts a child that runs until it is ended
+    private Process start(bool detached = False) {
+        setenv("QORE_PROCESS_TEST_WAIT_ENTER_FIFO", fifo);
+        on_exit {
+            unsetenv("QORE_PROCESS_TEST_WAIT_ENTER_FIFO");
+        }
+        Process p("sleep", ("1000",));
+        children += p;
+        if (detached) {
+            p.detach();
+        }
+        return p;
+    }
+
+    #! ends the children that a failed test case left, so that nothing waits for them
+    tearDown() {
+        foreach Process p in (children) {
+            if (p.running()) {
+                p.terminate();
+            }
+        }
+        children = ();
+    }
+
+    #! ends the child, and checks that a wait returns then and that no child is left
+    private endChild(string label, Process p) {
+        int pid = p.id();
+        assertTrue(p.running(), label + "the child still runs");
+        p.terminate();
+        assertTrue(p.wait(Bound), label + "the end is found by the next wait");
+        assertFalse(p.running(), label + "the child has ended");
+        assertFalse(Process::checkPid(pid), label + "no child is left");
+    }
+
+    #! runs a wait in a thread, calls @p stop when it waits, and returns the result of the wait
+    /** @param waiter returns the result of the wait or the error code
+        @param stop ends the wait; called with the TID of the waiting thread
+        @param signaled True if the module reports the beginning of the wait
+    */
+    private string stopWait(string label, Process p, code<string()> waiter, code<nothing(int)> stop,
+            bool signaled = True) {
+        # opened for reading and writing, so that opening it does not block
+        File f();
+        f.open2(fifo, O_RDWR);
+        Queue q();
+        int tid = background sub () {
+            q.push(waiter());
+        }();
+        if (signaled) {
+            assertTrue(f.isDataAvailable(Bound), label + "the wait has begun");
+            f.readBinary(1);
+        }
+        stop(tid);
+        try {
+            return q.get(Bound);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("QUEUE-TIMEOUT", ex.err);
+        }
+        # the wait did not end: it ends with the child
+        p.terminate();
+        return "ended only with the child: " + q.get();
+    }
+
+    #! returns code that waits in this program
+    private code<string()> waiter(Process p, *timeout ms) {
+        return string sub () {
+            try {
+                return sprintf("%y", exists ms ? p.wait(ms) : p.wait());
+            } catch (hash<ExceptionInfo> ex) {
+                # the wait ends with one exception
+                return ex.err + (exists ex.next ? ", " + ex.next.err : "");
+            }
+        };
+    }
+
+    cancelTest() {
+        foreach bool detached in (False, True) {
+            foreach *timeout ms in (NOTHING, 1h) {
+                string label = sprintf("detached: %y, timeout: %y: ", detached, ms);
+                Process p = start(detached);
+                assertEq("THREAD-CANCELLED", stopWait(label, p, waiter(p, ms), nothing sub (int tid) {
+                    cancel_thread(tid);
+                }, !detached), label);
+                endChild(label, p);
+            }
+        }
+    }
+
+    interruptTest() {
+        foreach *timeout ms in (NOTHING, 1h) {
+            string label = sprintf("timeout: %y: ", ms);
+            SandboxManager sm();
+            Program prog = getProgram(sm);
+            Process p = start();
+            assertEq("PROGRAM-INTERRUPTED", stopWait(label, p, string sub () {
+                return prog.callFunction("do_wait", p, ms);
+            }, nothing sub (int tid) {
+                sm.requestInterrupt();
+            }), label);
+            endChild(label, p);
+        }
+    }
+
+    timeLimitTest() {
+        foreach *timeout ms in (NOTHING, 1h) {
+            string label = sprintf("timeout: %y: ", ms);
+            SandboxManager sm();
+            sm.setWallTimeLimit(500);
+            Program prog = getProgram(sm);
+            Process p = start();
+            string rv = stopWait(label, p, string sub () {
+                try {
+                    return prog.callFunction("do_wait", p, ms);
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }, nothing sub (int tid) {});
+            assertEq("SANDBOX-TIMEOUT", rv, label);
+            endChild(label, p);
+        }
+    }
+
+    #! the cancellation of one waiting thread does not end the wait of another one
+    twoTest() {
+        Process p = start();
+        Queue other();
+        File f();
+        f.open2(fifo, O_RDWR);
+        code<string()> wait_other = waiter(p);
+        background sub () {
+            other.push(wait_other());
+        }();
+        assertTrue(f.isDataAvailable(Bound));
+        f.readBinary(1);
+        assertEq("THREAD-CANCELLED", stopWait("", p, waiter(p), nothing sub (int tid) {
+            cancel_thread(tid);
+        }));
+        assertEq(0, other.size());
+        assertTrue(p.running());
+        p.terminate();
+        assertEq("True", other.get(Bound));
+    }
+
+    normalTest() {
+        Process p = start();
+        # a negative timeout does not wait
+        foreach timeout ms in (-1, 0, 1, 50) {
+            date start = now_us();
+            assertFalse(p.wait(ms), sprintf("%d ms", ms));
+            assertTrue(now_us() - start >= milliseconds(ms), sprintf("%d ms are waited", ms));
+        }
+        endChild("", p);
+        # the end and the exit code are known after both waits
+        foreach *timeout ms in (NOTHING, 1h) {
+            Process e("sh", ("-c", "exit 3"));
+            assertTrue(exists ms ? e.wait(ms) : e.wait());
+            assertEq(3, e.exitCode());
+        }
+    }
+
+    #! returns a program with a sandbox that can wait for a process of this one
+    private Program getProgram(SandboxManager sm) {
+        Program prog(PO_NO_CHILD_PO_RESTRICTIONS);
+        prog.setSandboxManager(sm);
+        prog.parse(WaitCode, "wait-interrupt");
+        return prog;
+    }
+}

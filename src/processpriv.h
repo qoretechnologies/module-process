@@ -1071,9 +1071,9 @@ private:
     QoreCounter stream_cnt;
 
     // mutex for process status
-    std::mutex mtx_process_status;
+    QoreThreadLock mtx_process_status;
     // cond var for exit_code and running_flag
-    std::condition_variable cond_process_status;
+    QoreCondition cond_process_status;
     // threads waiting on the process status
     unsigned int process_status_waiting = 0;
 
@@ -1363,7 +1363,25 @@ private:
         @return true if the child must still be reaped by the caller: the I/O thread no longer runs and has not
         reported its end
     */
-    DLLLOCAL bool waitForEndReport(std::unique_lock<std::mutex>& lock);
+    DLLLOCAL bool waitForEndReport(std::unique_lock<QoreThreadLock>& lock);
+
+    //! The result of a wait for the end of the process that can be cancelled
+    enum class EndReport : unsigned char {
+        Done,           //!< the end has been reported, or will not be, as the I/O thread has stopped
+        Timeout,        //!< the time has passed
+        Interrupted,    //!< the wait was cancelled or interrupted; an exception has been raised
+    };
+
+    //! Waits until the I/O thread has reported the end of the process or has stopped, as long as the thread may wait
+    /** A cancellation of the calling thread, an interrupt of its program and the limits of a sandbox end the wait at
+        once, for the waits that calling code asks for; the waits for a process that has been ended use the other
+        variant.
+
+        @param lock the lock of mtx_process_status, held; released while waiting
+        @param ms the maximum time in milliseconds; a negative value waits without a limit
+        @param xsink for the exception if the wait is interrupted
+    */
+    DLLLOCAL EndReport waitForEndReport(std::unique_lock<QoreThreadLock>& lock, int64 ms, ExceptionSink* xsink);
 
     //! Called by the I/O thread when it no longer runs the asio context
     DLLLOCAL void setIoEnded();

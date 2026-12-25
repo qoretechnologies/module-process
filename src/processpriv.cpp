@@ -1045,7 +1045,7 @@ void ProcessPriv::releaseProcess() {
     // the child has been reaped, the PID may belong to another child of this process, so the object is detached first
     bool is_reaped;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         // a child started by this object that has been reaped elsewhere is found here (see checkChildPidLocked()); if
         // it cannot be checked (-1), the object is detached too: deleting it may signal the PID, and no PID is
         // signaled that is not known to be the child's (an unreaped child is then left to the process's own reaping)
@@ -1766,7 +1766,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     }
 
     {
-        std::unique_lock<std::mutex> lock(mtx_process_status);
+        std::unique_lock<QoreThreadLock> lock(mtx_process_status);
         assert(!running_flag);
         running_flag = true;
         // the I/O thread, started below, reaps the child
@@ -2355,7 +2355,7 @@ void ProcessPriv::startEndWatch() {
         // fails with ESRCH for a zombie, and for a child that is exiting, which is not collectable yet), and then
         // at intervals in the I/O thread, which reports an end collected here at its first check
         {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             reapLocked(child_pid);
         }
         armEndTimer();
@@ -2443,7 +2443,7 @@ void ProcessPriv::onEndWatch(const boost::system::error_code& ec, bool from_watc
     bool latch_pending = ec != boost::asio::error::operation_aborted && !test_reap_latch.empty() && !holdReapLatch();
 
     {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         // the wait was cancelled (the child has been detached), the child has been detached (its end is collected by
         // running() and wait()), or its end has been collected under the lock by another thread: it is not checked
         // by its PID, which may have been reused once the child was collected
@@ -2485,7 +2485,7 @@ void ProcessPriv::reportEndLocked() {
     }
     stopStdinFeeder();
     if (process_status_waiting) {
-        cond_process_status.notify_all();
+        cond_process_status.broadcast();
     }
 }
 
@@ -2652,7 +2652,7 @@ bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
             int fd = -1;
             int err = 0;
             {
-                std::lock_guard<std::mutex> lock(mtx_process_status);
+                AutoLocker lock(mtx_process_status);
                 int rc = reapLocked(pid);
                 if (rc > 0) {
                     return true;
@@ -2716,7 +2716,7 @@ bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
         // of this process since; a collection between this check and the wait below is found after the wait, which
         // can then last until the end of such a new child (the limit of a wait by PID)
         {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             if (reaped) {
                 return true;
             }
@@ -2729,7 +2729,7 @@ bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
         }
         int err = rc ? errno : 0;
         {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             if (reaped) {
                 return true;
             }
@@ -2756,26 +2756,68 @@ bool ProcessPriv::reapBlocking(int pid, ExceptionSink* xsink) {
 }
 
 void ProcessPriv::setIoEnded() {
-    std::unique_lock<std::mutex> lock(mtx_process_status);
+    std::unique_lock<QoreThreadLock> lock(mtx_process_status);
     io_running = false;
     if (process_status_waiting) {
-        cond_process_status.notify_all();
+        cond_process_status.broadcast();
     }
 }
 
-bool ProcessPriv::waitForEndReport(std::unique_lock<std::mutex>& lock) {
+bool ProcessPriv::waitForEndReport(std::unique_lock<QoreThreadLock>& lock) {
     // If called on this Process's own I/O thread (e.g. running()/terminate()/terminateTree() from
     // OutputStream::write()), do not wait for an end report that only this thread can post: return
     // running_flag so the caller collects the ended child directly under the lock (qore#8900 fu2).
-    if (running_flag && io_running && !isOnAsioThread()) {
+    if (!isOnAsioThread()) {
+        assert(lock.owns_lock());
         ++process_status_waiting;
-        notifyTestWaitEnter();
-        cond_process_status.wait(lock, [this] {
-            return !running_flag || !io_running;
-        });
+        bool entered = false;
+        while (running_flag && io_running) {
+            if (!entered) {
+                notifyTestWaitEnter();
+                entered = true;
+            }
+            cond_process_status.wait(mtx_process_status);
+        }
         --process_status_waiting;
     }
     return running_flag;
+}
+
+ProcessPriv::EndReport ProcessPriv::waitForEndReport(std::unique_lock<QoreThreadLock>& lock, int64 ms,
+        ExceptionSink* xsink) {
+    assert(!isOnBackgroundThread());
+    assert(lock.owns_lock());
+    std::chrono::steady_clock::time_point deadline;
+    if (ms >= 0) {
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    }
+    EndReport rv = EndReport::Done;
+    ++process_status_waiting;
+    bool entered = false;
+    // a child found reaped elsewhere has ended too, and once the I/O thread has stopped, the end is not reported
+    while (running_flag && !reaped && io_running) {
+        int64 remaining = -1;
+        if (ms >= 0) {
+            remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline
+                - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) {
+                rv = EndReport::Timeout;
+                break;
+            }
+        }
+        if (!entered) {
+            notifyTestWaitEnter();
+            entered = true;
+        }
+        // a cancellation of the thread, an interrupt of the program and the limits of a sandbox end the wait
+        if (cond_process_status.waitWithInterrupt(mtx_process_status, remaining, xsink)
+            == QORE_COND_RESULT_INTERRUPTED) {
+            rv = EndReport::Interrupted;
+            break;
+        }
+    }
+    --process_status_waiting;
+    return rv;
 }
 
 bool ProcessPriv::endStatusLost(boost::system::error_code& err) const {
@@ -2809,7 +2851,7 @@ int ProcessPriv::exitCode(ExceptionSink* xsink) {
 
     boost::system::error_code err;
     {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         if (!endStatusLost(err)) {
             return exit_code == -1 && killed_not_child ? SIGKILL : exit_code;
         }
@@ -2826,7 +2868,7 @@ int ProcessPriv::termSignal(ExceptionSink* xsink) {
 
     boost::system::error_code err;
     {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         if (!endStatusLost(err)) {
             return term_signal == -1 && exit_code == -1 && killed_not_child ? SIGKILL : term_signal;
         }
@@ -2880,7 +2922,7 @@ bool ProcessPriv::running(ExceptionSink* xsink) {
         return false;
     }
 
-    std::unique_lock<std::mutex> lock(mtx_process_status);
+    std::unique_lock<QoreThreadLock> lock(mtx_process_status);
     // a process that has been reaped, or a process attached by its PID whose end has been seen after terminate()
     // killed it, is not checked by its PID, which may have been reused
     if (exit_code != -1 || reaped || killed_ended) {
@@ -3099,7 +3141,7 @@ QoreStringNode* ProcessPriv::readText(OutputBuffer& buf, const char* meth, size_
 }
 
 void ProcessPriv::getExitCode(ExceptionSink* xsink) {
-    std::lock_guard<std::mutex> lock(mtx_process_status);
+    AutoLocker lock(mtx_process_status);
     if (exit_code != -1) {
         return;
     }
@@ -3127,7 +3169,7 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
     {
         bool exited;
         {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             exited = exit_code != -1;
         }
         if (exited) {
@@ -3155,9 +3197,12 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
             bool reap = false;
             bool detached_during_wait = false;
             {
-                std::unique_lock<std::mutex> lock(mtx_process_status);
+                std::unique_lock<QoreThreadLock> lock(mtx_process_status);
+                if (waitForEndReport(lock, -1, xsink) == EndReport::Interrupted) {
+                    return false;
+                }
                 // a child found reaped elsewhere is not waited for by its PID, which may have been reused
-                reap = waitForEndReport(lock) && !reaped;
+                reap = running_flag && !reaped;
                 // if detach() raced in during waitForEndReport(), onEndWatch() aborted the watch and
                 // cleared running_flag without reaping: hand off to waitForEnd() to wait for the detached
                 // child instead of returning early while it still runs (qore#8900 fu2)
@@ -3168,9 +3213,9 @@ bool ProcessPriv::wait(ExceptionSink* xsink) {
                     return false;
                 }
             } else {
-                // the I/O thread no longer watches the child, so its end is waited for and collected here, under the
-                // lock (a child reaped elsewhere is found then: its end status is not known)
-                if (reap && !reapBlocking(child_pid, xsink)) {
+                // the I/O thread no longer watches the child, so its end is waited for and collected here (a child
+                // reaped elsewhere is found then: its end status is not known)
+                if (reap && !waitForEnd(-1, xsink)) {
                     return false;
                 }
 
@@ -3205,7 +3250,7 @@ bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
     {
         bool exited;
         {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             exited = exit_code != -1;
         }
         if (exited) {
@@ -3228,20 +3273,9 @@ bool ProcessPriv::wait(int64 t, ExceptionSink* xsink) {
 
     try {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        std::unique_lock<std::mutex> lock(mtx_process_status);
-        if (running_flag && !reaped && io_running) {
-            // wait for the process to finish
-            ++process_status_waiting;
-            notifyTestWaitEnter();
-            // use a predicate to handle spurious wakeups; a child found reaped elsewhere has ended too, and once the
-            // I/O thread has stopped, the end is not reported
-            cond_process_status.wait_for(lock, std::chrono::milliseconds(t),
-                [this] {
-                    return !running_flag || reaped || !io_running;
-                });
-            --process_status_waiting;
-        }
-        if (running_flag && !reaped && io_running) {
+        std::unique_lock<QoreThreadLock> lock(mtx_process_status);
+        // a negative timeout does not wait, as for a detached process
+        if (waitForEndReport(lock, t < 0 ? 0 : t, xsink) != EndReport::Done) {
             return false;
         }
         // The I/O thread stopped without reporting the end, or detach() raced with wait_for() and cleared
@@ -3285,7 +3319,7 @@ bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
     // reused; also snapshot end_fd under the lock so concurrent detach() cannot race on it (qore#8900 fu2)
     int fd = -1;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         if (reaped) {
             return true;
         }
@@ -3335,7 +3369,7 @@ bool ProcessPriv::waitForEnd(int64 ms, ExceptionSink* xsink) {
         if (rc < 0) {
             int dpid = detached_pid.load(std::memory_order_acquire);
             if (!dpid) {
-                std::lock_guard<std::mutex> lock(mtx_process_status);
+                AutoLocker lock(mtx_process_status);
                 dpid = child_pid > 0 ? child_pid : (m_process ? m_process->id() : 0);
             }
             xsink->raiseErrnoException("PROCESS-WAIT-ERROR", errno, "cannot wait for the end of the process with "
@@ -3416,7 +3450,7 @@ bool ProcessPriv::detach(ExceptionSink* xsink) {
     // with respect to wait()/running()/waitForEnd() (qore#8900 fu2).
     bool post_cancel = false;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         // the handle of a detached process has been released and has no PID any more, so the process is detached once
         if (detached_pid.load(std::memory_order_acquire)) {
             return true;
@@ -3470,7 +3504,7 @@ void ProcessPriv::openSignalFd(int pid) {
 
 void ProcessPriv::markReaped() {
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         setReaped();
     } catch (const std::exception&) {
         // the mutex cannot be locked: the state is left as it is
@@ -3480,7 +3514,7 @@ void ProcessPriv::markReaped() {
 void ProcessPriv::setReaped() {
     reaped = true;
     if (process_status_waiting) {
-        cond_process_status.notify_all();
+        cond_process_status.broadcast();
     }
     if (signal_fd != -1) {
         ::close(signal_fd);
@@ -3535,7 +3569,7 @@ int ProcessPriv::signalLocked(int pid, int sig, bool* via_fd) {
 
 int ProcessPriv::signalChild(int pid, int sig) {
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         return signalLocked(pid, sig, nullptr);
     } catch (const std::exception&) {
         return -1;
@@ -3564,7 +3598,7 @@ bool ProcessPriv::sendSignal(int sig, ExceptionSink* xsink) {
     // the end of a process attached by its PID that terminate() killed has been seen, but not collected
     bool end_seen = false;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         bool via_fd;
         rc = signalLocked(pid, sig, &via_fd);
         if (rc < 0) {
@@ -3638,7 +3672,7 @@ bool ProcessPriv::terminate(ExceptionSink* xsink) {
     // zombie): its end is collected here if it can be without waiting, and later otherwise
     int err = 0;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         // a process that has been reaped has already ended; it is not signaled, since its PID may have been reused
         if (reaped) {
             return true;
@@ -3715,7 +3749,7 @@ bool ProcessPriv::waitKilledEnd(ExceptionSink* xsink) {
             // for it failed at once with ECHILD), and it is not taken to have ended, as it may still run; running()
             // and wait() find its end
             {
-                std::lock_guard<std::mutex> lock(mtx_process_status);
+                AutoLocker lock(mtx_process_status);
                 if (reaped || killed_not_child) {
                     return true;
                 }
@@ -3723,7 +3757,7 @@ bool ProcessPriv::waitKilledEnd(ExceptionSink* xsink) {
             return reapBlocking(m_process->id(), xsink);
         }
         {
-            std::unique_lock<std::mutex> lock(mtx_process_status);
+            std::unique_lock<QoreThreadLock> lock(mtx_process_status);
             // the I/O thread collects and reports the end while it runs
             if (!waitForEndReport(lock) || reaped) {
                 return true;
@@ -3837,7 +3871,7 @@ int ProcessPriv::sendVerifiedSignal(int sig, ExceptionSink* xsink, const char* e
     int rc;
     int err = 0;
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         int dpid = detached_pid.load(std::memory_order_acquire);
         pid = dpid ? dpid : (child_pid ? child_pid : m_process->id());
         // CRITICAL: a non-positive PID has special meanings to kill()
@@ -3873,7 +3907,7 @@ bool ProcessPriv::hasVerifiedSignals(ExceptionSink* xsink) {
     }
 #ifdef HAVE_KILL
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         return verified_signals;
     } catch (const std::exception& ex) {
         xsink->raiseException("PROCESS-SIGNAL-ERROR", "cannot check the process: %s", ex.what());
@@ -5928,7 +5962,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // a process that has been reaped has already ended; neither it nor the processes found under its PID, which may
     // have been reused, are signaled
     try {
-        std::lock_guard<std::mutex> lock(mtx_process_status);
+        AutoLocker lock(mtx_process_status);
         if (reaped) {
             return true;
         }
@@ -6008,7 +6042,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     // checkChildPidLocked())
     if (!from_pid) {
         try {
-            std::lock_guard<std::mutex> lock(mtx_process_status);
+            AutoLocker lock(mtx_process_status);
             if (!reaped && checkChildPidLocked(pid) > 0 && getpgid(pid) == pid && pid != getpgrp()) {
                 ::kill(-pid, SIGKILL);
             }

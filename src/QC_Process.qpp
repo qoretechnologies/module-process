@@ -1267,6 +1267,10 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
     \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
+    the child is not affected by any of these three errors and can be waited for again
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
  */
@@ -1292,6 +1296,10 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
     \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
+    the child is not affected by any of these three errors and can be waited for again
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
     if the process terminates in the timeout period

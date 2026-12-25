@@ -10,6 +10,9 @@
       the other @ref encoding_errors "readers of text" do, set with the new \c encoding_errors
       @ref process_options "process option", and return the output after it; the two streams no longer share a buffer for
       incomplete characters; the value \c "replace" returns only valid text, for logs and messages
+    - @ref Qore::Process::Process::wait() "Process::wait()", with or without a timeout, ends at once when the waiting
+      thread is cancelled, its program is interrupted or a time limit of its sandbox is reached, also for a child that
+      is not detached
     - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
       process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
       (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).
