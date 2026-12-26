@@ -16,6 +16,8 @@
       destroyed, unless @ref Qore::Process::Process::terminate() "Process::terminate()" is called;
       @ref Qore::Process::Process::run() "Process::run()" and
       @ref Qore::Process::Process::pipeline() "Process::pipeline()" end their processes then
+    - @ref Qore::Process::Process::run() "Process::run()" with a timeout also ends the processes that a shell started for
+      the command
     - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
       process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
       (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).

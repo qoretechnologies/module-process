@@ -2243,10 +2243,13 @@ if (!result.ok) {
     @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
     @note
-    - If the process times out, it will be terminated and the \c ok field will be @ref Qore::False "False"
+    - If the process times out, it is killed with the other processes of its process group, such as those that a shell
+      started, and the \c ok field is @ref Qore::False "False"
     - If the call ends with an exception, such as those of an interrupted wait, the process and the other processes of
       its process group are killed, unlike with @ref Qore::Process::Process::wait() "wait()", which leaves the process
       running
+    - The call returns only when a read of an input stream given in the \c stdin option has returned, also if the
+      process times out or the call ends with an exception
 */
 static hash<ProcessResult> Process::run(string command, *softlist<softstring> arguments, *hash<auto> options,
         timeout timeout = 0) [flags=NAMED_ARGS] {

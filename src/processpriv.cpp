@@ -7071,19 +7071,23 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
 }
 #endif
 
-void ProcessPriv::endRun(ExceptionSink* xsink) {
-    // the errors here do not replace the one that ended the call: they follow it
-    ExceptionSink end_xsink;
+void ProcessPriv::endRunProcesses(ExceptionSink* xsink) {
     try {
         AutoLocker lock(mtx_process_status);
         // the processes that a shell started for the command (such as those of a pipeline) are in the process group of
         // the child
         killGroupLocked(m_process->id());
     } catch (const std::exception& ex) {
-        end_xsink.raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
+        xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
     }
     // finds a child that has already ended, or ends one that is not the leader of a process group
-    terminate(&end_xsink);
+    terminate(xsink);
+}
+
+void ProcessPriv::endRun(ExceptionSink* xsink) {
+    // the errors here do not replace the one that ended the call: they follow it
+    ExceptionSink end_xsink;
+    endRunProcesses(&end_xsink);
     // the I/O thread ends with the child; rethrows any background exceptions
     finalizeStreams(&end_xsink);
     xsink->assimilate(end_xsink);
@@ -7151,9 +7155,10 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
     rv->setKeyValue("exit_code", proc->exitCode(xsink), xsink);
     rv->setKeyValue("ok", finished, xsink);
 
-    // If process didn't finish (timeout), terminate it
+    // If process didn't finish (timeout), terminate it and the other processes of its process group, which can hold its
+    // output open
     if (!finished) {
-        proc->terminate(xsink);
+        proc->endRunProcesses(xsink);
         if (*xsink) {
             return nullptr;
         }

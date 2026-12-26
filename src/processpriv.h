@@ -1288,6 +1288,9 @@ private:
     */
     DLLLOCAL void killGroupLocked(int pid);
 
+    //! Kills the child of run() and the other processes of its process group; does not wait for their end
+    DLLLOCAL void endRunProcesses(ExceptionSink* xsink);
+
     //! Ends the child of run() with the processes of its process group and stops the background I/O after an error
     /** @param xsink has the exception that ended run(); those of the background I/O are added to it
     */

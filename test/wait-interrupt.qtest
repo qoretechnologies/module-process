@@ -78,6 +78,7 @@ string sub do_run(string code, *timeout ms) {
         addTestCase("time limit of a sandbox", \timeLimitTest());
         addTestCase("run() and pipeline() end their processes", \runTest());
         addTestCase("run() with an input stream that fails", \runStreamTest());
+        addTestCase("run() ends all processes after its timeout", \runTimeoutTest());
         addTestCase("two waiting threads", \twoTest());
         addTestCase("waits that are not interrupted", \normalTest());
         set_return_value(main());
@@ -308,6 +309,31 @@ string sub do_run(string code, *timeout ms) {
                 assertEq(0, c.waitForZero(Bound), label + "the stream has been read");
                 cancel_thread(tid);
             }), label);
+        }
+    }
+
+    #! the processes that a shell started end with it when the time of run() is over
+    runTimeoutTest() {
+        string path = dir.path + DirSep + "child-timeout";
+        assertEq(0, mkfifo(path));
+        string child = childCode(path);
+        foreach string code in (child, "(" + child + ") | cat", "(" + child + ") & wait") {
+            # a child that has not started in the time gets more
+            for (timeout ms = 500; True; ms *= 2) {
+                File f();
+                f.open2(path, O_RDONLY | O_NONBLOCK);
+                hash<ProcessResult> h = Process::run("sh", ("-c", code), NOTHING, ms);
+                assertFalse(h.ok, code);
+                assertTrue(f.isDataAvailable(Bound), code);
+                *string str = f.read(2);
+                if (!str) {
+                    continue;
+                }
+                assertEq("x\n", str, code);
+                assertTrue(f.isDataAvailable(Bound), code + ": the processes have ended");
+                assertNothing(f.read(1), code + ": the processes have ended");
+                break;
+            }
         }
     }
 
