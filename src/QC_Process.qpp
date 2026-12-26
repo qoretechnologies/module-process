@@ -2201,8 +2201,15 @@ if (!result.ok) {
 
     @throw PROCESS-CONSTRUCTOR-ERROR in case of error starting the process
     @throw PROCESS-SEARCH-PATH-ERROR in case the command is not found in PATH
+    @throw THREAD-CANCELLED the calling thread has been cancelled
+    @throw PROGRAM-INTERRUPTED the program has been interrupted
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
-    @note If the process times out, it will be terminated and the \c ok field will be @ref Qore::False "False"
+    @note
+    - If the process times out, it will be terminated and the \c ok field will be @ref Qore::False "False"
+    - If the call ends with an exception, such as those of an interrupted wait, the process and the other processes of
+      its process group are killed, unlike with @ref Qore::Process::Process::wait() "wait()", which leaves the process
+      running
 */
 static hash<ProcessResult> Process::run(string command, *softlist<softstring> arguments, *hash<auto> options,
         timeout timeout = 0) [flags=NAMED_ARGS] {
@@ -2404,8 +2411,12 @@ printf("Output: %s\n", result.stdout);
 
     @throw PROCESS-PIPELINE-ERROR if the pipeline is empty or invalid
     @throw PROCESS-CONSTRUCTOR-ERROR if any process fails to start
+    @throw THREAD-CANCELLED the calling thread has been cancelled
+    @throw PROGRAM-INTERRUPTED the program has been interrupted
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
     @note
+    - If the call ends with an exception, such as those of an interrupted wait, the processes of the pipeline are killed
     - All processes in the pipeline are started concurrently
     - stderr from all processes is collected and combined in the result
     - The exit code in the result is from the last process in the pipeline

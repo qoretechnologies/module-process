@@ -1280,6 +1280,19 @@ private:
     */
     DLLLOCAL int signalVerifiedLocked(int pid, int sig, int& err);
 
+    //! Kills the process group of a child started by this object if the child is its leader
+    /** While the child has not been reaped, its PID, which is the ID of the group, is not reused; must be called with
+        mtx_process_status held
+
+        @param pid the PID of the child
+    */
+    DLLLOCAL void killGroupLocked(int pid);
+
+    //! Ends the child of run() with the processes of its process group and stops the background I/O after an error
+    /** @param xsink has the exception that ended run(); those of the background I/O are added to it
+    */
+    DLLLOCAL void endRun(ExceptionSink* xsink);
+
     //! Waits until the end of the process killed by terminate() has been collected, as terminate() did before it
     //! stopped waiting; used by terminateTree()
     DLLLOCAL bool waitKilledEnd(ExceptionSink* xsink);

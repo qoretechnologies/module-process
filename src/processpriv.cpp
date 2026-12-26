@@ -5944,6 +5944,13 @@ private:
 };
 #endif
 
+void ProcessPriv::killGroupLocked(int pid) {
+    assert(!from_pid);
+    if (!reaped && checkChildPidLocked(pid) > 0 && getpgid(pid) == pid && pid != getpgrp()) {
+        ::kill(-pid, SIGKILL);
+    }
+}
+
 bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     if (!processCheck(xsink)) {
         return false;
@@ -6043,9 +6050,7 @@ bool ProcessPriv::terminateTree(ExceptionSink* xsink) {
     if (!from_pid) {
         try {
             AutoLocker lock(mtx_process_status);
-            if (!reaped && checkChildPidLocked(pid) > 0 && getpgid(pid) == pid && pid != getpgrp()) {
-                ::kill(-pid, SIGKILL);
-            }
+            killGroupLocked(pid);
         } catch (const std::exception& ex) {
             xsink->raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
             return false;
@@ -7065,6 +7070,24 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
 }
 #endif
 
+void ProcessPriv::endRun(ExceptionSink* xsink) {
+    // the errors here do not replace the one that ended the call: they follow it
+    ExceptionSink end_xsink;
+    try {
+        AutoLocker lock(mtx_process_status);
+        // the processes that a shell started for the command (such as those of a pipeline) are in the process group of
+        // the child
+        killGroupLocked(m_process->id());
+    } catch (const std::exception& ex) {
+        end_xsink.raiseException("PROCESS-TERMINATE-ERROR", "Cannot terminate process: %s", ex.what());
+    }
+    // finds a child that has already ended, or ends one that is not the leader of a process group
+    terminate(&end_xsink);
+    // the I/O thread ends with the child; rethrows any background exceptions
+    finalizeStreams(&end_xsink);
+    xsink->assimilate(end_xsink);
+}
+
 QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* arguments,
         const QoreHashNode* opts, int64 timeout_ms, ExceptionSink* xsink) {
     // Create process
@@ -7072,6 +7095,13 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
     if (*xsink) {
         return nullptr;
     }
+
+    // no other code has the object: a call that ends with an exception, such as an interrupted wait, ends the child
+    ON_BLOCK_EXIT([&proc, xsink] () {
+        if (*xsink) {
+            proc->endRun(xsink);
+        }
+    });
 
     // Wait for completion
     bool finished;

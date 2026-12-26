@@ -13,6 +13,26 @@
 
 %exec-class WaitInterruptTest
 
+#! raises an exception for the first read
+class FailingInputStream inherits InputStream {
+    private {
+        Counter c;
+    }
+
+    constructor(Counter c) {
+        self.c = c;
+    }
+
+    *binary read(int limit) {
+        c.dec();
+        throw "STREAM-ERROR", "made up";
+    }
+
+    int peek() {
+        return -1;
+    }
+}
+
 class WaitInterruptTest inherits QUnit::Test {
     public {
         #! the time after which a wait that did not end is ended by ending the child
@@ -24,6 +44,15 @@ class WaitInterruptTest inherits QUnit::Test {
 string sub do_wait(Process p, *timeout ms) {
     try {
         return sprintf('%y', exists ms ? p.wait(ms) : p.wait());
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+string sub do_run(string code, *timeout ms) {
+    try {
+        return sprintf('%y', exists ms
+            ? Process::run('sh', ('-c', code), NOTHING, ms)
+            : Process::run('sh', ('-c', code)));
     } catch (hash<ExceptionInfo> ex) {
         return ex.err;
     }
@@ -47,6 +76,8 @@ string sub do_wait(Process p, *timeout ms) {
         addTestCase("cancellation of the waiting thread", \cancelTest());
         addTestCase("interrupt of the program", \interruptTest());
         addTestCase("time limit of a sandbox", \timeLimitTest());
+        addTestCase("run() and pipeline() end their processes", \runTest());
+        addTestCase("run() with an input stream that fails", \runStreamTest());
         addTestCase("two waiting threads", \twoTest());
         addTestCase("waits that are not interrupted", \normalTest());
         set_return_value(main());
@@ -171,6 +202,112 @@ string sub do_wait(Process p, *timeout ms) {
             }, nothing sub (int tid) {});
             assertEq("SANDBOX-TIMEOUT", rv, label);
             endChild(label, p);
+        }
+    }
+
+    #! the code of a shell that writes a byte to a FIFO, which stays open for writing until the shell has ended
+    private string childCode(string path) {
+        return sprintf("exec 3>'%s'; echo x >&3; exec sleep 1000", path);
+    }
+
+    #! runs @p call in a thread, stops it when the child has started, and checks that no process of the call is left
+    /** @param label the description
+        @param path the FIFO of the child
+        @param call returns the result of the call or the error code
+        @param stop ends the call; called with the TID of the thread
+    */
+    private string stopRun(string label, string path, code<string()> call, code<nothing(int)> stop) {
+        # opened for reading and writing, so that opening it does not block
+        File enter();
+        enter.open2(fifo, O_RDWR);
+        setenv("QORE_PROCESS_TEST_WAIT_ENTER_FIFO", fifo);
+        on_exit {
+            unsetenv("QORE_PROCESS_TEST_WAIT_ENTER_FIFO");
+        }
+        Queue q();
+        int tid = background sub () {
+            q.push(call());
+        }();
+        # returns when the child has opened the FIFO; the only writer is the child
+        File f();
+        f.open2(path, O_RDONLY);
+        assertEq("x\n", f.read(2), label + "the child runs");
+        assertTrue(enter.isDataAvailable(Bound), label + "the wait has begun");
+        enter.readBinary(1);
+        stop(tid);
+        string rv = q.get(Bound);
+        # the end of the file is there when each process that had the FIFO has ended
+        assertTrue(f.isDataAvailable(Bound), label + "the processes have ended");
+        assertNothing(f.read(1), label + "the processes have ended");
+        return rv;
+    }
+
+    runTest() {
+        string path = dir.path + DirSep + "child";
+        assertEq(0, mkfifo(path));
+        string child = childCode(path);
+        code get = code<string()> sub (code c) {
+            return string sub () {
+                try {
+                    return sprintf("%y", c());
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err + (exists ex.next ? ", " + ex.next.err : "");
+                }
+            };
+        };
+        hash<string, code> calls = {
+            "run()": auto sub () { return Process::run("sh", ("-c", child)); },
+            "run() with a timeout": auto sub () { return Process::run("sh", ("-c", child), NOTHING, 1h); },
+            "run() of a shell with another process": auto sub () {
+                return Process::run("sh", ("-c", "(" + child + ") | cat"));
+            },
+            "pipeline() with one command": auto sub () { return Process::pipeline((("sh", "-c", child),)); },
+            "pipeline()": auto sub () { return Process::pipeline((("sh", "-c", child), ("cat",))); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            assertEq("THREAD-CANCELLED", stopRun(i.key + ": ", path, get(i.value), nothing sub (int tid) {
+                cancel_thread(tid);
+            }), i.key);
+        }
+        foreach *timeout ms in (NOTHING, 1h) {
+            string label = sprintf("interrupt, timeout: %y: ", ms);
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(True);
+            Program prog = getProgram(sm);
+            assertEq("PROGRAM-INTERRUPTED", stopRun(label, path, string sub () {
+                return prog.callFunction("do_run", child, ms);
+            }, nothing sub (int tid) {
+                sm.requestInterrupt();
+            }), label);
+        }
+        # calls that are not interrupted
+        hash<ProcessResult> h = Process::run("sh", ("-c", "echo a; echo b >&2; exit 3"));
+        assertEq(("a\n", "b\n", 3, True), (h.stdout, h.stderr, h.exit_code, h.ok));
+        h = Process::pipeline((("echo", "a"), ("cat",)));
+        assertEq(("a\n", 0, True), (h.stdout, h.exit_code, h.ok));
+    }
+
+    #! the exception of the stream follows that of the interrupted wait
+    runStreamTest() {
+        string path = dir.path + DirSep + "child-stream";
+        assertEq(0, mkfifo(path));
+        string child = childCode(path);
+        foreach *timeout ms in (NOTHING, 1h) {
+            string label = sprintf("timeout: %y: ", ms);
+            Counter c(1);
+            assertEq("THREAD-CANCELLED, STREAM-ERROR", stopRun(label, path, string sub () {
+                try {
+                    hash<auto> opts = {"stdin": new FailingInputStream(c)};
+                    return sprintf("%y", exists ms
+                        ? Process::run("sh", ("-c", child), opts, ms)
+                        : Process::run("sh", ("-c", child), opts));
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err + (exists ex.next ? ", " + ex.next.err : "");
+                }
+            }, nothing sub (int tid) {
+                assertEq(0, c.waitForZero(Bound), label + "the stream has been read");
+                cancel_thread(tid);
+            }), label);
         }
     }
 
