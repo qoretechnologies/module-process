@@ -26,6 +26,8 @@
       A leading <tt>NAME=value</tt> token is now the command name, not an environment assignment, so
       <tt>("FOO=bar", "cmd")</tt> fails; use <tt>("env", "FOO=bar", "cmd")</tt> to set an environment variable for a
       command
+    - A PID, a signal number, a port or a \c nice value that does not fit in 32 bits is refused with the exception that
+      the method raises for an invalid one
 
     @section process_v2_2 process v2.2
     - Added libqore streaming API support for child process standard I/O

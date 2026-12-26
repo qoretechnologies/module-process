@@ -121,6 +121,16 @@ DLLLOCAL extern const TypedHashDecl* hashdeclResourceUsageInfo;
 DLLLOCAL extern const TypedHashDecl* hashdeclSystemMemoryInfo;
 DLLLOCAL extern QoreEnumDecl* enumProcessSignalResult;
 
+// checks that a PID or a signal number given by a program fits in 32 bits: cut to an int, it would designate another
+// process or signal; returns -1 and raises an exception if not
+static int check_int_range(const char* err, const char* what, int64 value, ExceptionSink* xsink) {
+    if (value == static_cast<int>(value)) {
+        return 0;
+    }
+    xsink->raiseException(err, "%s " QLLD " does not fit in 32 bits", what, value);
+    return -1;
+}
+
 // returns the member of ProcessSignalResult for a ProcessSignalResultCode other than PSR_ERROR
 static QoreValue process_signal_result(int rc) {
     static const char* names[] = {"Sent", "Ended", "Unverifiable"};
@@ -952,6 +962,9 @@ qclass Process [dom=EXTERNAL_PROCESS; arg=ProcessPriv* priv; ns=Qore::Process];
       "hasVerifiedSignals()" returns @ref Qore::False "False"
  */
 Process::constructor(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-CONSTRUCTOR-ERROR", "PID", pid, xsink)) {
+        return;
+    }
     try {
         self->setPrivate(CID_PROCESS, new ProcessPriv(pid, xsink));
     } catch (const std::exception& ex) {
@@ -1491,6 +1504,9 @@ if (!p.wait(5s)) {
     - @ref Qore::Process::Process::hasVerifiedSignals() "hasVerifiedSignals()"
  */
 bool Process::sendSignal(int signal) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-SIGNAL-ERROR", "signal", signal, xsink)) {
+        return QoreValue();
+    }
     return priv->sendSignal(signal, xsink);
 }
 
@@ -1573,6 +1589,9 @@ if (p.sendVerifiedSignal(SIGTERM) == ProcessSignalResult::Sent && !p.wait(5s)) {
     @since process 2.2
  */
 enum<ProcessSignalResult> Process::sendVerifiedSignal(int sig) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-SIGNAL-ERROR", "signal", sig, xsink)) {
+        return QoreValue();
+    }
     int rc = priv->sendVerifiedSignal(sig, xsink);
     return rc == PSR_ERROR ? QoreValue() : process_signal_result(rc);
 }
@@ -2044,6 +2063,9 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo() {
     @see HAVE_PROCESS_GETMEMORYINFO
 */
 static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETMEMORYINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getMemorySummaryInfo(pid, xsink);
 }
 
@@ -2055,6 +2077,7 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     user, which the calling process may not signal, is running too; a process that has ended but was not reaped (a
     zombie) is not
 
+    @throw PROCESS-CHECKPID-ERROR invalid PID, or \a pid does not fit in 32 bits
     @throw PROCESS-CHECKPID-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
 
@@ -2066,6 +2089,9 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     - @ref Process::running()
 */
 static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-CHECKPID-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::checkPid(pid, xsink);
 }
 
@@ -2073,7 +2099,8 @@ static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
 /**
     @param pid PID of the process to terminate
 
-    @throw PROCESS-TERMINATE-ERROR insufficient permissions to terminate process
+    @throw PROCESS-TERMINATE-ERROR insufficient permissions to terminate process, or \a pid is not positive or does not
+    fit in 32 bits
     @throw PROCESS-INVALID-PID invalid PID
     @throw PROCESS-TERMINATE-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
@@ -2092,6 +2119,9 @@ static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
     - @ref Process::terminate()
 */
 static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-TERMINATE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     ProcessPriv::terminate(pid, xsink);
 }
 
@@ -2100,6 +2130,7 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
     @param pid PID of the process to wait for; a process of another user, which the calling process may not signal,
     is waited for too
 
+    @throw PROCESS-WAITFORTERMINATION-ERROR invalid PID, or \a pid does not fit in 32 bits
     @throw PROCESS-WAITFORTERMINATION-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
 
@@ -2108,6 +2139,9 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
     - @ref Process::terminate()
 */
 static nothing Process::waitForTermination(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-WAITFORTERMINATION-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     ProcessPriv::waitForTermination(pid, xsink);
 }
 
@@ -2153,6 +2187,9 @@ static list<float> Process::getLoadAvg() [flags=RET_VALUE_ONLY] {
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
 */
 static int Process::getDescriptorCount(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETDESCRIPTORCOUNT-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getDescriptorCount(xsink, pid);
 }
 
@@ -2299,6 +2336,9 @@ printf("CPU time: user=%.2f sys=%.2f\n", usage.user_time, usage.system_time);
     @note On Linux, this reads from /proc/PID/stat.  Not all fields are available.
 */
 static hash<ResourceUsageInfo> Process::getResourceUsage(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETRESOURCEUSAGE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getResourceUsage(pid, xsink);
 }
 
@@ -2340,6 +2380,9 @@ printf("My child processes: %y\n", children);
     @throw FILESYSTEM-ACCESS-DENIED \c /proc cannot be read in the current sandbox
 */
 static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETCHILDPIDS-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getChildPids(pid, xsink);
 }
 
@@ -2547,6 +2590,9 @@ bool same = Process::checkPid(pid) && Process::getStartTime(pid) == start;
     @since process 2.2
 */
 static int Process::getStartTime(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETSTARTTIME-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getStartTime(pid, xsink);
 }
 
@@ -2578,6 +2624,9 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
     @since process 2.2
 */
 static hash<ProcessInfo> Process::getInfo(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getInfo(pid, xsink);
 }
 
@@ -2621,6 +2670,9 @@ int parent = Process::getParentPid(pid);
     @since process 2.2
 */
 static int Process::getParentPid(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getParentPid(pid, xsink);
 }
 
@@ -2646,6 +2698,9 @@ bool codex = Process::getName(pid) == "codex";
     @since process 2.2
 */
 static string Process::getName(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getName(pid, xsink);
 }
 
@@ -2676,6 +2731,9 @@ printf("Current process: %s\n", cmdline);
     @since process 2.1
 */
 static string Process::getCommandLine(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETCOMMANDLINE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getCommandLine(pid, xsink);
 }
 
@@ -2722,6 +2780,9 @@ string exe = Process::getExecutablePath(pid);
     @since process 2.1
 */
 static string Process::getExecutablePath(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETEXECUTABLEPATH-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getExecutablePath(pid, xsink);
 }
 
@@ -2817,6 +2878,9 @@ if (pids) {
     @since process 2.1
 */
 static list<int> Process::getPidsForPort(int port) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETPIDSFORPORT-ERROR", "port", port, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getPidsForPort(port, xsink);
 }
 

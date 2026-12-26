@@ -160,6 +160,7 @@ public class Main inherits QUnit::Test {
         addTestCase("Output redirect normal read test", \outputRedirectReadTest());
         addTestCase("closeStdin test", \closeStdinTest());
         addTestCase("sendSignal test", \sendSignalTest());
+        addTestCase("numbers that do not fit in 32 bits", \numberRangeTest());
         addTestCase("Edge case tests", \edgeCaseTests());
         addTestCase("Negative tests", \negativeTests());
         addTestCase("Large I/O test", \largeIOTest());
@@ -872,6 +873,54 @@ public class Main inherits QUnit::Test {
         assertFalse(Process::checkPid(pid), sprintf("Process with pid %d should not be running", pid));
         assertThrows("PROCESS-CONSTRUCTOR-ERROR", sub () {
             Process p(pid);
+        });
+    }
+
+    # numbers that do not fit in 32 bits are refused; each PID here is that of the child if it is cut to 32 bits, and
+    # each signal is 0, which sends nothing
+    numberRangeTest() {
+        Process p(getTestValue("testSleep"), 60, ("path": (m_prefix,)));
+        on_exit p.terminate();
+        int pid = p.id();
+        foreach int offset in (4294967296, -4294967296) {
+            int id = pid + offset;
+            assertThrows("PROCESS-CONSTRUCTOR-ERROR", "32 bits", sub () { Process other(id); });
+            assertThrows("PROCESS-CHECKPID-ERROR", "32 bits", \Process::checkPid(), id);
+            assertThrows("PROCESS-TERMINATE-ERROR", "32 bits", sub () { Process::terminate(id); });
+            assertThrows("PROCESS-GETMEMORYINFO-ERROR", "32 bits", \Process::getMemorySummaryInfo(), id);
+            assertThrows("PROCESS-GETDESCRIPTORCOUNT-ERROR", "32 bits", \Process::getDescriptorCount(), id);
+            assertThrows("PROCESS-GETRESOURCEUSAGE-ERROR", "32 bits", \Process::getResourceUsage(), id);
+            assertThrows("PROCESS-GETCHILDPIDS-ERROR", "32 bits", \Process::getChildPids(), id);
+            assertThrows("PROCESS-GETSTARTTIME-ERROR", "32 bits", \Process::getStartTime(), id);
+            assertThrows("PROCESS-GETINFO-ERROR", "32 bits", \Process::getInfo(), id);
+            assertThrows("PROCESS-GETINFO-ERROR", "32 bits", \Process::getParentPid(), id);
+            assertThrows("PROCESS-GETINFO-ERROR", "32 bits", \Process::getName(), id);
+            assertThrows("PROCESS-GETCOMMANDLINE-ERROR", "32 bits", \Process::getCommandLine(), id);
+            assertThrows("PROCESS-GETEXECUTABLEPATH-ERROR", "32 bits", \Process::getExecutablePath(), id);
+            assertThrows("PROCESS-SIGNAL-ERROR", "32 bits", \p.sendSignal(), offset);
+            assertThrows("PROCESS-SIGNAL-ERROR", "32 bits", \p.sendVerifiedSignal(), offset);
+            assertThrows("PROCESS-GETPIDSFORPORT-ERROR", "32 bits", \Process::getPidsForPort(), 80 + offset);
+            assertThrows("PROCESS-OPTION-ERROR", "between -20 and 19", sub () {
+                Process other(getTestValue("testSleep"), 0, {"path": (m_prefix,), "nice": offset});
+            });
+        }
+        # the first numbers that do not fit, and the last ones that do, which no process has: other errors
+        foreach int id in (2147483648, -2147483649) {
+            assertThrows("PROCESS-GETINFO-ERROR", "32 bits", \Process::getInfo(), id);
+        }
+        foreach int id in (2147483647, -2147483648) {
+            try {
+                fail(sprintf("PID %d has information: %y", id, Process::getInfo(id)));
+            } catch (hash<ExceptionInfo> ex) {
+                assertFalse(ex.desc =~ /32 bits/, sprintf("%d fits: %s: %s", id, ex.err, ex.desc));
+            }
+        }
+        # waits for a process that has not ended, if the number is cut: checked last, with a child that has ended
+        assertTrue(p.running());
+        p.terminate();
+        assertTrue(p.wait(30s));
+        assertThrows("PROCESS-WAITFORTERMINATION-ERROR", "32 bits", sub () {
+            Process::waitForTermination(pid + 4294967296);
         });
     }
 

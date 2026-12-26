@@ -822,14 +822,15 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
                 "type '%s' instead", n.getTypeName());
             return;
         }
-        niceValue = (int)n.getAsBigInt();
-        setNice = true;
         // Validate nice range
-        if (niceValue < -20 || niceValue > 19) {
+        const int64 value = n.getAsBigInt();
+        if (value < -20 || value > 19) {
             xsink->raiseException("PROCESS-OPTION-ERROR", "Process option 'nice' must be between -20 and 19; "
-                "got %d", niceValue);
+                "got " QLLD, value);
             return;
         }
+        niceValue = static_cast<int>(value);
+        setNice = true;
     }
 
     // Handle resource limits option
