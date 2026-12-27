@@ -1,0 +1,293 @@
+#!/usr/bin/env qore
+# Copyright 2026 Qore Technologies, s.r.o.; SPDX-License-Identifier: MIT
+# Process::getSystemMemoryInfo() with the memory limit of a control group: the inactive file cache does not count as
+# used (qoretechnologies/module-process#93).  Most cases give the files of the control groups in a temporary directory,
+# with system-memory-fixture.c preloaded (they need cc, and skip without it); CI runs these.  The last case uses a real
+# control group, made with systemd-run, and skips where that is not possible, as in CI.
+
+%modern
+
+%requires process
+%requires QUnit
+%requires FsUtil
+
+%exec-class SystemMemoryTest
+
+class SystemMemoryTest inherits QUnit::Test {
+    public {
+        #! a bound for processes that end by themselves
+        const Bound = 120s;
+        const MiB = 1024 * 1024;
+        const Limit = 1000 * MiB;
+        #! the memory available on the system in the fixture
+        const System = 8000 * MiB;
+        const V2 = "/sys/fs/cgroup";
+        const V1 = "/sys/fs/cgroup/memory";
+    }
+
+    private {
+        TmpDir tmp("system-memory-");
+        #! the root of the files of the current case
+        string root;
+        int cases = 0;
+        *string fixture;
+    }
+
+    constructor() : QUnit::Test("SystemMemory", "1.0") {
+        addTestCase("cgroup v2: the file cache", \v2CacheTest());
+        addTestCase("cgroup v2: memory in use", \v2UsedTest());
+        addTestCase("cgroup v2: shared memory", \v2SharedTest());
+        addTestCase("cgroup v2: file cache and memory in use", \v2BothTest());
+        addTestCase("cgroup v2: no usable memory.stat", \v2NoStatTest());
+        addTestCase("cgroup v2: values that do not fit together", \v2RaceTest());
+        addTestCase("cgroup v2: the groups above", \v2ParentTest());
+        addTestCase("cgroup v1", \v1Test());
+        addTestCase("no limit", \noLimitTest());
+        addTestCase("a sandbox that denies a file", \sandboxTest());
+        addTestCase("a real control group", \realTest());
+        set_return_value(main());
+    }
+
+    setUp() {
+        root = sprintf("%s/%d", tmp.path, ++cases);
+    }
+
+    #! builds the fixture, and gives the files that do not change
+    private start(string cgroup) {
+        if (PlatformOS != "Linux") {
+            testSkip("control groups are a function of Linux");
+        }
+        if (!fixture) {
+            try {
+                Process::searchPath("cc");
+            } catch (hash<ExceptionInfo> ex) {
+                testSkip("cc is needed to build the fixture");
+            }
+            string library = tmp.path + "/fixture.so";
+            hash<ProcessResult> res = Process::run("cc", ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
+                "-fPIC", get_script_dir() + "system-memory-fixture.c", "-ldl", "-o", library));
+            assertEq(0, res.exit_code, res.stderr);
+            fixture = library;
+        }
+        write("/proc/meminfo", sprintf("MemTotal: %d kB\nMemFree: 1 kB\nMemAvailable: %d kB\n", 2 * System / 1024,
+            System / 1024));
+        write("/proc/self/cgroup", cgroup);
+    }
+
+    private write(string path, string text) {
+        string file = root + path;
+        mkdir_ex(dirname(file), 0700, True);
+        File f();
+        f.open2(file, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        f.write(text);
+    }
+
+    #! the files of a group of cgroup v2; @param usage in bytes
+    private group2(string path, auto limit, int usage, *hash<auto> stat) {
+        write(V2 + path + "/memory.max", limit + "\n");
+        write(V2 + path + "/memory.current", usage + "\n");
+        if (stat) {
+            write(V2 + path + "/memory.stat", foldl $1 + $2, (map sprintf("%s %d\n", $1.key, $1.value),
+                stat.pairIterator()));
+        }
+    }
+
+    #! runs the script with the module of this process and returns its lines
+    /** @param command the start of the command line, such as systemd-run with its options
+    */
+    private static list<string> runScript(softlist<auto> command, softlist<auto> args, *hash<auto> env) {
+        command += (Process::getExecutablePath(), "-b", "--enable-debug", "-l", get_module_hash().process.filename,
+            get_script_dir() + "test_system_memory.q") + args;
+        hash<ProcessResult> res = Process::run(shift command, command, env ? {"env": ENV + env} : NOTHING, Bound);
+        if (res.exit_code) {
+            throw "SCRIPT-ERROR", sprintf("exit code %d: %s%s", res.exit_code, res.stdout, res.stderr);
+        }
+        return res.stdout.split("\n");
+    }
+
+    private list<string> runFixture(softlist<auto> args = ()) {
+        return SystemMemoryTest::runScript((), args, {
+            "LD_PRELOAD": fixture,
+            "SYSTEM_MEMORY_FIXTURE_ROOT": root,
+        });
+    }
+
+    #! @param available the expected value in MiB
+    private check(int available, *string msg, int limit = Limit) {
+        assertEq((sprintf("%d %d", available * MiB, limit),), runFixture(), msg);
+    }
+
+    v2CacheTest() {
+        start("0::/\n");
+        # as in the issue: no process uses memory, and the cache of a file fills the group
+        group2("", Limit, 990 * MiB, {"anon": 0, "file": 985 * MiB, "inactive_file": 980 * MiB,
+            "active_file": 5 * MiB});
+        check(990);
+    }
+
+    v2UsedTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB, {"anon": 980 * MiB, "file": 0, "inactive_file": 0, "active_file": 0});
+        check(10);
+    }
+
+    #! shared memory and the files of a tmpfs file system are in "file", but the kernel cannot free them
+    v2SharedTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB, {"anon": 0, "file": 980 * MiB, "shmem": 980 * MiB, "inactive_anon": 980 * MiB,
+            "active_anon": 0, "inactive_file": 0, "active_file": 0});
+        check(10);
+        write(V1 + "/memory.limit_in_bytes", Limit + "\n");
+        write(V1 + "/memory.usage_in_bytes", 990 * MiB + "\n");
+        write(V1 + "/memory.stat", sprintf("cache %d\nshmem %d\ntotal_cache %d\ntotal_shmem %d\n"
+            "total_inactive_anon %d\ntotal_inactive_file 0\n", 980 * MiB, 980 * MiB, 980 * MiB, 980 * MiB, 980 * MiB));
+        write("/proc/self/cgroup", "4:memory:/\n");
+        check(10, "cgroup v1");
+    }
+
+    #! only the inactive file cache does not count as used
+    v2BothTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB, {
+            "anon": 400 * MiB,
+            "file": 550 * MiB,
+            "shmem": 50 * MiB,
+            "inactive_anon": 450 * MiB,
+            "active_anon": 1,
+            "inactive_file": 300 * MiB,
+            "active_file": 200 * MiB,
+            "slab_reclaimable": 30 * MiB,
+        });
+        check(310);
+    }
+
+    v2NoStatTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB);
+        check(10, "no file");
+        write(V2 + "/memory.stat", "");
+        check(10, "an empty file");
+        write(V2 + "/memory.stat", "anon 1\nfile 2\n");
+        check(10, "no value");
+        write(V2 + "/memory.stat", "anon 1\nmalformed\ninactive_file x\n");
+        check(10, "a malformed file");
+        # a value of cgroup v1 is not taken
+        write(V2 + "/memory.stat", sprintf("total_inactive_file %d\n", 900 * MiB));
+        check(10, "another name");
+    }
+
+    v2RaceTest() {
+        start("0::/\n");
+        group2("", Limit, 100 * MiB, {"inactive_file": 200 * MiB});
+        check(1000, "never more than the limit");
+        group2("", Limit, 1100 * MiB, {"inactive_file": 50 * MiB});
+        check(0, "never below 0");
+        group2("", Limit, 1100 * MiB, {"inactive_file": 200 * MiB});
+        check(100, "a usage over the limit");
+    }
+
+    #! the group with the least memory left counts, each with its own file cache
+    v2ParentTest() {
+        start("0::/a/b\n");
+        group2("/a/b", "max", 990 * MiB, {"inactive_file": 900 * MiB});
+        group2("/a", 2 * Limit, 1900 * MiB, {"inactive_file": 100 * MiB});
+        check(200, "the limit of the parent", 2 * Limit);
+        group2("/a/b", Limit, 990 * MiB, {"inactive_file": 100 * MiB});
+        check(110, "the limit of the group");
+        group2("/a/b", Limit, 990 * MiB, {"inactive_file": 900 * MiB});
+        check(200, "less is left in the parent");
+        # in each group, the value is between 0 and the limit
+        group2("/a", Limit / 2, 100 * MiB, {"inactive_file": 200 * MiB});
+        check(500, "a parent smaller than the group", Limit / 2);
+        group2("/a", Limit / 2, 600 * MiB, {"inactive_file": 50 * MiB});
+        check(0, "a parent over its limit", Limit / 2);
+    }
+
+    v1Test() {
+        start("5:cpu,cpuacct:/c\n4:memory:/c\n");
+        write(V1 + "/memory.limit_in_bytes", "9223372036854771712\n");
+        write(V1 + "/memory.usage_in_bytes", 5000 * MiB + "\n");
+        write(V1 + "/c/memory.limit_in_bytes", Limit + "\n");
+        write(V1 + "/c/memory.usage_in_bytes", 990 * MiB + "\n");
+        check(10, "no memory.stat");
+        # the usage includes the groups below, as the values with "total_" do
+        write(V1 + "/c/memory.stat", sprintf("inactive_file %d\ntotal_inactive_file %d\n", 100 * MiB, 600 * MiB));
+        check(610);
+        write(V1 + "/c/memory.stat", sprintf("total_rss %d\ntotal_inactive_file 0\n", 980 * MiB));
+        check(10, "memory in use");
+        write(V1 + "/memory.limit_in_bytes", Limit / 2 + "\n");
+        write(V1 + "/memory.usage_in_bytes", 400 * MiB + "\n");
+        write(V1 + "/memory.stat", sprintf("total_inactive_file %d\n", 300 * MiB));
+        write(V1 + "/c/memory.stat", sprintf("total_inactive_file %d\n", 980 * MiB));
+        check(400, "the limit of the group above", Limit / 2);
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), runFixture(("denied", V1 + "/c/memory.stat")));
+        foreach string dir in ((V1, V1 + "/c")) {
+            write(dir + "/memory.limit_in_bytes", "9223372036854771712\n");
+        }
+        check(System / MiB, "no limit", -1);
+    }
+
+    noLimitTest() {
+        start("0::/a\n");
+        group2("/a", "max", 990 * MiB, {"inactive_file": 100 * MiB});
+        check(System / MiB, "no limit", -1);
+        # a limit over what the system has left
+        group2("/a", 9000 * MiB, 990 * MiB, {"inactive_file": 900 * MiB});
+        check(System / MiB, "the system has less left", 9000 * MiB);
+    }
+
+    sandboxTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB, {"inactive_file": 900 * MiB});
+        assertEq((sprintf("%d %d", 910 * MiB, Limit),), runFixture(("denied", "/nothing")), "the files are allowed");
+        foreach string file in (("max", "current", "stat")) {
+            assertEq(("FILESYSTEM-ACCESS-DENIED",), runFixture(("denied", V2 + "/memory." + file)), file);
+        }
+    }
+
+    #! the file cache and memory really in use in a group with a limit
+    realTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("control groups are a function of Linux");
+        }
+        if (!is_file(V2 + "/cgroup.controllers")) {
+            testSkip("cgroup v2 is needed");
+        }
+        if (Process::getSystemMemoryInfo().available < 2 * Limit) {
+            testSkip("the system has too little memory available");
+        }
+        list<string> scope = ("--user", "--scope", "-q", "-p", "MemoryMax=" + Limit, "-p", "MemorySwapMax=0");
+        try {
+            # the memory controller can be missing in the groups of a user
+            hash<ProcessResult> res = Process::run("systemd-run", scope + ("sh", "-c",
+                "cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max"), NOTHING, Bound);
+            if (res.exit_code || trim(res.stdout) != string(Limit)) {
+                testSkip("systemd-run cannot make a control group with a memory limit");
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "PROCESS-SEARCH-PATH-ERROR" && ex.err != "PROCESS-CONSTRUCTOR-ERROR") {
+                rethrow;
+            }
+            testSkip("systemd-run is needed to make a control group");
+        }
+        # a file without data on the disk, whose pages are cached when it is read; those of a tmpfs file are not cache
+        string file = tmp.path + "/big";
+        {
+            File f();
+            f.open2(file, O_CREAT | O_WRONLY, 0600);
+            f.setPos(1200 * MiB - 1);
+            f.write("x");
+        }
+        if (trim(Process::run("stat", ("-f", "-c", "%T", file)).stdout) == "tmpfs") {
+            testSkip("the temporary directory is in memory");
+        }
+        list<string> lines = SystemMemoryTest::runScript(("systemd-run",) + scope, ("use", file, string(500 * MiB)));
+        assertEq(3, lines.size());
+        list<int> available = map $1.split(" ")[0].toInt(), lines;
+        map assertEq(Limit, $1.split(" ")[1].toInt(), "the limit"), lines;
+        assertGt(700 * MiB, available[0], "at the start");
+        assertGt(800 * MiB, lines[1].split(" ")[2].toInt(), "the cache of the file fills the group");
+        assertGt(700 * MiB, available[1], "the cache of the file does not count");
+        assertLt(available[1] - 450 * MiB, available[2], "memory is in use");
+    }
+}

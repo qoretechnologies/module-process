@@ -5,6 +5,11 @@
     @tableofcontents
 
     @section process_v2_3 process v2.3
+    - On Linux, \c available in the return value of
+      @ref Qore::Process::Process::getSystemMemoryInfo() "Process::getSystemMemoryInfo()" no longer counts the inactive
+      file cache of a control group with a memory limit, such as a container, as used; a sandbox that restricts file
+      access must also allow the \c memory.stat file of the group to be read
+      (<a href="https://github.com/qoretechnologies/module-process/issues/93">issue 93</a>)
     - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
       process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
       (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).

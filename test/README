@@ -141,3 +141,9 @@ The test interposer (tree-eperm-fixture.c, preloaded) makes every kill() of a de
 pidfd_send_signal() through a process descriptor of D, fail with EPERM in the test process: terminateTree() returns,
 the descendants of D are killed and D is left running.  tree-eperm.qtest runs the runner itself (it needs python3 and
 cc, and skips without them), so CI runs it.
+
+On Linux, system-memory.qtest checks the value of "available" that Process::getSystemMemoryInfo() returns with the
+memory limit of a control group (module-process#93).  It runs test_system_memory.q with system-memory-fixture.c
+preloaded, which opens /proc/meminfo, /proc/self/cgroup and the files under /sys/fs/cgroup in a temporary directory
+that the test fills (it needs cc, and skips without it), so CI runs these cases for cgroup v1 and v2.  The case with a
+real control group needs systemd-run with a user session, and is skipped where there is none, as in CI.
