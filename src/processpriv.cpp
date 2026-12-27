@@ -7236,11 +7236,34 @@ static int64 read_cgroup_bytes(const std::string& path, ExceptionSink* xsink) {
     return strtoll(line.c_str(), nullptr, 10);
 }
 
-//! Updates the limit and remaining memory with the memory controller of the given cgroup directory
-/** @return 0 for success, -1 if a sandbox denies access (an exception is raised)
+//! Reads a value in bytes from the memory.stat file of a cgroup
+/** @return the value, or -1 if there is none (ex: no file) or if a sandbox denies access (an exception is raised)
 */
-static int check_cgroup(const std::string& dir, const char* limit_file, const char* usage_file, int64& limit,
-        int64& remaining, ExceptionSink* xsink) {
+static int64 read_cgroup_stat(const std::string& path, const char* key, ExceptionSink* xsink) {
+    if (check_sandbox_read(path.c_str(), xsink)) {
+        return -1;
+    }
+    std::ifstream f(path);
+    std::string name;
+    int64 value;
+    while (f >> name >> value) {
+        if (name == key) {
+            return value;
+        }
+    }
+    return -1;
+}
+
+//! Updates the limit and remaining memory with the memory controller of the given cgroup directory
+/** The usage of a cgroup includes the file cache, which the kernel frees when the limit is reached, so the inactive
+    file cache does not count as used (qoretechnologies/module-process#93).  Shared memory and tmpfs files do: they
+    are in "file" (v1: "cache"), but can only be swapped, so these values must not be used here.  The active file cache
+    and reclaimable kernel memory deliberately count as used too: the result is a value on the safe side.
+
+    @return 0 for success, -1 if a sandbox denies access (an exception is raised)
+*/
+static int check_cgroup(const std::string& dir, const char* limit_file, const char* usage_file,
+        const char* inactive_key, int64& limit, int64& remaining, ExceptionSink* xsink) {
     int64 l = read_cgroup_bytes(dir + limit_file, xsink);
     if (*xsink) {
         return -1;
@@ -7255,6 +7278,16 @@ static int check_cgroup(const std::string& dir, const char* limit_file, const ch
     int64 usage = read_cgroup_bytes(dir + usage_file, xsink);
     if (*xsink) {
         return -1;
+    }
+    if (usage > 0) {
+        int64 inactive = read_cgroup_stat(dir + "/memory.stat", inactive_key, xsink);
+        if (*xsink) {
+            return -1;
+        }
+        if (inactive > 0) {
+            // the two values are not read at the same time
+            usage = usage > inactive ? usage - inactive : 0;
+        }
     }
     int64 r = (usage >= 0 && usage < l) ? l - usage : 0;
     if (remaining == -1 || r < remaining) {
@@ -7317,25 +7350,29 @@ QoreHashNode* ProcessPriv::getSystemMemoryInfoLinux(ExceptionSink* xsink) {
         const char* root;
         const char* limit_file;
         const char* usage_file;
+        // the inactive file cache of the cgroup and its descendants in memory.stat, as their usage is counted too
+        const char* inactive_key;
         if (controllers.empty()) {
             // cgroup v2
             root = "/sys/fs/cgroup";
             limit_file = "/memory.max";
             usage_file = "/memory.current";
+            inactive_key = "inactive_file";
         } else if (("," + controllers + ",").find(",memory,") != std::string::npos) {
             // cgroup v1
             root = "/sys/fs/cgroup/memory";
             limit_file = "/memory.limit_in_bytes";
             usage_file = "/memory.usage_in_bytes";
+            inactive_key = "total_inactive_file";
         } else {
             continue;
         }
         // in a container, the cgroup root is usually the container's own cgroup, so it is checked in any case
-        if (check_cgroup(root, limit_file, usage_file, limit, remaining, xsink)) {
+        if (check_cgroup(root, limit_file, usage_file, inactive_key, limit, remaining, xsink)) {
             return nullptr;
         }
         while (path.size() > 1) {
-            if (check_cgroup(root + path, limit_file, usage_file, limit, remaining, xsink)) {
+            if (check_cgroup(root + path, limit_file, usage_file, inactive_key, limit, remaining, xsink)) {
                 return nullptr;
             }
             path.erase(path.rfind('/'));
