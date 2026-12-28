@@ -413,6 +413,24 @@ private:
     DLLLOCAL static QoreHashNode* getMemorySummaryInfoSolaris(int pid, ExceptionSink* xsink);
 #endif
 
+    //! Computes a steady_clock deadline for \a timeout_ms without overflowing steady_clock::rep.
+    /** Returns false when \a timeout_ms is negative or would overflow steady_clock::time_point::max()
+        (caller treats the wait as unbounded).
+    */
+    DLLLOCAL static bool computeSteadyDeadline(int64 timeout_ms, std::chrono::steady_clock::time_point& deadline) {
+        if (timeout_ms < 0) {
+            return false;
+        }
+        auto now = std::chrono::steady_clock::now();
+        auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::time_point::max() - now).count();
+        if (timeout_ms >= max_ms) {
+            return false;
+        }
+        deadline = now + std::chrono::milliseconds(timeout_ms);
+        return true;
+    }
+
     //! Block-based byte queue with O(1) amortized append/consume, releasing each block as soon as it is drained.
     class ChunkedByteQueue final {
     public:
@@ -426,7 +444,14 @@ private:
             return m_size;
         }
 
-        //! Appends \a n bytes from \a src into 64 KiB blocks. Exception-safe (strong guarantee per call).
+        //! Clears all queued blocks and releases their memory.
+        DLLLOCAL void clear() {
+            std::deque<std::vector<char>>().swap(m_blocks);
+            m_head_offset = 0;
+            m_size = 0;
+        }
+
+        //! Appends \a n bytes from \a src into 64 KiB blocks. Exception-safe: m_size always matches queued bytes.
         DLLLOCAL void append(const char* src, size_t n) {
             if (!src || !n) {
                 return;
@@ -460,11 +485,13 @@ private:
             if (first_copy > 0) {
                 std::vector<char>& back = m_blocks.back();
                 back.insert(back.end(), src, src + first_copy);
+                m_size += first_copy;
             }
             for (auto& blk : extra) {
+                size_t sz = blk.size();
                 m_blocks.push_back(std::move(blk));
+                m_size += sz;
             }
-            m_size += n;
         }
 
         //! Copies up to \a n bytes to \a dest and removes them, freeing each exhausted block immediately.
@@ -665,6 +692,12 @@ private:
             return m_buf.extract(dest, n);
         }
 
+        //! Discards all pending unsent bytes and releases their memory.
+        DLLLOCAL void clear() {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_buf.clear();
+        }
+
     private:
         std::mutex m_mtx;
         ChunkedByteQueue m_buf;
@@ -810,12 +843,17 @@ private:
             if (!dest || !n)
                 return 0;
 
-            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
+            std::chrono::steady_clock::time_point until;
+            bool bounded = computeSteadyDeadline(millis, until);
             std::unique_lock<std::mutex> lock(m_mtx);
 
             // wait if there is no data, until data arrives, the output ends, or the timeout expires
             if (m_buf.size() == 0) {
-                m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                if (bounded) {
+                    m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                } else {
+                    m_timeout_sync.wait(lock, [this]{ return m_buf.size() > 0 || m_ended; });
+                }
 
                 // return if there is still no data: the timeout expired, or the output has ended
                 if (m_buf.size() == 0)
@@ -833,12 +871,17 @@ private:
             if (!dest || !n)
                 return 0;
 
-            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
+            std::chrono::steady_clock::time_point until;
+            bool bounded = computeSteadyDeadline(millis, until);
             std::unique_lock<std::mutex> lock(m_mtx);
 
             // wait if there is no data, until data arrives, the output ends, or the timeout expires
             if (m_buf.size() == 0) {
-                m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                if (bounded) {
+                    m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                } else {
+                    m_timeout_sync.wait(lock, [this]{ return m_buf.size() > 0 || m_ended; });
+                }
 
                 // return if there is still no data: the timeout expired, or the output has ended
                 if (m_buf.size() == 0)
@@ -856,12 +899,17 @@ private:
             if (!dest || !n)
                 return 0;
 
-            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
+            std::chrono::steady_clock::time_point until;
+            bool bounded = computeSteadyDeadline(millis, until);
             std::unique_lock<std::mutex> lock(m_mtx);
 
             // wait if there is no data, until data arrives, the output ends, or the timeout expires
             if (m_buf.size() == 0) {
-                m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                if (bounded) {
+                    m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
+                } else {
+                    m_timeout_sync.wait(lock, [this]{ return m_buf.size() > 0 || m_ended; });
+                }
 
                 // return if there is still no data: the timeout expired, or the output has ended
                 if (m_buf.size() == 0)
@@ -1009,8 +1057,6 @@ private:
 
     //! Vector containing data currently being written to child process's stdin.
     std::vector<char> m_in_vec{};
-    //! Read offset within @ref m_in_vec for partial async writes.
-    size_t m_in_offset = 0;
 
     //! Vector where data read from child process's stdout is written before being copied to @ref m_out_buf.
     std::vector<char> m_out_vec{};

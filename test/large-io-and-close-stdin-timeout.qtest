@@ -22,6 +22,7 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         addTestCase("linear output buffer draining in small chunks (stdout + stderr)", \linearOutputDrainTest());
         addTestCase("closeStdin with timeout when child does not read, then succeeds", \closeStdinTimeoutTest());
         addTestCase("closeStdin without timeout, NOTHING, and negative timeout", \closeStdinDefaultVariantsTest());
+        addTestCase("early child exit frees queued stdin blocks while Process stays alive", \earlyExitFreesQueuedInputTest());
         set_return_value(main());
     }
 
@@ -115,14 +116,14 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
             if (chunk.val()) {
                 got += chunk;
             } else if (!p.running()) {
-                # Drain any remaining buffered bytes after exit
-                while (*binary tail = p.readStdoutBinary(65536)) {
-                    got += tail;
-                }
                 break;
             }
         }
         p.wait();
+        # Drain any remaining buffered bytes after wait() guarantees all output has arrived
+        while (*binary tail = p.readStdoutBinary(65536)) {
+            got += tail;
+        }
         assertEq(0, p.exitCode(), "cat exited cleanly");
         assertEq(payload.size(), got.size(), "all bytes echoed back");
         assertEq(expected_sha, SHA256(got).toHex(), "SHA-256 digest matches across stdin and stdout");
@@ -143,13 +144,13 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
             if (chunk.val()) {
                 err_got += chunk;
             } else if (!pe.running()) {
-                while (*binary tail = pe.readStderrBinary(65536)) {
-                    err_got += tail;
-                }
                 break;
             }
         }
         pe.wait();
+        while (*binary tail = pe.readStderrBinary(65536)) {
+            err_got += tail;
+        }
         assertEq(0, pe.exitCode(), "cat >&2 exited cleanly");
         assertEq(expected_sha, SHA256(err_got).toHex(), "SHA-256 digest matches across stdin and stderr");
     }
@@ -246,14 +247,20 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         assertThrows("PROCESS-CLOSESTDIN-TIMEOUT", \p.closeStdin(), (0ms,));
         assertTrue(p.running(), "process is still running and usable after closeStdin timeout");
 
-        # Now release the gate so the child drains stdin
-        File f();
-        f.open2(gate, O_WRONLY);
-        f.write("go\n");
-        f.close();
+        # Now release the gate from a background thread while closeStdin(MAXINT) waits — verifies a very large
+        # timeout does not overflow steady_clock and fail immediately
+        Counter waiter_started(1);
+        background sub () {
+            waiter_started.dec();
+            File f();
+            f.open2(gate, O_WRONLY);
+            f.write("go\n");
+            f.close();
+        }();
+        waiter_started.waitForZero();
 
-        # A second closeStdin() call now completes and signals EOF to the child
-        p.closeStdin(10s);
+        # A second closeStdin() call with MAXINT waits cleanly, completes, and signals EOF to the child
+        p.closeStdin(MAXINT);
         p.wait();
         assertEq(0, p.exitCode(), "child exited cleanly after second closeStdin()");
         string out = "";
@@ -295,5 +302,53 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         p2.wait();
         assertEq(0, p2.exitCode());
         assertEq("0", trim(p2.readStdout(1024) ?? ""));
+
+        # readStdoutBinary with MAXINT timeout must not overflow steady_clock and return prematurely
+        Process p3("sh", ("-c", "printf ok"));
+        on_exit {
+            if (p3.running()) {
+                p3.terminate();
+                p3.wait();
+            }
+        }
+        *binary out3 = p3.readStdoutBinary(64, MAXINT);
+        p3.wait();
+        assertEq(binary("ok"), out3, "readStdoutBinary(MAXINT) waits cleanly without deadline overflow");
+    }
+
+    earlyExitFreesQueuedInputTest() {
+        bool under_vg = (ENV.LD_PRELOAD ?? "") =~ /vgpreload/ || (ENV.VALGRIND_LIB ?? "") != "";
+        int chunk_mb = under_vg ? 2 : 64;
+        int rounds = 4;
+        binary payload = binary(strmul("q", chunk_mb * OneMiB));
+
+        int rss_before = Process::getMemorySummaryInfo(getpid()).rss;
+        list<Process> procs = ();
+        on_exit {
+            foreach Process p in (procs) {
+                if (p.running()) {
+                    p.terminate();
+                    p.wait();
+                }
+            }
+        }
+        for (int i = 0; i < rounds; ++i) {
+            # Child exits immediately without reading stdin, triggering EPIPE on the async write
+            Process p("sh", ("-c", "exit 0"));
+            p.write(payload);
+            p.closeStdin(10s);
+            p.wait();
+            assertEq(0, p.exitCode(), sprintf("early-exit child %d exited cleanly", i));
+            procs += p;
+        }
+        int rss_after = Process::getMemorySummaryInfo(getpid()).rss;
+        int growth = rss_after - rss_before;
+        if (!under_vg) {
+            # 4 x 64 MiB = 256 MiB written to 4 retained Process objects; with m_in_buf.clear() on write error,
+            # freed blocks are reused instead of retaining 256 MiB across the 4 live Process handles
+            assertLt(160 * OneMiB, growth, sprintf("RSS growth %.1f MiB across %d x %d MiB early-exit writes "
+                "must stay bounded (blocks freed on write error)", growth / float(OneMiB), rounds, chunk_mb));
+        }
+        assertEq(rounds, procs.size(), "all Process handles remained valid");
     }
 }

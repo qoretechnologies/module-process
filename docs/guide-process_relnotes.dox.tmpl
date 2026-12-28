@@ -7,7 +7,8 @@
     @section process_v2_4 process v2.4
     - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing
       from the front of a contiguous buffer, making large writes to stdin and reads from stdout/stderr linear in
-      size and releasing memory as blocks are drained
+      size and releasing memory as blocks are drained; each \c Process now allocates 64 KiB read buffers for stdout
+      and stderr (128 KiB total instead of 8 KiB), and \c OutputStream callbacks receive pieces of up to 64 KiB
       (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
     - @ref Qore::Process::Process::closeStdin() "Process::closeStdin()" now accepts an optional \a timeout_ms
       parameter, raising \c PROCESS-CLOSESTDIN-TIMEOUT while leaving stdin open and the process usable if pending
