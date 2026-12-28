@@ -26,11 +26,14 @@
 #define PROCESSPRIV_H
 
 // std
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
 #include <cstddef>
+#include <cstring>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -237,7 +240,12 @@ public:
     DLLLOCAL void write(const char* val, size_t n, ExceptionSink* xsink);
 
     //! Close stdin pipe to signal EOF to child process.
-    DLLLOCAL void closeStdin(ExceptionSink* xsink);
+    DLLLOCAL void closeStdin(ExceptionSink* xsink) {
+        closeStdin(false, 0, xsink);
+    }
+
+    //! Close stdin pipe to signal EOF to child process, with an optional timeout for pending writes.
+    DLLLOCAL void closeStdin(bool has_timeout, int64 timeout_ms, ExceptionSink* xsink);
 
     //! Return an InputStream reading directly from child process's stdout pipe.
     DLLLOCAL QoreObject* getStdoutStream(ExceptionSink* xsink);
@@ -405,6 +413,152 @@ private:
     DLLLOCAL static QoreHashNode* getMemorySummaryInfoSolaris(int pid, ExceptionSink* xsink);
 #endif
 
+    //! Block-based byte queue with O(1) amortized append/consume, releasing each block as soon as it is drained.
+    class ChunkedByteQueue final {
+    public:
+        static constexpr size_t BlockSize = 64 * 1024;
+
+        DLLLOCAL bool empty() const {
+            return m_size == 0;
+        }
+
+        DLLLOCAL size_t size() const {
+            return m_size;
+        }
+
+        //! Appends \a n bytes from \a src into 64 KiB blocks. Exception-safe (strong guarantee per call).
+        DLLLOCAL void append(const char* src, size_t n) {
+            if (!src || !n) {
+                return;
+            }
+            if (!m_blocks.empty()) {
+                std::vector<char>& back = m_blocks.back();
+                size_t room = back.size() < BlockSize ? BlockSize - back.size() : 0;
+                if (n <= room) {
+                    back.insert(back.end(), src, src + n);
+                    m_size += n;
+                    return;
+                }
+            }
+            size_t tail_room = (!m_blocks.empty() && m_blocks.back().size() < BlockSize)
+                ? (BlockSize - m_blocks.back().size())
+                : 0;
+            size_t first_copy = std::min(n, tail_room);
+            size_t rem = n - first_copy;
+            std::vector<std::vector<char>> extra;
+            extra.reserve((rem + BlockSize - 1) / BlockSize);
+            const char* p = src + first_copy;
+            while (rem > 0) {
+                size_t chunk = std::min(rem, BlockSize);
+                std::vector<char> blk;
+                blk.reserve(chunk);
+                blk.insert(blk.end(), p, p + chunk);
+                extra.push_back(std::move(blk));
+                p += chunk;
+                rem -= chunk;
+            }
+            if (first_copy > 0) {
+                std::vector<char>& back = m_blocks.back();
+                back.insert(back.end(), src, src + first_copy);
+            }
+            for (auto& blk : extra) {
+                m_blocks.push_back(std::move(blk));
+            }
+            m_size += n;
+        }
+
+        //! Copies up to \a n bytes to \a dest and removes them, freeing each exhausted block immediately.
+        DLLLOCAL size_t read(char* dest, size_t n) {
+            n = std::min(n, m_size);
+            if (!n) {
+                return 0;
+            }
+            consume(n, [&dest](const char* data, size_t len) {
+                std::memcpy(dest, data, len);
+                dest += len;
+            });
+            return n;
+        }
+
+        //! Appends up to \a n bytes to \a dest and removes them, freeing each exhausted block immediately.
+        DLLLOCAL size_t read(QoreString* dest, size_t n) {
+            n = std::min(n, m_size);
+            if (!n) {
+                return 0;
+            }
+            dest->reserve(dest->size() + n);
+            consume(n, [dest](const char* data, size_t len) {
+                dest->concat(data, len);
+            });
+            return n;
+        }
+
+        //! Appends up to \a n bytes to \a dest and removes them, freeing each exhausted block immediately.
+        DLLLOCAL size_t read(BinaryNode* dest, size_t n) {
+            n = std::min(n, m_size);
+            if (!n) {
+                return 0;
+            }
+            consume(n, [dest](const char* data, size_t len) {
+                dest->append(data, len);
+            });
+            return n;
+        }
+
+        //! Extracts up to \a n bytes into \a dest, moving the front block without copying when possible.
+        DLLLOCAL size_t extract(std::vector<char>& dest, size_t n) {
+            n = std::min(n, m_size);
+            if (!n) {
+                dest.clear();
+                return 0;
+            }
+            if (m_head_offset == 0 && m_blocks.front().size() <= n) {
+                std::vector<char> blk = std::move(m_blocks.front());
+                m_blocks.pop_front();
+                size_t got = blk.size();
+                m_size -= got;
+                if (m_blocks.empty()) {
+                    assert(m_size == 0);
+                    std::deque<std::vector<char>>().swap(m_blocks);
+                }
+                dest.swap(blk);
+                return got;
+            }
+            dest.resize(n);
+            size_t copied = read(dest.data(), n);
+            assert(copied == n);
+            return copied;
+        }
+
+    private:
+        template <typename Sink>
+        DLLLOCAL void consume(size_t n, Sink&& sink) {
+            size_t rem = n;
+            while (rem > 0) {
+                assert(!m_blocks.empty());
+                std::vector<char>& front = m_blocks.front();
+                size_t avail = front.size() - m_head_offset;
+                size_t take = std::min(rem, avail);
+                sink(front.data() + m_head_offset, take);
+                m_head_offset += take;
+                m_size -= take;
+                rem -= take;
+                if (m_head_offset == front.size()) {
+                    m_blocks.pop_front();
+                    m_head_offset = 0;
+                }
+            }
+            if (m_blocks.empty()) {
+                assert(m_size == 0);
+                std::deque<std::vector<char>>().swap(m_blocks);
+            }
+        }
+
+        std::deque<std::vector<char>> m_blocks;
+        size_t m_head_offset = 0;
+        size_t m_size = 0;
+    };
+
     //! Thread-safe input buffer. Used for writing to child process's stdin.
     class InputBuffer final {
     public:
@@ -508,20 +662,12 @@ private:
                 return 0;
 
             std::lock_guard<std::mutex> lock(m_mtx);
-
-            // fix the read size
-            if (m_buf.size() < n)
-                n = m_buf.size();
-
-            dest.resize(n);
-            m_buf.copy(dest.data(), n, 0);
-            m_buf.erase(0, n);
-            return n;
+            return m_buf.extract(dest, n);
         }
 
     private:
         std::mutex m_mtx;
-        std::string m_buf;
+        ChunkedByteQueue m_buf;
 
         BackgroundExceptionSink* bg_xsink;
         PrivateDataRefHolder<InputStream> stream;
@@ -758,7 +904,7 @@ private:
     private:
         std::mutex m_mtx;
         std::condition_variable m_timeout_sync;
-        std::string m_buf;
+        ChunkedByteQueue m_buf;
         //! True when no more data will be appended
         bool m_ended = false;
 
@@ -769,35 +915,17 @@ private:
 
         //! Read data from buffer in to the destination. Expects that mutex is locked.
         DLLLOCAL size_t doRead(char* dest, size_t n) {
-            // fix the read size
-            if (m_buf.size() < n)
-                n = m_buf.size();
-
-            m_buf.copy(dest, n, 0);
-            m_buf.erase(0, n);
-            return n;
+            return m_buf.read(dest, n);
         }
 
         //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
         DLLLOCAL size_t doRead(QoreString* dest, size_t n) {
-            // fix the read size
-            if (m_buf.size() < n)
-                n = m_buf.size();
-
-            dest->concat(m_buf.c_str(), n);
-            m_buf.erase(0, n);
-            return n;
+            return m_buf.read(dest, n);
         }
 
         //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
         DLLLOCAL size_t doRead(BinaryNode* dest, size_t n) {
-            // fix the read size
-            if (m_buf.size() < n)
-                n = m_buf.size();
-
-            dest->append(m_buf.c_str(), n);
-            m_buf.erase(0, n);
-            return n;
+            return m_buf.read(dest, n);
         }
     };
 
@@ -881,6 +1009,8 @@ private:
 
     //! Vector containing data currently being written to child process's stdin.
     std::vector<char> m_in_vec{};
+    //! Read offset within @ref m_in_vec for partial async writes.
+    size_t m_in_offset = 0;
 
     //! Vector where data read from child process's stdout is written before being copied to @ref m_out_buf.
     std::vector<char> m_out_vec{};

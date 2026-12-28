@@ -16,7 +16,7 @@
 %bcond_with system_boost
 %endif
 Name: qore-process-module
-Version: 2.2.0
+Version: 2.4.0
 Release: 1%{?dist}
 Summary: Child process control and system process information for Qore
 License: MIT AND BSL-1.0
