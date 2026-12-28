@@ -192,7 +192,7 @@ static bool sandbox_allows_read(const char* path) {
 static int page_size = sysconf(_SC_PAGESIZE);
 
 // default I/O buffer size
-static constexpr unsigned process_buf_size = 4096;
+static constexpr unsigned process_buf_size = 64 * 1024;
 
 // Resource limit settings
 struct resource_limits {
@@ -1429,8 +1429,8 @@ void ProcessPriv::processArgs(const QoreListNode* arguments, std::vector<std::st
 }
 
 size_t ProcessPriv::prepareStdinBuffer() {
-    // fill stdin vector
-    size_t n = m_in_buf.extract(m_in_vec, 4096);
+    // fill stdin vector in 64 KiB pieces
+    size_t n = m_in_buf.extract(m_in_vec, process_buf_size);
 
     // create new ASIO buffer
     m_in_asiobuf = boost::asio::buffer(m_in_vec);
@@ -1472,23 +1472,18 @@ void ProcessPriv::prepareClosures() {
     m_on_stdin_complete = [this](const boost::system::error_code& ec, size_t n) {
         AutoLocker al(m_async_write_lck);
 
-        // delete already written data from stdin vector
-        m_in_vec.erase(m_in_vec.begin(), m_in_vec.begin() + n);
-
-        // check error
+        // check error: release both the in-flight chunk and any unsent queued data
         if (ec) {
+            m_in_buf.clear();
+            std::vector<char>().swap(m_in_vec);
             if (--m_async_write_running == 0) {
                 m_async_write_cond.broadcast();
             }
             return;
         }
 
-        // if there is remaining data, try to write it
-        if (m_in_vec.size()) {
-            m_in_asiobuf = boost::asio::buffer(m_in_vec);
-            boost::asio::async_write(m_in_pipe, m_in_asiobuf, m_on_stdin_complete);
-            return;
-        }
+        // boost::asio::async_write() only completes without error once the entire buffer is written
+        assert(n == m_in_vec.size());
 
         // check if there is new data ready to be written
         if (prepareStdinBuffer()) {
@@ -1496,6 +1491,7 @@ void ProcessPriv::prepareClosures() {
             return;
         }
 
+        std::vector<char>().swap(m_in_vec);
         if (--m_async_write_running == 0) {
             m_async_write_cond.broadcast();
         }
@@ -1822,10 +1818,13 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 m_out_buf.setEnded();
                 m_err_buf.setEnded();
             }
-            // wake any closeStdin() waiter if the I/O thread ended with a pending async write
+            // wake any closeStdin() waiter if the I/O thread ended with a pending async write, and release
+            // any unsent queued stdin data that can no longer be written
             {
                 AutoLocker al(m_async_write_lck);
                 m_async_write_stopped = true;
+                m_in_buf.clear();
+                std::vector<char>().swap(m_in_vec);
                 m_async_write_cond.broadcast();
             }
             // the child is no longer waited for here
@@ -4046,13 +4045,18 @@ void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
     if (!val || !n)
         return;
 
+    AutoLocker al(m_async_write_lck);
+    if (m_async_write_stopped) {
+        return;
+    }
+
     // write data to internal buffer
     m_in_buf.write(val, n);
 
     // check if there is async_write operation running
-    AutoLocker al(m_async_write_lck);
-    if (m_async_write_running)
+    if (m_async_write_running) {
         return;
+    }
 
     // if there is not, start a new one if data is still pending in m_in_buf
     if (!prepareStdinBuffer()) {
@@ -4062,10 +4066,13 @@ void ProcessPriv::write(const char* val, size_t n, ExceptionSink* xsink) {
     ++m_async_write_running;
 }
 
-void ProcessPriv::closeStdin(ExceptionSink* xsink) {
+void ProcessPriv::closeStdin(bool has_timeout, int64 timeout_ms, ExceptionSink* xsink) {
     if (!processWriteStdinCheck(xsink)) {
         return;
     }
+
+    std::chrono::steady_clock::time_point deadline{};
+    const bool bounded = has_timeout && computeSteadyDeadline(timeout_ms, deadline);
 
     // wait (interruptibly) for any pending async writes to complete
     {
@@ -4077,8 +4084,28 @@ void ProcessPriv::closeStdin(ExceptionSink* xsink) {
                     "pending");
                 return;
             }
-            if (m_async_write_cond.waitWithInterrupt(m_async_write_lck, xsink) == QORE_COND_RESULT_INTERRUPTED) {
-                return;
+            if (!bounded) {
+                if (m_async_write_cond.waitWithInterrupt(m_async_write_lck, xsink) == QORE_COND_RESULT_INTERRUPTED) {
+                    return;
+                }
+            } else {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    xsink->raiseException("PROCESS-CLOSESTDIN-TIMEOUT",
+                        "timed out after " QLLD " ms waiting for pending stdin writes to complete", timeout_ms);
+                    return;
+                }
+                int64 remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now + std::chrono::microseconds(999)).count();
+                int rc = m_async_write_cond.waitWithInterrupt(m_async_write_lck, remaining_ms, xsink);
+                if (rc == QORE_COND_RESULT_INTERRUPTED) {
+                    return;
+                }
+                if (rc == QORE_COND_RESULT_TIMEOUT && m_async_write_running > 0 && !m_async_write_stopped) {
+                    xsink->raiseException("PROCESS-CLOSESTDIN-TIMEOUT",
+                        "timed out after " QLLD " ms waiting for pending stdin writes to complete", timeout_ms);
+                    return;
+                }
             }
         }
     }

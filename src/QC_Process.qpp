@@ -1623,6 +1623,11 @@ nothing Process::write(number data) [flags=NAMED_ARGS] {
 /** This method closes the stdin pipe to the child process, signaling end-of-file
     to programs that read from stdin until EOF.
 
+    @param timeout_ms optional maximum time to wait for pending asynchronous writes to complete before closing stdin;
+    omitted, @ref nothing, or a negative value waits without a time limit.  If the limit expires while writes are
+    still pending, \c PROCESS-CLOSESTDIN-TIMEOUT is thrown, stdin remains open, and the process remains usable (a
+    subsequent call can wait again).
+
     @par Example:
     @code{.py}
 Process p("sort");
@@ -1635,11 +1640,15 @@ string sorted = p.readStdout(1000);
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-CLOSESTDIN-ERROR in case of an error closing the stdin pipe, or if called from this
     process's own background I/O thread while an async write is pending
+    @throw PROCESS-CLOSESTDIN-TIMEOUT if \a timeout_ms expired while pending stdin writes had not yet completed
 
     @note This method waits for any pending write operations to complete before closing stdin
+
+    @since process 2.4 added the optional \a timeout_ms parameter
  */
-nothing Process::closeStdin() {
-    priv->closeStdin(xsink);
+nothing Process::closeStdin(*timeout timeout_ms) [flags=NAMED_ARGS] {
+    bool has_timeout = args && !args->retrieveEntry(0).isNothing();
+    priv->closeStdin(has_timeout, timeout_ms, xsink);
 }
 
 //! Returns a @ref ProcessInputStream reading directly from the child process's standard output pipe
