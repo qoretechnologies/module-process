@@ -14,6 +14,9 @@
       parameter, raising \c PROCESS-CLOSESTDIN-TIMEOUT while leaving stdin open and the process usable if pending
       writes do not complete within the limit
       (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
+    - data written after @ref Qore::Process::Process::detach() "Process::detach()" is not sent any more, as documented;
+      the first piece of it, at most 4096 bytes, still arrived before
+      (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
 
     @section process_v2_3 process v2.3
     - On Linux, \c available in the return value of
