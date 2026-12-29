@@ -27,6 +27,7 @@
 
 %modern
 
+%requires FsUtil
 %requires QUnit
 %requires Util
 %requires process
@@ -39,27 +40,31 @@
 */
 public class StreamCallsTest inherits QUnit::Test {
     private {
+        TmpDir tmp("process-stream-");
         string root;
+        string gate;
 
         #! In milliseconds: the calls end at once; the limit only makes the test fail instead of hanging
         const Bound = 60000;
     }
 
     constructor() : Test("StreamCallsTest", "1.0") {
-        root = tmp_location() + "/process-stream-" + get_random_string();
-        mkdir(root, 0700);
+        root = tmp.path;
+        if (ENV.STREAM_CALLS_GATE) {
+            gate = ENV.STREAM_CALLS_GATE;
+            addTestCase("what a socket receives is refused while the stream is written", \receiveTest());
+            set_return_value(main());
+            return;
+        }
         addTestCase("a second call of a stream that is read is refused", \readTest());
         addTestCase("a second call is refused while peek() waits", \peekTest());
         addTestCase("a second call is refused while a call with a time limit waits", \timeoutTest());
         addTestCase("a second call of a stream that is written is refused", \writeTest());
+        addTestCase("what a socket receives while another call runs", \fixtureTest());
         addTestCase("a stream can be deleted while it is written", \deleteTest());
         addTestCase("a call that is cancelled gives the stream back", \cancelTest());
         addTestCase("calls one after the other are accepted", \sequenceTest());
         set_return_value(main());
-    }
-
-    globalTearDown() {
-        system("rm -rf " + root);
     }
 
     #! Runs two calls in threads
@@ -238,6 +243,90 @@ except BlockingIOError:
         assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \stream.close());
         assertEq(binary("end"), readAll(sout, 100));
         assertTrue(h.process.wait());
+    }
+
+    #! Runs this script with the fixture, by the interpreter and with the options that run this one
+    fixtureTest() {
+        if (PlatformOS != "Linux" || !Process::commandExists("cc")) {
+            testSkip("the fixture needs Linux and a C compiler");
+        }
+        string dir = get_script_dir();
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -shared -fPIC '%s/stream-calls-fixture.c' "
+            "-o '%s/fixture.so' -ldl && mkfifo '%s/in' '%s/out'", dir, root, root, root)), "the fixture is built");
+        # what stands before the script in the arguments of the process
+        string qore = foldl $1 + " " + $2, (map "'" + replace($1, "'", "'\\''") + "'",
+            QORE_ARGV[0..QORE_ARGV.size() - ARGV.size() - 2]);
+        assertEq(0, system(sprintf("STREAM_CALLS_GATE='%s' LD_PRELOAD='%s/fixture.so' %s '%s/%s'", root, root, qore,
+            dir, get_script_name())), "the test with the fixture succeeds");
+    }
+
+    #! What Qore receives from a socket is refused while the stream is written, also if the pipe has room
+    /** Qore asks the pipe for room before it writes such data, and then writes without waiting.  So the write() that
+        runs must not fill the pipe: the fixture stops it.
+    */
+    receiveTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream stream = p.getStdinStream();
+        # both ends of each FIFO are open here, so no open waits for the other side
+        File here();
+        here.open2(gate + "/in", O_RDWR);
+        File go_on();
+        go_on.open2(gate + "/out", O_RDWR);
+        {
+            File f();
+            f.open2(gate + "/armed", O_CREAT | O_WRONLY);
+            f.write(string(stream.getPollableDescriptor()));
+        }
+        Queue results();
+        code call = writer(stream);
+        background sub () {
+            try {
+                results.push(call());
+            } catch (hash<ExceptionInfo> ex) {
+                results.push(ex.err);
+            }
+        }();
+        {
+            # the call must end in any case
+            on_exit {
+                unlink(gate + "/armed");
+                go_on.write("x");
+            }
+            # it raises an exception if the call does not come
+            here.readBinary(1, Bound);
+
+            Socket server();
+            server.bindINET("127.0.0.1", "0", True);
+            server.listen();
+            int port = server.getSocketInfo().port;
+            Queue served();
+            background sub () {
+                try {
+                    Socket s = server.accept(Bound);
+                    s.send("body", Bound);
+                    s.close();
+                    s = server.accept(Bound);
+                    s.readHTTPHeader(Bound);
+                    s.send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody", Bound);
+                    s.close();
+                    served.push("served");
+                } catch (hash<ExceptionInfo> ex) {
+                    served.push(ex.err);
+                }
+            }();
+            string text = "another call of this ProcessOutputStream object is running";
+            Socket sock();
+            sock.connect("127.0.0.1:" + port, Bound);
+            assertThrows("STREAM-IN-USE-ERROR", text, \sock.recvToOutputStream(), (stream, 4, Bound));
+            HTTPClient client({"url": "http://127.0.0.1:" + port});
+            client.setTimeout(Bound);
+            assertThrows("STREAM-IN-USE-ERROR", text, \client.send(), (stream, NOTHING, "GET", "/"));
+            assertEq("served", served.get(Bound));
+        }
+        assertEq("written", results.get(Bound));
+        stream.close();
+        assertEq(binary("eXl5"), readAll(p.getStdoutStream(), 100), "nothing of the two bodies was added");
+        assertTrue(p.wait());
     }
 
     deleteTest() {

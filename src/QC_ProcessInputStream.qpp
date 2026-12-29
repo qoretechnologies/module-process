@@ -61,6 +61,7 @@ p.wait();
 
     @note An object of this class is used by one call at a time.  A second call while one is running, for example by a
     @ref Qore::StreamReader "StreamReader" in another thread, raises \c STREAM-IN-USE-ERROR; the first call goes on.
+    This includes the reads that %Qore makes itself, for example when it sends the stream as the body of a request.
 
     @see
     - @ref Qore::Process::Process::getStdoutStream() "Process::getStdoutStream()"
