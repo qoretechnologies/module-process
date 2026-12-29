@@ -17,6 +17,10 @@
     - data written after @ref Qore::Process::Process::detach() "Process::detach()" is not sent any more, as documented;
       the first piece of it, at most 4096 bytes, still arrived before
       (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
+    - @ref Qore::Process::ProcessInputStream "ProcessInputStream" and
+      @ref Qore::Process::ProcessOutputStream "ProcessOutputStream" refuse a second call while one is running with
+      \c STREAM-IN-USE-ERROR; this includes @ref Qore::Process::ProcessOutputStream::close() "close()" while a write
+      waits for the process
 
     @section process_v2_3 process v2.3
     - On Linux, \c available in the return value of

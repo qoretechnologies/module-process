@@ -171,6 +171,14 @@ int64 ProcessInputStream::readPeeked(void* ptr, int64 limit) {
 }
 
 int64 ProcessInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -1;
+    }
+    return readIntern(ptr, limit, xsink);
+}
+
+int64 ProcessInputStream::readIntern(void* ptr, int64 limit, ExceptionSink* xsink) {
     if (limit <= 0) {
         xsink->raiseException("INPUT-STREAM-ERROR", "ProcessInputStream::read() called with non-positive limit " QLLD,
             limit);
@@ -223,6 +231,10 @@ int64 ProcessInputStream::read(void* ptr, int64 limit, ExceptionSink* xsink) {
 }
 
 int64 ProcessInputStream::peek(ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -2;
+    }
     if (peeked >= 0) {
         return peeked;
     }
@@ -230,7 +242,7 @@ int64 ProcessInputStream::peek(ExceptionSink* xsink) {
         return -1;
     }
     unsigned char c = 0;
-    int64 rc = read(&c, 1, xsink);
+    int64 rc = readIntern(&c, 1, xsink);
     if (*xsink) {
         return -2;
     }
@@ -242,6 +254,14 @@ int64 ProcessInputStream::peek(ExceptionSink* xsink) {
 }
 
 int64 ProcessInputStream::readNonBlock(void* ptr, int64 limit, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -1;
+    }
+    return readNonBlockIntern(ptr, limit, xsink);
+}
+
+int64 ProcessInputStream::readNonBlockIntern(void* ptr, int64 limit, ExceptionSink* xsink) {
     if (limit <= 0) {
         xsink->raiseException("INPUT-STREAM-ERROR",
             "ProcessInputStream::readNonBlock() called with non-positive limit " QLLD, limit);
@@ -287,6 +307,10 @@ int64 ProcessInputStream::readNonBlock(void* ptr, int64 limit, ExceptionSink* xs
 }
 
 int64 ProcessInputStream::readWithTimeout(void* ptr, int64 limit, int64 timeout_ms, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -1;
+    }
     if (limit <= 0) {
         xsink->raiseException("INPUT-STREAM-ERROR",
             "ProcessInputStream::readWithTimeout() called with non-positive limit " QLLD, limit);
@@ -299,10 +323,10 @@ int64 ProcessInputStream::readWithTimeout(void* ptr, int64 limit, int64 timeout_
         return 0;
     }
     if (timeout_ms < 0) {
-        return read(ptr, limit, xsink);
+        return readIntern(ptr, limit, xsink);
     }
     if (timeout_ms == 0) {
-        return readNonBlock(ptr, limit, xsink);
+        return readNonBlockIntern(ptr, limit, xsink);
     }
     short revents = 0;
     int rc = qore_process_wait_fd(fd, POLLIN, timeout_ms, revents, xsink, "ProcessInputStream::readWithTimeout");
@@ -321,7 +345,7 @@ int64 ProcessInputStream::readWithTimeout(void* ptr, int64 limit, int64 timeout_
             "invalid file descriptor while reading from process stream");
         return -1;
     }
-    return readNonBlock(ptr, limit, xsink);
+    return readNonBlockIntern(ptr, limit, xsink);
 }
 
 ProcessOutputStream::ProcessOutputStream(int fd) : fd(fd) {
@@ -339,6 +363,10 @@ void ProcessOutputStream::raiseClosedReader(ExceptionSink* xsink) const {
 }
 
 void ProcessOutputStream::close(ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return;
+    }
     if (closed) {
         xsink->raiseException("OUTPUT-STREAM-CLOSED-ERROR", "cannot close already closed ProcessOutputStream");
         return;
@@ -354,6 +382,14 @@ void ProcessOutputStream::close(ExceptionSink* xsink) {
 }
 
 void ProcessOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return;
+    }
+    writeIntern(ptr, count, xsink);
+}
+
+void ProcessOutputStream::writeIntern(const void* ptr, int64 count, ExceptionSink* xsink) {
     if (closed || fd < 0) {
         xsink->raiseException("OUTPUT-STREAM-CLOSED-ERROR", "cannot write to closed ProcessOutputStream");
         return;
@@ -400,6 +436,14 @@ void ProcessOutputStream::write(const void* ptr, int64 count, ExceptionSink* xsi
 }
 
 int64 ProcessOutputStream::writeNonBlock(const void* ptr, int64 count, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -1;
+    }
+    return writeNonBlockIntern(ptr, count, xsink);
+}
+
+int64 ProcessOutputStream::writeNonBlockIntern(const void* ptr, int64 count, ExceptionSink* xsink) {
     if (closed || fd < 0) {
         xsink->raiseException("OUTPUT-STREAM-CLOSED-ERROR", "cannot write to closed ProcessOutputStream");
         return -1;
@@ -469,19 +513,23 @@ int64 ProcessOutputStream::writeNonBlock(const void* ptr, int64 count, Exception
 }
 
 int64 ProcessOutputStream::writeWithTimeout(const void* ptr, int64 count, int64 timeout_ms, ExceptionSink* xsink) {
+    ProcessStreamCall call(in_use, getName(), xsink);
+    if (!call) {
+        return -1;
+    }
     if (closed || fd < 0) {
         xsink->raiseException("OUTPUT-STREAM-CLOSED-ERROR", "cannot write to closed ProcessOutputStream");
         return -1;
     }
     if (timeout_ms < 0) {
-        write(ptr, count, xsink);
+        writeIntern(ptr, count, xsink);
         return *xsink ? -1 : count;
     }
     if (count <= 0) {
         return 0;
     }
     if (timeout_ms == 0) {
-        return writeNonBlock(ptr, count, xsink);
+        return writeNonBlockIntern(ptr, count, xsink);
     }
     short revents = 0;
     int rc = qore_process_wait_fd(fd, POLLOUT, timeout_ms, revents, xsink, "ProcessOutputStream::writeWithTimeout");
@@ -503,5 +551,5 @@ int64 ProcessOutputStream::writeWithTimeout(const void* ptr, int64 count, int64 
         raiseClosedReader(xsink);
         return -1;
     }
-    return writeNonBlock(ptr, count, xsink);
+    return writeNonBlockIntern(ptr, count, xsink);
 }

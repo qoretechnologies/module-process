@@ -59,6 +59,9 @@ p.wait();
     To use it from another thread, call @ref Qore::StreamBase::unassignThread() "unassignThread()" on the
     owning thread and @ref Qore::StreamBase::reassignThread() "reassignThread()" on the target thread.
 
+    @note An object of this class is used by one call at a time.  A second call while one is running, for example by a
+    @ref Qore::StreamReader "StreamReader" in another thread, raises \c STREAM-IN-USE-ERROR; the first call goes on.
+
     @see
     - @ref Qore::Process::Process::getStdoutStream() "Process::getStdoutStream()"
     - @ref Qore::Process::Process::getStderrStream() "Process::getStderrStream()"
@@ -94,6 +97,7 @@ ProcessInputStream::copy() {
     @return the bytes read, or @ref nothing if EOF has been reached
 
     @throw INPUT-STREAM-ERROR \a limit is not positive or an I/O error occurred while reading from the pipe
+    @throw STREAM-IN-USE-ERROR another call of this object is running
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
     @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data
@@ -106,6 +110,7 @@ ProcessInputStream::copy() {
 /** @return the next byte value (0-255), or -1 if EOF has been reached
 
     @throw INPUT-STREAM-ERROR an I/O error occurred while reading from the pipe
+    @throw STREAM-IN-USE-ERROR another call of this object is running
     @throw STREAM-THREAD-ERROR called from a thread other than the thread owning the stream
     @throw THREAD-CANCELLED the calling thread was cancelled while waiting for data
     @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting for data
