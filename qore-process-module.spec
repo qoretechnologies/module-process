@@ -111,6 +111,9 @@ python3 -B -W error test/run-process-state.py \
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Tue Dec 29 2026 David Nichols <david@qore.org> - 2.4.0-1
+- Align the package changelog with the 2.4.0 module release.
+
 * Sun Oct 04 2026 David Nichols <david@qore.org> - 2.2.0-1
 - Align the package version with the module release.
 
