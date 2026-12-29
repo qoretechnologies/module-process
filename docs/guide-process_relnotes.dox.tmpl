@@ -23,6 +23,9 @@
       waits for the process
     - documented the files of the \c proc file system that a sandbox must allow by name on Linux, and what each method
       does without them; see @ref process_proc_files
+    - a cancelled start of a process leaves nothing behind: @ref Qore::Process::Process::constructor() raises the error
+      of the cancellation or the time limit, and the child, its pipes and the background threads are gone; an output
+      stream can also start a process while its own process is started
 
     @section process_v2_3 process v2.3
     - On Linux, \c available in the return value of

@@ -1,0 +1,279 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# Used by cancelled-start.qtest: starts a process whose start is cancelled, or runs into a time limit, while a
+# background thread of the module is held before it signals its start (QORE_PROCESS_TEST_START_HOLD), and prints what is
+# left as lines of the form "name=value"
+
+%requires FsUtil
+%requires process
+
+%exec-class CancelledStartChild
+
+#! Starts a process in the first write(), which runs on the I/O thread of the process that writes
+class StartingStream inherits OutputStream {
+    public {
+        *int exit_code;
+        *string err;
+    }
+
+    private {
+        bool done = False;
+        #! Counted down when the first write() starts
+        Counter entered;
+    }
+
+    constructor(Counter entered) {
+        self.entered = entered;
+    }
+
+    close() {
+    }
+
+    write(binary data) {
+        if (done) {
+            return;
+        }
+        done = True;
+        entered.dec();
+        try {
+            Process p("/bin/sh", ("-c", "exit 7"));
+            p.wait();
+            exit_code = p.exitCode();
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex.err;
+        }
+    }
+}
+
+class CancelledStartChild {
+    private {
+        TmpDir dir("cancelled-start-");
+        File ready();
+        File go();
+        File finalize();
+        #! The PID of the last process started, set while the constructor runs
+        *int pid;
+        #! The time limit in milliseconds of the sandbox in which the process is started, if any
+        int limit = 500;
+        #! The highest time limit in milliseconds that is tried
+        const MaxLimit = 128000;
+    }
+
+    constructor() {
+        string mode = shift ARGV;
+        if (*string start_limit = shift ARGV) {
+            limit = start_limit.toInt();
+        }
+        # the module's own state (ex: threads and descriptors made once) exists before anything is counted
+        run("exit 0");
+        # the FIFOs are open for reading and writing, so that opening them does not wait
+        foreach hash<auto> i in ({"ready": ready, "go": go, "finalize": finalize}.pairIterator()) {
+            string path = dir.path + DirSep + i.key;
+            if (mkfifo(path)) {
+                throw "FIFO-ERROR", strerror();
+            }
+            i.value.open2(path, O_RDWR);
+        }
+        # Qore's own descriptor for the cancellable reads of this thread is made with its first one
+        ready.write("w");
+        ready.readBinary(1);
+        switch (mode) {
+            case "io-cancel": heldStart("io", "cancel"); break;
+            case "io-limit": heldStart("io", "limit"); break;
+            case "io-none": heldStart("io", "none"); break;
+            case "stdin-cancel": heldStart("stdin", "cancel"); break;
+            case "stdin-limit": heldStart("stdin", "limit"); break;
+            case "stdin-none": heldStart("stdin", "none"); break;
+            case "io-run-cancel": heldStart("io", "run-cancel"); break;
+            case "stdin-run-cancel": heldStart("stdin", "run-cancel"); break;
+            case "write-starts": writeStarts(); break;
+            case "write-starts-cancel": writeStartsCancel(); break;
+            default: throw "MODE-ERROR", mode;
+        }
+        # the module still starts processes
+        report("next", run("exit 3"));
+    }
+
+    private report(string name, auto value) {
+        printf("%s=%s\n", name, value.toString());
+        flush();
+    }
+
+    private int run(string cmd) {
+        Process p("/bin/sh", ("-c", cmd));
+        p.wait();
+        return p.exitCode();
+    }
+
+    private int descriptors() {
+        return Process::getDescriptorCount(getpid());
+    }
+
+    private hold(string thread) {
+        setenv("QORE_PROCESS_TEST_START_HOLD", sprintf("%s:%s/ready:%s/go", thread, dir.path, dir.path));
+        setenv("QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO", dir.path + "/finalize");
+    }
+
+    private noHold() {
+        unsetenv("QORE_PROCESS_TEST_START_HOLD");
+        unsetenv("QORE_PROCESS_TEST_FINALIZE_ENTER_FIFO");
+    }
+
+    private hash<auto> getOptions(string thread) {
+        # a hash without a value type, since the values have different types
+        hash<auto> opts = hash();
+        opts.on_success = sub (hash<auto> e) { pid = e.pid; };
+        if (thread == "stdin") {
+            opts.stdin = new StringInputStream("data");
+        }
+        return opts;
+    }
+
+    #! Calls doStart() in a background thread and returns its thread ID
+    /** @param result gets the error of the start or "started", and then the threads and descriptors left by it, counted
+        in the starting thread
+        @param repeat if given, True from this queue starts once more, and False ends the thread
+    */
+    private int startInBackground(Queue result, code<hash<auto>()> get_opts, string how, *Queue repeat) {
+        File signal_ready();
+        signal_ready.open2(dir.path + "/ready", O_RDWR);
+        File signal_finalize();
+        signal_finalize.open2(dir.path + "/finalize", O_RDWR);
+        return background sub () {
+            do {
+                int threads = num_threads();
+                int fds = descriptors();
+                string rc;
+                try {
+                    rc = doStart(get_opts(), how);
+                } catch (hash<ExceptionInfo> ex) {
+                    rc = ex.err;
+                    clear_thread_cancel();
+                    stderr.printf("%s: %s\n", ex.err, ex.desc);
+                }
+                result.push(rc);
+                result.push(num_threads() - threads);
+                result.push(descriptors() - fds);
+                # the main thread does not wait for a signal that does not come if the start ended too early; it
+                # holds the lock of its own File objects while it reads, so that this thread needs others
+                signal_ready.write("x");
+                signal_finalize.write("x");
+            } while (repeat && repeat.get());
+        }();
+    }
+
+    #! Starts a process that would run for an hour
+    private string doStart(hash<auto> opts, string how) {
+        if (how == "limit") {
+            Program p(PO_NEW_STYLE | PO_NO_INHERIT_USER_CLASSES | PO_NO_INHERIT_GLOBAL_VARS);
+            p.loadModule("process");
+            p.parse("Process sub start(hash<auto> opts) {
+                return new Process('/bin/sh', ('-c', 'echo hi; exec sleep 3600'), opts); }", "start");
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(True);
+            sm.setWallTimeLimit(limit);
+            p.setSandboxManager(sm);
+            Process proc = p.callFunction("start", opts);
+            proc.terminate();
+        } else if (how == "run-cancel") {
+            try {
+                Process::run("/bin/sh", ("-c", "echo hi; exec sleep 3600"), opts);
+            } catch (hash<ExceptionInfo> ex) {
+                if (*InputStream input = opts.stdin) {
+                    clear_thread_cancel();
+                    # the stream belongs to this thread again, and nothing has been read from it
+                    report("stream", input.read(10).toString());
+                }
+                rethrow;
+            }
+        } else {
+            Process proc("/bin/sh", ("-c", "echo hi; exec sleep 3600"), opts);
+            proc.terminate();
+        }
+        return "started";
+    }
+
+    private heldStart(string thread, string how) {
+        hold(thread);
+        Queue result();
+        Queue repeat();
+        int tid = startInBackground(result, hash<auto> sub () { return getOptions(thread); }, how, repeat);
+        # the thread of the module is held: the start cannot be completed
+        while (ready.readBinary(1).toString() == "x") {
+            # the start ended before the thread of the module came to the place where it is held; this can only be the
+            # time limit on a slow host: once more with a longer one
+            if (how != "limit" || limit >= MaxLimit) {
+                repeat.push(False);
+                throw "START-ENDED-ERROR", sprintf("the start ended before the thread was held: %y", result.get());
+            }
+            while (finalize.readBinary(1).toString() != "x") {
+            }
+            result.clear();
+            remove pid;
+            limit *= 4;
+            repeat.push(True);
+        }
+        repeat.push(False);
+        if (how == "cancel" || how == "run-cancel") {
+            cancel_thread(tid, "start test");
+        }
+        if (how != "none") {
+            # the start has given up, and the threads are about to be joined
+            finalize.readBinary(1);
+        }
+        report("early", result.size());
+        go.write("g");
+        report("result", result.get());
+        report("threads_left", result.get());
+        report("descriptors_left", result.get());
+        noHold();
+        report("pid_known", pid > 0);
+        report("child_left", Process::checkPid(pid));
+    }
+
+    #! A process whose first output arrives before the I/O thread runs is started; the output stream starts a process
+    private writeStarts() {
+        StartingStream out(new Counter(1));
+        string path = dir.path + "/written";
+        mkfifo(path);
+        hash<auto> opts = {
+            "stdout": out,
+            # returns when the child has written its output
+            "on_success": sub (hash<auto> e) {
+                File f();
+                f.open2(path, O_RDONLY);
+                f.readBinary(1);
+            },
+        };
+        Process p("/bin/sh", ("-c", sprintf("echo hi; echo x > %s", path)), opts);
+        p.wait();
+        report("result", "started");
+        report("inner", out.exit_code ?? out.err);
+    }
+
+    #! The start is cancelled while the output stream, on the I/O thread, starts a process
+    private writeStartsCancel() {
+        # the stream belongs to the thread that starts the process
+        *StartingStream out;
+        Counter entered(1);
+        hold("stdin");
+        Queue result();
+        int tid = startInBackground(result, hash<auto> sub () {
+            out = new StartingStream(entered);
+            hash<auto> opts = getOptions("stdin");
+            opts.stdout = out;
+            return opts;
+        }, "cancel");
+        ready.readBinary(1);
+        entered.waitForZero();
+        cancel_thread(tid, "start test");
+        finalize.readBinary(1);
+        noHold();
+        go.write("g");
+        report("result", result.get());
+        report("inner", out.exit_code ?? out.err);
+        report("child_left", Process::checkPid(pid));
+    }
+}

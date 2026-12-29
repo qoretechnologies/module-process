@@ -161,6 +161,31 @@ public:
     ConstructorSerializerHelper& operator=(const ConstructorSerializerHelper&) = delete;
 };
 
+// starts a process for a new Process object; if the start fails, also if it is cancelled or runs into a time limit,
+// the background threads have ended and the child has been ended and collected when the call returns
+static void start_process(QoreObject* self, const char* command, const QoreListNode* arguments,
+        const QoreHashNode* options, ExceptionSink* xsink) {
+    ReferenceHolder<ProcessPriv> priv(xsink);
+    try {
+        {
+            ConstructorSerializerHelper csh;
+            priv = new ProcessPriv(command, arguments, options, xsink);
+        }
+        if (*xsink) {
+            // constructor_serializer is not held while the threads are joined: an output stream given can be starting
+            // a process in the I/O thread
+            priv->finalizeStreams(xsink);
+            ConstructorSerializerHelper csh;
+            priv->releaseProcess();
+            return;
+        }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
+        return;
+    }
+    self->setPrivate(CID_PROCESS, priv.release());
+}
+
 // the child fork handler of constructor_serializer (see QoreForkHandler.h): the lock is held while the launch
 // callbacks (user code) run and during releaseProcess(), so fork() does not wait for
 // it (QFR_MODULE_RESET); the child initializes it again, unlocked, and takes it again as often as the forking thread
@@ -226,37 +251,6 @@ void notify_reaper_shrink_fifo(const char* path, size_t remaining) noexcept {
         ssize_t n = ::write(fd, &b, 1);
         (void)n;
         ::close(fd);
-    }
-}
-
-// Test-only hold point ("ready_fifo:go_fifo"): writes 1 byte non-blockingly to ready_fifo and blocks reading
-// 1 byte from go_fifo so tests can deterministically verify that defer_process_priv_destroy() does not return
-// before the reaper has registered and attached to QoreProgram (qore#8900 fu5).
-void wait_reaper_attach_hold_point(const std::string& spec) {
-    if (spec.empty()) {
-        return;
-    }
-    size_t sep = spec.find(':');
-    if (sep == std::string::npos || sep == 0 || sep + 1 >= spec.size()) {
-        return;
-    }
-    std::string ready_path = spec.substr(0, sep);
-    std::string go_path = spec.substr(sep + 1);
-    int rfd = ::open(ready_path.c_str(), O_WRONLY | O_NONBLOCK);
-    if (rfd >= 0) {
-        char b = 'r';
-        ssize_t n = ::write(rfd, &b, 1);
-        (void)n;
-        ::close(rfd);
-    }
-    int gfd = ::open(go_path.c_str(), O_RDONLY);
-    if (gfd >= 0) {
-        char b = 0;
-        ssize_t n;
-        do {
-            n = ::read(gfd, &b, 1);
-        } while (n < 0 && errno == EINTR);
-        ::close(gfd);
     }
 }
 
@@ -364,7 +358,7 @@ void deferred_reaper_worker(DeferredReaperState* st) noexcept {
                 is_reg = true;
             }
 
-            wait_reaper_attach_hold_point(item->priv->getTestReaperAttachFifo());
+            process_test_hold_point(item->priv->getTestReaperAttachFifo());
 
             {
                 ExceptionSink pgm_xs;
@@ -924,6 +918,11 @@ on_success: {name: "on_success", exe: "/opt/local/libexec/gnubin/true", pid: 493
       @ref Qore::fork() "fork()", its methods raise \c PROCESS-FORK-ERROR, since its child process and the thread
       that reads its output belong to the parent, and deleting it there neither waits for that thread nor stops the
       parent's child process.  New Process objects can be made in the child.
+    - If the thread that starts a process is cancelled or runs into a time limit of its sandbox before the constructor
+      returns, the constructor raises that error, and the child process, if it had been started, is killed.  The
+      constructor returns after an output stream call that is running in the I/O thread has returned.  For this reason,
+      a start that fails in a launch callback of another process waits for itself if its own output stream is starting a
+      process at that time, since processes are started one after the other.
  */
 qclass Process [dom=EXTERNAL_PROCESS; arg=ProcessPriv* priv; ns=Qore::Process];
 
@@ -959,12 +958,7 @@ Process::constructor(int pid) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command) [flags=NAMED_ARGS] {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), 0, 0, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), nullptr, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -980,12 +974,7 @@ Process::constructor(string command) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command, hash<auto> options) {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), 0, options, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), nullptr, options, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1000,12 +989,7 @@ Process::constructor(string command, hash<auto> options) {
     \c boost::process
  */
 Process::constructor(string command, softlist<softstring> arguments) {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), arguments, 0, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), arguments, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1025,12 +1009,7 @@ Process::constructor(string command, softlist<softstring> arguments) {
     \c boost::process
 */
 Process::constructor(string command, softlist<softstring> arguments, hash<auto> options) [flags=NAMED_ARGS] {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), arguments, options, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), arguments, options, xsink);
 }
 
 //! Copy method - instance of this class cannot be copied.

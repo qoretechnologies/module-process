@@ -137,10 +137,20 @@ DLLLOCAL int process_priv_register_fork_handlers();
 //! Removes the fork handlers registered with process_priv_register_fork_handlers()
 DLLLOCAL void process_priv_unregister_fork_handlers();
 
+//! Test-only hold point ("ready_fifo:go_fifo"): writes one byte (non-blocking) to ready_fifo and blocks until it has
+//! read one byte from go_fifo
+DLLLOCAL void process_test_hold_point(const std::string& spec);
+
 class ProcessPriv : public AbstractPrivateData {
 public:
     DLLLOCAL ProcessPriv(pid_t pid, ExceptionSink* xsink);
 
+    //! Starts a process
+    /** If an exception is raised, the background threads can be running, the streams given can still be assigned to
+        them, and the child can be running: the caller calls finalizeStreams() without the lock that serializes the
+        starts, since the threads can run Qore code that waits for it, and then releases the object, which ends the
+        child.
+    */
     DLLLOCAL ProcessPriv(const char* command, const QoreListNode* arguments, const QoreHashNode* opts, ExceptionSink* xsink);
 
     //! Joins the background I/O and stdin-feeder threads and rethrows any pending background exceptions
@@ -376,6 +386,11 @@ private:
     DLLLOCAL size_t prepareStdinBuffer();
 
     DLLLOCAL void prepareClosures();
+
+    //! Waits for the process started by run() and returns the result of run()
+    /** If an exception is raised, the child can still be running, and the streams given can still be in use
+    */
+    DLLLOCAL QoreHashNode* getRunResult(int64 timeout_ms, ExceptionSink* xsink);
 
     DLLLOCAL void launchChild(ExceptionSink* xsink,
             boost::filesystem::path p,
@@ -1230,6 +1245,13 @@ private:
     std::string test_reaper_attach_fifo;
     //! read once at construction from QORE_PROCESS_TEST_REAPER_SHRINK_FIFO, for tests only
     std::string test_reaper_shrink_fifo;
+
+    //! Optional "io:ready_fifo:go_fifo" or "stdin:ready_fifo:go_fifo" hold point before the thread signals its start;
+    //! read once at construction from QORE_PROCESS_TEST_START_HOLD, for tests only
+    std::string test_start_hold;
+
+    //! Test hook: holds the calling thread at @ref test_start_hold if it is set for the given thread ("io", "stdin")
+    DLLLOCAL void testStartHold(const char* thread) const;
 
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();
