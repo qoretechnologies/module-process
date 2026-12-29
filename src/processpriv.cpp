@@ -1971,14 +1971,14 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                     }
                                     break;
                                 }
-                                if (n < 0) {
-                                    // Guard against a C++ InputStream returning < 0 without setting xsink
+                                if (n < 0 || n > static_cast<int64>(buf.size())) {
+                                    // Guard against a C++ InputStream returning a number that is not possible
                                     // (Qore InputStream subclasses return *binary via InputStreamWrapper
-                                    // and cannot return a negative byte count).
+                                    // and cannot return one).
                                     ExceptionSink pxs;
                                     pxs.raiseException("PROCESS-IO-ERROR",
                                         "stdin InputStream::readNonBlock() returned " QLLD
-                                        " without raising an exception", n);
+                                        " bytes with a limit of " QLLD, n, static_cast<int64>(buf.size()));
                                     bg_xsink.take(pxs);
                                     break;
                                 }
@@ -2017,11 +2017,11 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                         }
                                         break;
                                     }
-                                    if (n < 0) {
+                                    if (n < 0 || n > static_cast<int64>(buf.size())) {
                                         ExceptionSink pxs;
                                         pxs.raiseException("PROCESS-IO-ERROR",
                                             "stdin InputStream::readNonBlock() returned " QLLD
-                                            " without raising an exception", n);
+                                            " bytes with a limit of " QLLD, n, static_cast<int64>(buf.size()));
                                         bg_xsink.take(pxs);
                                         break;
                                     }
@@ -2085,11 +2085,11 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                                     }
                                     break;
                                 }
-                                if (n < 0) {
+                                if (n < 0 || n > static_cast<int64>(buf.size())) {
                                     ExceptionSink pxs;
                                     pxs.raiseException("PROCESS-IO-ERROR",
                                         "stdin InputStream::read() returned " QLLD
-                                        " without raising an exception", n);
+                                        " bytes with a limit of " QLLD, n, static_cast<int64>(buf.size()));
                                     bg_xsink.take(pxs);
                                     break;
                                 }
