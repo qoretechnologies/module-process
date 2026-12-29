@@ -44,6 +44,7 @@ class SystemMemoryTest inherits QUnit::Test {
         addTestCase("cgroup v1", \v1Test());
         addTestCase("no limit", \noLimitTest());
         addTestCase("a sandbox that denies a file", \sandboxTest());
+        addTestCase("the files that a sandbox must allow", \sandboxFilesTest());
         addTestCase("a real control group", \realTest());
         set_return_value(main());
     }
@@ -243,6 +244,25 @@ class SystemMemoryTest inherits QUnit::Test {
         foreach string file in (("max", "current", "stat")) {
             assertEq(("FILESYSTEM-ACCESS-DENIED",), runFixture(("denied", V2 + "/memory." + file)), file);
         }
+    }
+
+    #! each file of the proc file system must be allowed by name (qoretechnologies/qore#9106)
+    sandboxFilesTest() {
+        start("0::/\n");
+        group2("", Limit, 990 * MiB, {"inactive_file": 900 * MiB});
+        string result = sprintf("%d %d", 910 * MiB, Limit);
+        list<string> files = ("/proc/meminfo", "/proc/self/cgroup", V2);
+        assertEq((result,), runFixture(("allowed",) + files), "all files are allowed");
+        foreach string file in (files) {
+            assertEq(("FILESYSTEM-ACCESS-DENIED",), runFixture(("allowed",) + (select files, $1 != file)),
+                "not allowed: " + file);
+        }
+        # the default policy alone: Qore before #9106 includes the proc file system in it, so the expected result
+        # follows Qore's own answer for another file there
+        list<string> lines = runFixture("default");
+        assertEq(2, lines.size());
+        assertEq({"included": result, "not included": "FILESYSTEM-ACCESS-DENIED"}{lines[0]}, lines[1],
+            "the proc file system is " + lines[0] + " in the default policy");
     }
 
     #! the file cache and memory really in use in a group with a limit

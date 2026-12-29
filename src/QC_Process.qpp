@@ -1998,6 +1998,8 @@ static *string Process::searchPath(string command, hash<auto> options) [flags=NA
       \c PROCESS-GETMEMORYINFO-UNSUPPORTED-ERROR exception is thrown
     - on MacOS the memory of another process cannot be read unless the calling process has root privileges or the
       process has the \c "com.apple.system-task-ports" entitlement
+    - On Linux, a sandbox must allow <tt>/proc/PID/statm</tt> and <tt>/proc/PID/smaps_rollup</tt> to be read by name;
+      see @ref process_proc_files
 
     @see HAVE_PROCESS_GETMEMORYINFO
 */
@@ -2022,6 +2024,8 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo() {
     - on MacOS the memory of another process cannot be read unless the calling process has root privileges or the
       process has the \c "com.apple.system-task-ports" entitlement
     - a zombie has no memory: every value is 0
+    - On Linux, a sandbox must allow <tt>/proc/PID/statm</tt> and <tt>/proc/PID/smaps_rollup</tt> to be read by name;
+      see @ref process_proc_files
 
     @see HAVE_PROCESS_GETMEMORYINFO
 */
@@ -2040,8 +2044,10 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     @throw PROCESS-CHECKPID-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
 
-    @note this method has been implemented for Unix and Unix-like systems only; on all other platforms a
-    \c PROCESS-CHECKPID-UNSUPPORTED-ERROR exception is thrown
+    @note
+    - this method has been implemented for Unix and Unix-like systems only; on all other platforms a
+      \c PROCESS-CHECKPID-UNSUPPORTED-ERROR exception is thrown
+    - On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_CHECKPID
@@ -2084,6 +2090,8 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
 
     @throw PROCESS-WAITFORTERMINATION-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_WAITFORTERMINATION
@@ -2131,6 +2139,8 @@ static list<float> Process::getLoadAvg() [flags=RET_VALUE_ONLY] {
     this method on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process's descriptors cannot be read in the current sandbox
 
+    @note On Linux, a sandbox must allow <tt>/proc/PID/fd</tt> to be read by name; see @ref process_proc_files
+
     @see
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
 */
@@ -2144,6 +2154,8 @@ static int Process::getDescriptorCount(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS
     @throw PROCESS-GETDESCRIPTORCOUNT-ERROR an error occurred getting the descriptor count
     @throw PROCESS-GETDESCRIPTORCOUNT-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID/fd</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
@@ -2271,7 +2283,9 @@ printf("CPU time: user=%.2f sys=%.2f\n", usage.user_time, usage.system_time);
     @throw PROCESS-GETRESOURCEUSAGE-UNSUPPORTED-ERROR if getting resource usage for arbitrary PIDs
         is not supported on this platform (only supported on Linux)
 
-    @note On Linux, this reads from /proc/PID/stat.  Not all fields are available.
+    @note
+    - On Linux, this reads from /proc/PID/stat.  Not all fields are available.
+    - On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 */
 static hash<ResourceUsageInfo> Process::getResourceUsage(int pid) [flags=NAMED_ARGS] {
     return ProcessPriv::getResourceUsage(pid, xsink);
@@ -2291,8 +2305,10 @@ printf("Child processes: %y\n", children);
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
 
-    @note On Linux, this reads the children of every thread of the process (/proc/PID/task/TID/children) if
-    available, otherwise scans /proc
+    @note
+    - On Linux, this reads the children of every thread of the process (/proc/PID/task/TID/children) if
+      available, otherwise scans /proc
+    - On Linux, a sandbox must allow <tt>/proc/PID/task</tt> to be read by name; see @ref process_proc_files
 */
 list<int> Process::getChildPids() {
     return priv->getChildPids(xsink);
@@ -2313,6 +2329,8 @@ printf("My child processes: %y\n", children);
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
     @throw FILESYSTEM-ACCESS-DENIED \c /proc cannot be read in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID/task</tt> to be read by name; see @ref process_proc_files
 */
 static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     return ProcessPriv::getChildPids(pid, xsink);
@@ -2358,6 +2376,8 @@ p.terminateTree();  # kills bash and both sleep processes
     @throw PROCESS-TERMINATE-ERROR in case of error terminating the process, or if the processes of the system
     cannot be listed
     @throw FILESYSTEM-ACCESS-DENIED \c /proc cannot be read in the current sandbox (Linux)
+
+    @note On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 */
 bool Process::terminateTree() {
     return priv->terminateTree(xsink);
@@ -2510,8 +2530,10 @@ bool same = Process::checkPid(pid) && Process::getStartTime(pid) == start;
     @throw PROCESS-GETSTARTTIME-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
 
-    @note unlike a wall-clock start time derived from the boot time (as <tt>ps -o lstart</tt> shows it on Linux), the
-    value does not move when the system clock is adjusted
+    @note
+    - unlike a wall-clock start time derived from the boot time (as <tt>ps -o lstart</tt> shows it on Linux), the
+      value does not move when the system clock is adjusted
+    - On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETSTARTTIME
 
@@ -2543,6 +2565,7 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
       \c Z and the parent, group, user and start time that it had; on macOS its name is its short name (at most 16
       bytes), as the kernel keeps no other for it; the same applies on macOS to a process of another user, unless the
       caller is root
+    - On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETINFO
 
@@ -2562,6 +2585,8 @@ hash<ProcessInfo> me = Process::getInfo();
 
     @throw PROCESS-GETINFO-ERROR the process cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETINFO
 
@@ -2584,6 +2609,8 @@ int parent = Process::getParentPid(pid);
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETINFO
@@ -2609,6 +2636,8 @@ bool codex = Process::getName(pid) == "codex";
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETINFO
@@ -2641,6 +2670,7 @@ printf("Current process: %s\n", cmdline);
     - On all platforms, returns the full command line with arguments separated by spaces
     - On macOS, may require elevated privileges to read command lines of other users' processes
     - On FreeBSD/DragonFly/NetBSD/OpenBSD, requires the kvm library
+    - On Linux, a sandbox must allow <tt>/proc/PID/cmdline</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETCOMMANDLINE
 
@@ -2722,6 +2752,8 @@ int workers = info.available / (2 * 1024 * 1024 * 1024);
       readable \c memory.stat, the whole file cache counts as used
     - On macOS, a memory limit of the current process (a jetsam limit, as set by \c launchd, for example) is
       returned in \c limit, and the memory remaining under it limits \c available
+    - On Linux, a sandbox must allow <tt>/proc/meminfo</tt> and <tt>/proc/self/cgroup</tt> to be read by name; see
+      @ref process_proc_files
 
     @see HAVE_PROCESS_GETSYSTEMMEMORYINFO
 
@@ -2788,6 +2820,7 @@ if (pids) {
       listening sockets; only LISTEN-state sockets are matched
     - On FreeBSD/DragonFly, this uses sysctl KERN_PROC_FILEDESC to enumerate file descriptors
     - May require elevated privileges to see sockets of other users' processes
+    - On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETPIDSFORPORT
 
@@ -2820,6 +2853,7 @@ if (pids) {
     - On macOS, this uses native libproc APIs to enumerate process file descriptors and match Unix socket paths
     - On FreeBSD/DragonFly, this uses sysctl KERN_PROC_FILEDESC to enumerate file descriptors
     - May require elevated privileges to see sockets of other users' processes
+    - On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETPIDSFORUNIXSOCKET
 

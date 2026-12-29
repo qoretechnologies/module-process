@@ -28,6 +28,38 @@ The %process module provides an API to manage system processes. It can be used t
     - @anchor process_license @subpage process_licenseguide
     - @anchor process_relnotes @subpage process_relnotesguide
 
+    @section process_proc_files Sandboxes and the proc File System
+
+On Linux, the following methods of @ref Qore::Process::Process "Process" read files of the \c proc file system.  The
+default filesystem policy of a @ref sandboxing "sandbox" does not include these files, as they describe processes and
+the host: the host must allow them by name.  A path allows everything below it, so <tt>"/proc"</tt> allows them all.
+
+@code{.py}
+SandboxManager sm();
+# for Process::getSystemMemoryInfo()
+sm.addFilesystemAllowedPath("/proc/meminfo", QSEC_READ);
+sm.addFilesystemAllowedPath("/proc/self/cgroup", QSEC_READ);
+@endcode
+
+|!Method|!Files to allow|!If they are not allowed
+|getSystemMemoryInfo()|\c /proc/meminfo, \c /proc/self/cgroup|\c FILESYSTEM-ACCESS-DENIED
+|getStartTime(), getInfo(), getParentPid(), getName()|\c /proc/PID|\c FILESYSTEM-ACCESS-DENIED
+|getCommandLine()|\c /proc/PID/cmdline|\c FILESYSTEM-ACCESS-DENIED
+|getDescriptorCount()|\c /proc/PID/fd|\c FILESYSTEM-ACCESS-DENIED
+|getChildPids()|\c /proc/PID/task|\c FILESYSTEM-ACCESS-DENIED
+|terminateTree()|\c /proc|\c FILESYSTEM-ACCESS-DENIED
+|getMemorySummaryInfo()|\c /proc/PID/statm, \c /proc/PID/smaps_rollup|\c PROCESS-GETMEMORYINFO-ERROR
+|getResourceUsage() of another process|\c /proc/PID/stat|\c PROCESS-GETRESOURCEUSAGE-ERROR
+|getPidsForPort(), getPidsForUnixSocket()|\c /proc|an empty list, as if no process had the socket
+|checkPid(), waitForTermination()|\c /proc/PID/stat|a zombie is taken for a running process
+
+Kernels without \c smaps_rollup or the \c children files in \c /proc/PID/task need \c /proc/PID/smaps or \c /proc
+instead.  With only \c /proc/net allowed, getPidsForPort() and getPidsForUnixSocket() throw
+\c FILESYSTEM-ACCESS-DENIED for a socket that exists.
+
+With a memory limit, getSystemMemoryInfo() also reads files of the control group in \c /sys/fs/cgroup, which are not
+files of the \c proc file system.  getExecutablePath() needs read access to the program file only.
+
     @section process_test_settings Test-Only Environment Variables
 
 The module's own tests read the following environment variables when a

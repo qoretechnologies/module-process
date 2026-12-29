@@ -21,6 +21,8 @@
       @ref Qore::Process::ProcessOutputStream "ProcessOutputStream" refuse a second call while one is running with
       \c STREAM-IN-USE-ERROR; this includes @ref Qore::Process::ProcessOutputStream::close() "close()" while a write
       waits for the process
+    - documented the files of the \c proc file system that a sandbox must allow by name on Linux, and what each method
+      does without them; see @ref process_proc_files
 
     @section process_v2_3 process v2.3
     - On Linux, \c available in the return value of
