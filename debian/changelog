@@ -1,3 +1,11 @@
+qore-process-module (2.4.0~git20261229.1+ds-0qore1~ubuntu26.04) resolute; urgency=medium
+
+  * Align the Debian package version with the 2.4.0 module release
+    (Process::checkPid(), Process::getSystemMemoryInfo() cgroup accounting,
+    linear buffered child I/O and closeStdin() timeout, stdin stream byte check).
+
+ -- David Nichols <david@qore.org>  Tue, 29 Dec 2026 09:00:00 +0000
+
 qore-process-module (2.2.0~git20261004.1+ds-0qore1~ubuntu26.04) resolute; urgency=medium
 
   * Align the package version with the 2.2.0 module and release notes.
