@@ -173,6 +173,12 @@ class CallbackOutputStream inherits OutputStream {
     }
 }
 
+#! codes of the exceptions of an input stream
+enum StreamErrorCode {
+    Cancelled = "THREAD-CANCELLED",
+    Other = "OTHER-ERROR",
+}
+
 class CallbackInputStream inherits InputStream {
     private {
         code<*binary(int)> cb;
@@ -204,6 +210,8 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
             \testSelfJoinWaitFromOutputStream());
         addTestCase("self-join wait() from InputStream::read() raises PROCESS-WAIT-ERROR",
             \testSelfJoinWaitFromInputStream());
+        addTestCase("an exception of any code from InputStream::read() after the child has exited",
+            \testInputStreamExceptionCodes());
         addTestCase("B1: delete Process from OutputStream::write() does not abort",
             \testDeleteFromOutputStream());
         addTestCase("B1: delete Process from InputStream::read() does not abort",
@@ -410,6 +418,36 @@ class ConcurrentWriteWaitTest inherits QUnit::Test {
                 sprintf("self-join wait() from InputStream raises PROCESS-WAIT-ERROR (timed=%y)", timed));
             assertEq(0, p.exitCode(), sprintf("child exited 0 (timed=%y)", timed));
             assertEq("payload", p.readStdout(1024), sprintf("payload echoed (timed=%y)", timed));
+        }
+    }
+
+    # the stream waits for data until the end of the child cancels its thread, and then throws its own exception
+    testInputStreamExceptionCodes() {
+        foreach auto code in ("E1", "STREAM-ERROR", StreamErrorCode::Cancelled, StreamErrorCode::Other, 5) {
+            string label = sprintf("%s %y", code.type(), code);
+            Counter reading(1);
+            bool cancelled = False;
+            InputStream s = new CallbackInputStream(*binary sub (int limit) {
+                Queue q();
+                reading.dec();
+                try {
+                    q.get();
+                } catch (hash<ExceptionInfo> ex) {
+                    cancelled = ex.err == "THREAD-CANCELLED";
+                }
+                throw code, "from the stream";
+            });
+            Process p("cat", (), {"stdin": s});
+            reading.waitForZero();
+            *hash<ExceptionInfo> ex;
+            try {
+                p.terminate();
+                p.wait();
+            } catch (hash<ExceptionInfo> ex0) {
+                ex = ex0;
+            }
+            assertTrue(cancelled, label);
+            assertEq(code === StreamErrorCode::Cancelled ? NOTHING : "from the stream", ex.desc, label);
         }
     }
 

@@ -2001,11 +2001,9 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                             if (!m_stdin_stop.load(std::memory_order_acquire)) {
                                 return false;
                             }
-                            QoreValue err = xs.getExceptionErr();
-                            if (err.getType() == NT_STRING) {
-                                return !strcmp(err.get<const QoreStringNode>()->c_str(), "THREAD-CANCELLED");
-                            }
-                            return false;
+                            // an input stream can raise an exception with any value as its code
+                            QoreStringDataHelper err(xs.getExceptionErr());
+                            return err && !strcmp(err.c_str(), "THREAD-CANCELLED");
                         };
 
                         std::vector<char> buf(16384);
