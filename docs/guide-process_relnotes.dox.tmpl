@@ -22,6 +22,8 @@
       the method raises for an invalid one
     - an internal error of a background thread ends the start of a process with \c PROCESS-CONSTRUCTOR-ERROR, or is
       raised by @ref Qore::Process::Process::wait() "Process::wait()" if it comes later
+    - on Linux, getPidsForPort() and getPidsForUnixSocket() raise \c FILESYSTEM-ACCESS-DENIED in a sandbox that does
+      not allow \c /proc to be read, and checkPid() and waitForTermination() know an ended child without it
 
     @section process_v2_4 process v2.4
     - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing

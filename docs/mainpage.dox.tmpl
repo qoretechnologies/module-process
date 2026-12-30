@@ -50,12 +50,11 @@ sm.addFilesystemAllowedPath("/proc/self/cgroup", QSEC_READ);
 |terminateTree()|\c /proc|\c FILESYSTEM-ACCESS-DENIED
 |getMemorySummaryInfo()|\c /proc/PID/statm, \c /proc/PID/smaps_rollup|\c PROCESS-GETMEMORYINFO-ERROR
 |getResourceUsage() of another process|\c /proc/PID/stat|\c PROCESS-GETRESOURCEUSAGE-ERROR
-|getPidsForPort(), getPidsForUnixSocket()|\c /proc|an empty list, as if no process had the socket
-|checkPid(), waitForTermination()|\c /proc/PID/stat|a zombie is taken for a running process
+|getPidsForPort(), getPidsForUnixSocket()|\c /proc|\c FILESYSTEM-ACCESS-DENIED
+|checkPid(), waitForTermination()|\c /proc/PID/stat|a zombie of another parent is taken for a running process
 
 Kernels without \c smaps_rollup or the \c children files in \c /proc/PID/task need \c /proc/PID/smaps or \c /proc
-instead.  With only \c /proc/net allowed, getPidsForPort() and getPidsForUnixSocket() throw
-\c FILESYSTEM-ACCESS-DENIED for a socket that exists.
+instead.
 
 With a memory limit, getSystemMemoryInfo() also reads files of the control group in \c /sys/fs/cgroup, which are not
 files of the \c proc file system.  getExecutablePath() needs read access to the program file only.

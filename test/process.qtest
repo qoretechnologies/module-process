@@ -182,6 +182,8 @@ public class Main inherits QUnit::Test {
         addTestCase("getInfo test", \getInfoTest());
         addTestCase("repeated run() test", \repeatedRunTest());
         addTestCase("sandbox test", \sandboxTest());
+        addTestCase("sockets in a sandbox without /proc", \sandboxSocketTest());
+        addTestCase("an ended child in a sandbox without /proc", \sandboxZombieTest());
         addTestCase("getExecutablePath test", \getExecutablePathTest());
         addTestCase("getSystemMemoryInfo test", \getSystemMemoryInfoTest());
         addTestCase("releaseFreeMemory test", \releaseFreeMemoryTest());
@@ -2709,6 +2711,84 @@ auto sub descriptors() { return Process::getDescriptorCount(getpid()); }
             assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("cmdline",), "/proc/PID/cmdline");
             assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("descriptors",), "/proc/PID/fd");
         }
+    }
+
+    #! Returns a program that may read no file outside the directory for temporary files, with the given functions
+    private Program getSandboxProgram(string code) {
+        SandboxManager sm();
+        sm.setFilesystemSandboxRoot(tmp_location());
+        Program p(PO_NO_CHILD_PO_RESTRICTIONS);
+        p.setSandboxManager(sm);
+        p.parse("%requires process\n" + code, "sandbox-test");
+        return p;
+    }
+
+    #! An empty list means that no process has the socket: a sandbox that does not allow /proc gives an error
+    sandboxSocketTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("the sockets are read from /proc on Linux only");
+        }
+        Program p = getSandboxProgram("
+list<int> sub port(int port) { return Process::getPidsForPort(port); }
+list<int> sub unix(string path) { return Process::getPidsForUnixSocket(path); }
+");
+        Socket s();
+        s.bind("localhost:0");
+        s.listen();
+        int port = s.getSocketInfo().port;
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("port", port), "a port in use");
+        s.close();
+        assertEq((), Process::getPidsForPort(port), "without a sandbox: no process has the port any more");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("port", port), "a port not in use");
+        assertThrows("PROCESS-GETPIDSFORPORT-ERROR", \p.callFunction(), ("port", 0), "an invalid port");
+
+        string path = tmp_location() + DirSep + "process-test-" + get_random_string() + ".sock";
+        assertThrows("FILESYSTEM-ACCESS-DENIED", \p.callFunction(), ("unix", path), "a socket that does not exist");
+        assertEq((), Process::getPidsForUnixSocket(path), "without a sandbox: no process has the socket");
+        assertThrows("PROCESS-GETPIDSFORUNIXSOCKET-ERROR", \p.callFunction(), ("unix", ""), "an empty path");
+    }
+
+    #! An ended child of this process is no running process, also if a sandbox does not allow its state to be read
+    sandboxZombieTest() {
+        if (PlatformOS != "Linux") {
+            testSkip("the state is read from /proc on Linux only");
+        }
+        Program p = getSandboxProgram("
+bool sub check(int pid) { return Process::checkPid(pid); }
+sub wait(int pid) { Process::waitForTermination(pid); }
+");
+        assertTrue(p.callFunction("check", getpid()), "this process");
+
+        # the background thread of the object is held once the child has ended, before it collects the end
+        string dir = make_tmp_dir("process-sandbox-");
+        string latch = dir + DirSep + "latch";
+        assertEq(0, mkfifo(latch));
+        on_exit {
+            unlink(latch);
+            rmdir(dir);
+        }
+        *Process child;
+        {
+            setenv("QORE_PROCESS_TEST_REAP_LATCH", latch);
+            on_exit unsetenv("QORE_PROCESS_TEST_REAP_LATCH");
+            child = new Process("sh", ("-c", "read x; exit 3"));
+        }
+        int pid = child.id();
+        assertTrue(p.callFunction("check", pid), "a running child");
+        child.closeStdin();
+        File f();
+        {
+            # returns when the background thread has opened the FIFO: the child has ended
+            f.open2(latch, O_WRONLY);
+            on_exit f.close();
+            assertFalse(p.callFunction("check", pid), "an ended child whose end has not been collected");
+            assertFalse(Process::checkPid(pid), "the same without a sandbox");
+            # returns at once
+            p.callFunction("wait", pid);
+        }
+        assertTrue(child.wait(60s), "the end is reported");
+        assertEq(3, child.exitCode(), "the end of the child was not collected by the check");
+        assertFalse(p.callFunction("check", pid), "a child whose end has been collected");
     }
 
     # an exception raised by an output stream on the background I/O thread is rethrown in the thread that waits for

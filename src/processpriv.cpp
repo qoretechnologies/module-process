@@ -4734,26 +4734,41 @@ QoreHashNode* ProcessPriv::getMemorySummaryInfo(int pid, ExceptionSink* xsink) {
 #if defined(__linux__)
 #include <cstdio>
 
+//! Returns true if the process is a child of this one that has ended and whose end has not been collected
+/** Used where /proc/<pid>/stat cannot be read; the end of the child is not collected here
+*/
+static bool is_ended_child(int pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    int rc;
+    while ((rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT)) == -1
+        && errno == EINTR) {
+    }
+    return !rc && info.si_pid == pid;
+}
+
 //! Check if a process has exited by reading /proc/<pid>/stat
 /** @return true for a zombie, dead task, or PID that disappeared during inspection;
-    false if its state cannot be established (including if /proc is unavailable)
+    false if its state cannot be established (if /proc is unavailable or may not be read, only the state of a child of
+    this process is known)
 */
 static bool hasExited(int pid) {
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
 
-    // a process that a sandbox does not allow to be inspected is not reported as a zombie
+    // a process that a sandbox does not allow to be inspected is not reported as a zombie unless it is a child of this
+    // process, whose end this process is told without the file
     if (!sandbox_allows_read(path)) {
-        return false;
+        return is_ended_child(pid);
     }
     FILE* f = fopen(path, "r");
     if (!f) {
-        if (errno == ENOENT || errno == ESRCH) {
+        if ((errno == ENOENT || errno == ESRCH) && kill(pid, 0) == -1 && errno == ESRCH) {
             // Another waiter can claim the zombie before unhashing its PID.
             // Recheck the PID: a missing /proc mount alone does not prove exit.
-            return kill(pid, 0) == -1 && errno == ESRCH;
+            return true;
         }
-        return false;
+        return is_ended_child(pid);
     }
 
     char buf[512];
@@ -6530,6 +6545,11 @@ QoreListNode* ProcessPriv::getPidsForPort(int port, ExceptionSink* xsink) {
         return nullptr;
     }
 
+    // checked first: an empty list means that no process has the port
+    if (check_sandbox_read("/proc", xsink)) {
+        return nullptr;
+    }
+
     char hex_port[16];
     snprintf(hex_port, sizeof(hex_port), "%04X", port);
 
@@ -6645,9 +6665,6 @@ QoreListNode* ProcessPriv::getPidsForPort(int port, ExceptionSink* xsink) {
     }
 
     // Scan /proc/<pid>/fd to find PIDs with matching socket inodes
-    if (check_sandbox_read("/proc", xsink)) {
-        return nullptr;
-    }
     DIR* procdir = opendir("/proc");
     if (!procdir) {
         xsink->raiseErrnoException("PROCESS-GETPIDSFORPORT-ERROR", errno, "cannot open /proc");
@@ -6923,6 +6940,11 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
         return nullptr;
     }
 
+    // checked first: an empty list means that no process has the socket
+    if (check_sandbox_read("/proc", xsink)) {
+        return nullptr;
+    }
+
     // Parse /proc/net/unix to find inode(s) for the target socket path
     std::unordered_map<std::string, bool> target_inodes;
 
@@ -7012,9 +7034,6 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
     }
 
     // Scan /proc/<pid>/fd to find PIDs with matching socket inodes
-    if (check_sandbox_read("/proc", xsink)) {
-        return nullptr;
-    }
     DIR* procdir = opendir("/proc");
     if (!procdir) {
         xsink->raiseErrnoException("PROCESS-GETPIDSFORUNIXSOCKET-ERROR", errno, "cannot open /proc");
