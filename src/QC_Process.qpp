@@ -121,6 +121,16 @@ DLLLOCAL extern const TypedHashDecl* hashdeclResourceUsageInfo;
 DLLLOCAL extern const TypedHashDecl* hashdeclSystemMemoryInfo;
 DLLLOCAL extern QoreEnumDecl* enumProcessSignalResult;
 
+// checks that a PID or a signal number given by a program fits in 32 bits: cut to an int, it would designate another
+// process or signal; returns -1 and raises an exception if not
+static int check_int_range(const char* err, const char* what, int64 value, ExceptionSink* xsink) {
+    if (value == static_cast<int>(value)) {
+        return 0;
+    }
+    xsink->raiseException(err, "%s " QLLD " does not fit in 32 bits", what, value);
+    return -1;
+}
+
 // returns the member of ProcessSignalResult for a ProcessSignalResultCode other than PSR_ERROR
 static QoreValue process_signal_result(int rc) {
     static const char* names[] = {"Sent", "Ended", "Unverifiable"};
@@ -818,9 +828,22 @@ p.wait();
       @ref ProcessOutputStream); calling @ref write() or @ref closeStdin() throws \c PROCESS-STREAM-ERROR.  Cannot be
       combined with \c stdin (\c PROCESS-OPTION-ERROR).  Available since process 2.2.
     - \c encoding: a string specifying the character encoding for string output from @ref readStdout() and
-      @ref readStderr() methods (default: \c "UTF-8").  When using a multi-byte encoding, partial characters at
-      read boundaries will be buffered and prepended to the next read.  For binary data or non-text output, use
-      a single-byte encoding like \c "ASCII" or the binary read methods instead.
+      @ref readStderr() methods (default: \c "UTF-8").  In a multi-byte encoding, a read returns only complete characters:
+      a character of which only the first bytes have arrived is returned by a later read.  For binary data or non-text
+      output, use a single-byte encoding like \c "ASCII", which is not checked, or the binary read methods instead.
+    - \c encoding_errors: a string that says what output that is not valid in a multi-byte \c encoding gives in
+      @ref readStdout() and @ref readStderr(), as for the other @ref encoding_errors "readers of text".  Available since
+      process 2.5.
+      - \c "raise" (the default): the valid text before the invalid bytes is returned first; the next read raises an
+        \c INVALID-ENCODING exception once and skips them, and the read after it returns the output that follows; the
+        number of exceptions depends on how the output arrives, as invalid bytes that arrive together give one
+      - \c "latin1": the string read is returned with all of its bytes and the encoding \c ISO-8859-1
+      - \c "keep": the string read is returned with all of its bytes and the encoding of the \c encoding option; most
+        string operations refuse text that is not valid in its encoding, so convert it before you work with it
+      - \c "replace": valid text is returned as it is, and each invalid part, also a character that is cut off by the end
+        of the output, is replaced with U+FFFD, or with <tt>?</tt> in an encoding that does not have this character.  The
+        string read is always valid, does not depend on how the output arrives, and no exception is raised, so this is the
+        value for logs and messages.  It also applies to bytes that are not \c "ASCII" in this encoding.
     - \c shell: if @ref Qore::True "True", the command will be executed through the system shell (\c /bin/sh on
       POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command string
       is passed to \c "sh -c command".  Default is @ref Qore::False "False".
@@ -940,6 +963,9 @@ qclass Process [dom=EXTERNAL_PROCESS; arg=ProcessPriv* priv; ns=Qore::Process];
       "hasVerifiedSignals()" returns @ref Qore::False "False"
  */
 Process::constructor(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-CONSTRUCTOR-ERROR", "PID", pid, xsink)) {
+        return;
+    }
     try {
         self->setPrivate(CID_PROCESS, new ProcessPriv(pid, xsink));
     } catch (const std::exception& ex) {
@@ -1235,6 +1261,14 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
     \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
+    the child is not affected by any of these three errors and can be waited for again
+
+    @note If the object is a local variable of the code that waits, that code only goes on after one of these three
+    errors when the child has ended, as the object waits for it when it is destroyed; call
+    @ref Qore::Process::Process::terminate() "terminate()" where the error is handled to go on at once
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
  */
@@ -1260,6 +1294,14 @@ printf("Sleep finished with code: %d\n", p.exitCode());
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-WAIT-ERROR if called from this process's own background I/O thread (e.g. an
     \c OutputStream::write() callback) or stdin feeder thread (e.g. an \c InputStream::read() callback)
+    @throw THREAD-CANCELLED the calling thread was cancelled while waiting
+    @throw PROGRAM-INTERRUPTED the @ref Qore::Program "Program" was interrupted while waiting
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox of the @ref Qore::Program "Program" was reached while waiting;
+    the child is not affected by any of these three errors and can be waited for again
+
+    @note If the object is a local variable of the code that waits, that code only goes on after one of these three
+    errors when the child has ended, as the object waits for it when it is destroyed; call
+    @ref Qore::Process::Process::terminate() "terminate()" where the error is handled to go on at once
 
     @note Any exceptions thrown in the background I/O thread (if a stream was used) are rethrown here
     if the process terminates in the timeout period
@@ -1443,6 +1485,9 @@ if (!p.wait(5s)) {
     - @ref Qore::Process::Process::hasVerifiedSignals() "hasVerifiedSignals()"
  */
 bool Process::sendSignal(int signal) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-SIGNAL-ERROR", "signal", signal, xsink)) {
+        return QoreValue();
+    }
     return priv->sendSignal(signal, xsink);
 }
 
@@ -1525,6 +1570,9 @@ if (p.sendVerifiedSignal(SIGTERM) == ProcessSignalResult::Sent && !p.wait(5s)) {
     @since process 2.2
  */
 enum<ProcessSignalResult> Process::sendVerifiedSignal(int sig) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-SIGNAL-ERROR", "signal", sig, xsink)) {
+        return QoreValue();
+    }
     int rc = priv->sendVerifiedSignal(sig, xsink);
     return rc == PSR_ERROR ? QoreValue() : process_signal_result(rc);
 }
@@ -1723,21 +1771,21 @@ ProcessOutputStream Process::getStdinStream() {
     @param timeout timeout in milliseconds; if 0 or negative, the method will return immediately if there is no data available
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw INVALID-ENCODING the output is not valid in its encoding; see the \c encoding_errors option
     @throw PROCESS-READ-ERROR in case of read error
     @throw PROCESS-STREAM-ERROR in case the \a stdout option was used with an \c OutputStream argument in the
     constructor()
 
     @returns string with data or NOTHING if no data is available; the length of the returned value can exceed the
-    byte length requested in case of buffered partial multi-byte characters
+    byte length requested if a single multi-byte character is longer
 
     @note
     - This method will throw a \c PROCESS-STREAM-ERROR if an \c OutputStream argument was used in the \a stdout
       option in the constructor()
-    - This class will attempt to provide complete character output in the output read methods; if the string encoding
-      used is a multibyte encoding (like the default, \c UTF-8), then any partial characters read at the end of string
-      will be saved in a temporary buffer and prepended to the next read call.  If invalid character data is read from
-      stdout or stderr, this can result in output being buffered and not returned.  In such cases use a
-      single-character encoding (like \c ASCII) or use the binary read methods instead.
+    - In a multi-byte encoding (like the default, \c UTF-8), only complete characters are returned: a character of
+      which only the first bytes have arrived stays in the buffer of the stream until the rest arrives, or until it is
+      read with a binary read method.  See the \c encoding_errors option in the @ref process_options "process options"
+      for output that is not valid in its encoding, including a character that is cut off by the end of the output.
  */
 *string Process::readStdout(int bytes, timeout timeout = 0) [flags=NAMED_ARGS] {
     if (bytes < 0)
@@ -1766,21 +1814,21 @@ ProcessOutputStream Process::getStdinStream() {
     @param timeout timeout in milliseconds; if 0 or negative, the method will return immediately if there is no data available
 
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
+    @throw INVALID-ENCODING the output is not valid in its encoding; see the \c encoding_errors option
     @throw PROCESS-READ-ERROR in case of read error
     @throw PROCESS-STREAM-ERROR in case the \a stderr option was used with an \c OutputStream argument in the
     constructor()
 
     @returns string with data or NOTHING if no data is available; the length of the returned value can exceed the
-    byte length requested in case of buffered partial multi-byte characters
+    byte length requested if a single multi-byte character is longer
 
     @note
     - This method will throw a \c PROCESS-STREAM-ERROR if an \c OutputStream argument was used in the \a stderr
       option in the constructor()
-    - This class will attempt to provide complete character output in the output read methods; if the string encoding
-      used is a multibyte encoding (like the default, \c UTF-8), then any partial characters read at the end of string
-      will be saved in a temporary buffer and prepended to the next read call.  If invalid character data is read from
-      stdout or stderr, this can result in output being buffered and not returned.  In such cases use a
-      single-character encoding (like \c ASCII) or use the binary read methods instead.
+    - In a multi-byte encoding (like the default, \c UTF-8), only complete characters are returned: a character of
+      which only the first bytes have arrived stays in the buffer of the stream until the rest arrives, or until it is
+      read with a binary read method.  See the \c encoding_errors option in the @ref process_options "process options"
+      for output that is not valid in its encoding, including a character that is cut off by the end of the output.
  */
 *string Process::readStderr(int bytes, timeout timeout = 0) [flags=NAMED_ARGS] {
     if (bytes < 0)
@@ -2009,6 +2057,9 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo() {
     @see HAVE_PROCESS_GETMEMORYINFO
 */
 static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETMEMORYINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getMemorySummaryInfo(pid, xsink);
 }
 
@@ -2020,6 +2071,7 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     user, which the calling process may not signal, is running too; a process that has ended but was not reaped (a
     zombie) is not
 
+    @throw PROCESS-CHECKPID-ERROR invalid PID, or \a pid does not fit in 32 bits
     @throw PROCESS-CHECKPID-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
 
@@ -2033,6 +2085,9 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     - @ref Process::running()
 */
 static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-CHECKPID-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::checkPid(pid, xsink);
 }
 
@@ -2040,7 +2095,8 @@ static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
 /**
     @param pid PID of the process to terminate
 
-    @throw PROCESS-TERMINATE-ERROR insufficient permissions to terminate process
+    @throw PROCESS-TERMINATE-ERROR insufficient permissions to terminate process, or \a pid is not positive or does not
+    fit in 32 bits
     @throw PROCESS-INVALID-PID invalid PID
     @throw PROCESS-TERMINATE-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
@@ -2059,6 +2115,9 @@ static bool Process::checkPid(int pid) [flags=NAMED_ARGS] {
     - @ref Process::terminate()
 */
 static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-TERMINATE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     ProcessPriv::terminate(pid, xsink);
 }
 
@@ -2067,6 +2126,7 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
     @param pid PID of the process to wait for; a process of another user, which the calling process may not signal,
     is waited for too
 
+    @throw PROCESS-WAITFORTERMINATION-ERROR invalid PID, or \a pid does not fit in 32 bits
     @throw PROCESS-WAITFORTERMINATION-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
 
@@ -2077,6 +2137,9 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
     - @ref Process::terminate()
 */
 static nothing Process::waitForTermination(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-WAITFORTERMINATION-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     ProcessPriv::waitForTermination(pid, xsink);
 }
 
@@ -2124,6 +2187,9 @@ static list<float> Process::getLoadAvg() [flags=RET_VALUE_ONLY] {
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
 */
 static int Process::getDescriptorCount(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETDESCRIPTORCOUNT-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getDescriptorCount(xsink, pid);
 }
 
@@ -2174,8 +2240,18 @@ if (!result.ok) {
 
     @throw PROCESS-CONSTRUCTOR-ERROR in case of error starting the process
     @throw PROCESS-SEARCH-PATH-ERROR in case the command is not found in PATH
+    @throw THREAD-CANCELLED the calling thread has been cancelled
+    @throw PROGRAM-INTERRUPTED the program has been interrupted
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
-    @note If the process times out, it will be terminated and the \c ok field will be @ref Qore::False "False"
+    @note
+    - If the process times out, it is killed with the other processes of its process group, such as those that a shell
+      started, and the \c ok field is @ref Qore::False "False"
+    - If the call ends with an exception, such as those of an interrupted wait, the process and the other processes of
+      its process group are killed, unlike with @ref Qore::Process::Process::wait() "wait()", which leaves the process
+      running
+    - The call returns only when a read of an input stream given in the \c stdin option has returned, also if the
+      process times out or the call ends with an exception
 */
 static hash<ProcessResult> Process::run(string command, *softlist<softstring> arguments, *hash<auto> options,
         timeout timeout = 0) [flags=NAMED_ARGS] {
@@ -2267,6 +2343,9 @@ printf("CPU time: user=%.2f sys=%.2f\n", usage.user_time, usage.system_time);
     - On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 */
 static hash<ResourceUsageInfo> Process::getResourceUsage(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETRESOURCEUSAGE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getResourceUsage(pid, xsink);
 }
 
@@ -2312,6 +2391,9 @@ printf("My child processes: %y\n", children);
     @note On Linux, a sandbox must allow <tt>/proc/PID/task</tt> to be read by name; see @ref process_proc_files
 */
 static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETCHILDPIDS-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getChildPids(pid, xsink);
 }
 
@@ -2385,8 +2467,12 @@ printf("Output: %s\n", result.stdout);
 
     @throw PROCESS-PIPELINE-ERROR if the pipeline is empty or invalid
     @throw PROCESS-CONSTRUCTOR-ERROR if any process fails to start
+    @throw THREAD-CANCELLED the calling thread has been cancelled
+    @throw PROGRAM-INTERRUPTED the program has been interrupted
+    @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
     @note
+    - If the call ends with an exception, such as those of an interrupted wait, the processes of the pipeline are killed
     - All processes in the pipeline are started concurrently
     - stderr from all processes is collected and combined in the result
     - The exit code in the result is from the last process in the pipeline
@@ -2519,6 +2605,9 @@ bool same = Process::checkPid(pid) && Process::getStartTime(pid) == start;
     @since process 2.2
 */
 static int Process::getStartTime(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETSTARTTIME-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getStartTime(pid, xsink);
 }
 
@@ -2551,6 +2640,9 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
     @since process 2.2
 */
 static hash<ProcessInfo> Process::getInfo(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getInfo(pid, xsink);
 }
 
@@ -2598,6 +2690,9 @@ int parent = Process::getParentPid(pid);
     @since process 2.2
 */
 static int Process::getParentPid(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getParentPid(pid, xsink);
 }
 
@@ -2625,6 +2720,9 @@ bool codex = Process::getName(pid) == "codex";
     @since process 2.2
 */
 static string Process::getName(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS;dom=EXTERNAL_INFO] {
+    if (check_int_range("PROCESS-GETINFO-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getName(pid, xsink);
 }
 
@@ -2656,6 +2754,9 @@ printf("Current process: %s\n", cmdline);
     @since process 2.1
 */
 static string Process::getCommandLine(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETCOMMANDLINE-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getCommandLine(pid, xsink);
 }
 
@@ -2702,6 +2803,9 @@ string exe = Process::getExecutablePath(pid);
     @since process 2.1
 */
 static string Process::getExecutablePath(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETEXECUTABLEPATH-ERROR", "PID", pid, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getExecutablePath(pid, xsink);
 }
 
@@ -2806,6 +2910,9 @@ if (pids) {
     @since process 2.1
 */
 static list<int> Process::getPidsForPort(int port) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
+    if (check_int_range("PROCESS-GETPIDSFORPORT-ERROR", "port", port, xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::getPidsForPort(port, xsink);
 }
 

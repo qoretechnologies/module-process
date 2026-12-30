@@ -4,6 +4,23 @@
 
     @tableofcontents
 
+    @section process_v2_5 process v2.5
+    - @ref Qore::Process::Process::readStdout() "Process::readStdout()" and
+      @ref Qore::Process::Process::readStderr() "Process::readStderr()" handle output that is not valid in its encoding as
+      the other @ref encoding_errors "readers of text" do, set with the new \c encoding_errors
+      @ref process_options "process option", and return the output after it; the two streams no longer share a buffer for
+      incomplete characters; the value \c "replace" returns only valid text, for logs and messages
+    - @ref Qore::Process::Process::wait() "Process::wait()", with or without a timeout, ends at once when the waiting
+      thread is cancelled, its program is interrupted or a time limit of its sandbox is reached, also for a child that
+      is not detached; an object that is a local variable of the waiting code still waits for the child when it is
+      destroyed, unless @ref Qore::Process::Process::terminate() "Process::terminate()" is called;
+      @ref Qore::Process::Process::run() "Process::run()" and
+      @ref Qore::Process::Process::pipeline() "Process::pipeline()" end their processes then
+    - @ref Qore::Process::Process::run() "Process::run()" with a timeout also ends the processes that a shell started for
+      the command
+    - A PID, a signal number, a port or a \c nice value that does not fit in 32 bits is refused with the exception that
+      the method raises for an invalid one
+
     @section process_v2_4 process v2.4
     - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing
       from the front of a contiguous buffer, making large writes to stdin and reads from stdout/stderr linear in

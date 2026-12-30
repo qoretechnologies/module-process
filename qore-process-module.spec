@@ -16,7 +16,7 @@
 %bcond_with system_boost
 %endif
 Name: qore-process-module
-Version: 2.4.0
+Version: 2.5.0
 Release: 1%{?dist}
 Summary: Child process control and system process information for Qore
 License: MIT AND BSL-1.0
@@ -111,6 +111,9 @@ python3 -B -W error test/run-process-state.py \
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Wed Dec 30 2026 David Nichols <david@qore.org> - 2.5.0-1
+- Update to the 2.5.0 module release.
+
 * Tue Dec 29 2026 David Nichols <david@qore.org> - 2.4.0-1
 - Align the package changelog with the 2.4.0 module release.
 

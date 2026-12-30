@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -408,7 +409,11 @@ private:
 
     DLLLOCAL void stopStdinFeeder();
 
-    DLLLOCAL QoreStringNode* getString(QoreStringNode* str);
+    class OutputBuffer;
+
+    //! Reads text for Process::readStdout() and Process::readStderr() (\a meth)
+    DLLLOCAL QoreStringNode* readText(OutputBuffer& buf, const char* meth, size_t n, int64 millis,
+            ExceptionSink* xsink);
 
     DLLLOCAL void getExitCode(ExceptionSink* xsink);
 
@@ -545,6 +550,42 @@ private:
                 dest->append(data, len);
             });
             return n;
+        }
+
+        //! Returns the size of the data that view() gives without a copy
+        DLLLOCAL size_t frontSize() const {
+            return m_blocks.empty() ? 0 : m_blocks.front().size() - m_head_offset;
+        }
+
+        //! Returns the first \a n bytes, which stay in the queue; there must be as many
+        /** @param n the number of bytes
+            @param copy gets the bytes if they are not in one block
+
+            @return the bytes, valid until the queue or \a copy is changed
+        */
+        DLLLOCAL const char* view(size_t n, std::vector<char>& copy) const {
+            assert(n <= m_size);
+            if (n <= frontSize()) {
+                return m_blocks.empty() ? "" : m_blocks.front().data() + m_head_offset;
+            }
+            copy.clear();
+            copy.reserve(n);
+            size_t offset = m_head_offset;
+            for (const std::vector<char>& block : m_blocks) {
+                size_t len = std::min(n - copy.size(), block.size() - offset);
+                copy.insert(copy.end(), block.data() + offset, block.data() + offset + len);
+                offset = 0;
+                if (copy.size() == n) {
+                    break;
+                }
+            }
+            return copy.data();
+        }
+
+        //! Removes the first \a n bytes, freeing each exhausted block immediately; there must be as many
+        DLLLOCAL void remove(size_t n) {
+            assert(n <= m_size);
+            consume(n, [](const char*, size_t) {});
         }
 
         //! Extracts up to \a n bytes into \a dest, moving the front block without copying when possible.
@@ -722,6 +763,21 @@ private:
         QoreObject* stream_obj = nullptr;
     };
 
+    //! What text that is not valid in its encoding gives; the values of the \c encoding_errors option
+    enum class InvalidText : unsigned char {
+        Raise,      //!< an INVALID-ENCODING exception
+        Latin1,     //!< the string is tagged ISO-8859-1
+        Keep,       //!< the string is tagged with the encoding of the output
+        Replace,    //!< a replacement character for each maximal invalid part
+    };
+
+    //! The result of a read of text
+    enum class TextRead : unsigned char {
+        None,       //!< there is no complete character
+        Text,       //!< text was read
+        Invalid,    //!< bytes that are not valid in the encoding were removed
+    };
+
     //! Thread-safe output buffer. Used for storing data from child process's stdout and stderr.
     class OutputBuffer final {
     public:
@@ -814,22 +870,51 @@ private:
             return doRead(dest, n);
         }
 
-        //! Read from the buffer to a Qore string and return instantly if there is no data.
-        DLLLOCAL size_t read(QoreString* dest, size_t n) {
+        //! Reads text from the buffer
+        /** Only complete characters are returned: a character of which only the first bytes have arrived stays in the
+            buffer until the rest arrives, so that a read of the other output stream, a read in another thread, or a
+            binary read cannot get or lose its bytes.
+
+            Text that is not valid in the encoding is handled as the text readers of Qore do: with \c Raise, the valid
+            text before it is returned first, and then the invalid bytes are removed from the buffer and reported once,
+            so that the output after them is read next.  When the output has ended, the first bytes of a character are
+            not valid, either.  With \c Replace, the text is always valid and does not depend on how the output
+            arrives; see takeReplacedText().
+
+            @param dest the string to append the text to; tagged ISO-8859-1 for text that is not valid with \c Latin1
+            @param enc the encoding of the text
+            @param n the maximum number of bytes to read; a single character is returned in any case
+            @param millis the time to wait for text in milliseconds; 0 or negative: do not wait
+            @param mode what text that is not valid in the encoding gives
+
+            @return what was read
+        */
+        DLLLOCAL TextRead readText(QoreString& dest, const QoreEncoding* enc, size_t n, int64 millis,
+                InvalidText mode) {
             // cannot be called if an output stream has been set already
             assert(!stream);
 
-            if (!dest || !n)
-                return 0;
+            if (!n) {
+                return TextRead::None;
+            }
 
-            //std::lock_guard<std::mutex> lock(m_mutex);
+            std::chrono::steady_clock::time_point until;
+            bool bounded = computeSteadyDeadline(millis, until);
             std::unique_lock<std::mutex> lock(m_mtx);
-
-            // return immediately if there is no data
-            if (m_buf.size() == 0)
-                return 0;
-
-            return doRead(dest, n);
+            while (true) {
+                TextRead rv = takeText(dest, enc, n, mode);
+                if (rv != TextRead::None || m_ended || millis <= 0) {
+                    return rv;
+                }
+                // wait until more data arrives, the output ends, or the timeout expires
+                const uint64_t seen = m_appends;
+                auto changed = [this, seen] { return m_appends != seen || m_ended; };
+                if (!bounded) {
+                    m_timeout_sync.wait(lock, changed);
+                } else if (!m_timeout_sync.wait_until(lock, until, changed)) {
+                    return TextRead::None;
+                }
+            }
         }
 
         //! Read from the buffer to a Qore string and return instantly if there is no data.
@@ -852,34 +937,6 @@ private:
 
         //! Read from the buffer and return if there is no data after timeout period. Does not add null character at the end.
         DLLLOCAL size_t readTimeout(char* dest, size_t n, int64 millis) {
-            // cannot be called if an output stream has been set already
-            assert(!stream);
-
-            if (!dest || !n)
-                return 0;
-
-            std::chrono::steady_clock::time_point until;
-            bool bounded = computeSteadyDeadline(millis, until);
-            std::unique_lock<std::mutex> lock(m_mtx);
-
-            // wait if there is no data, until data arrives, the output ends, or the timeout expires
-            if (m_buf.size() == 0) {
-                if (bounded) {
-                    m_timeout_sync.wait_until(lock, until, [this]{ return m_buf.size() > 0 || m_ended; });
-                } else {
-                    m_timeout_sync.wait(lock, [this]{ return m_buf.size() > 0 || m_ended; });
-                }
-
-                // return if there is still no data: the timeout expired, or the output has ended
-                if (m_buf.size() == 0)
-                    return 0;
-            }
-
-            return doRead(dest, n);
-        }
-
-        //! Read from the buffer and return if there is no data after timeout period.
-        DLLLOCAL size_t readTimeout(QoreString* dest, size_t n, int64 millis) {
             // cannot be called if an output stream has been set already
             assert(!stream);
 
@@ -958,6 +1015,7 @@ private:
             } else {
                 std::lock_guard<std::mutex> lock(m_mtx);
                 m_buf.append(src, n);
+                ++m_appends;
             }
 
             // notify outside of the lock
@@ -968,6 +1026,8 @@ private:
         std::mutex m_mtx;
         std::condition_variable m_timeout_sync;
         ChunkedByteQueue m_buf;
+        //! The number of times that data was appended, so that a reader sees new data whatever other readers took
+        uint64_t m_appends = 0;
         //! True when no more data will be appended
         bool m_ended = false;
 
@@ -981,9 +1041,214 @@ private:
             return m_buf.read(dest, n);
         }
 
-        //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
-        DLLLOCAL size_t doRead(QoreString* dest, size_t n) {
-            return m_buf.read(dest, n);
+        //! The start of the buffer in one piece, which grows while text is read from it
+        /** Text is checked in one piece, and the buffer has blocks.  The view starts with the data that needs no copy
+            and grows by doubling, so that the cost of a read depends on what it takes and not on what is in the buffer
+        */
+        class TextView {
+        public:
+            //! More than the bytes of any character: with as many bytes, a character can be told from an invalid one
+            static constexpr size_t LookAhead = 16;
+
+            DLLLOCAL TextView(const ChunkedByteQueue& buf) : m_buf(buf) {
+                set(std::max(m_buf.frontSize(), LookAhead));
+            }
+
+            DLLLOCAL const char* data() const {
+                return m_data;
+            }
+
+            DLLLOCAL size_t size() const {
+                return m_size;
+            }
+
+            //! Ensures that the character at \a pos can be checked: it is in the view, or the buffer has no more data
+            DLLLOCAL void need(size_t pos) {
+                assert(pos <= m_size);
+                if (m_size - pos < LookAhead && m_size < m_buf.size()) {
+                    // twice the size, or all the data that there is
+                    set(m_size > m_buf.size() / 2 ? m_buf.size() : std::max(m_size * 2, pos + LookAhead));
+                }
+            }
+
+        private:
+            const ChunkedByteQueue& m_buf;
+            std::vector<char> m_copy;
+            const char* m_data;
+            size_t m_size;
+
+            DLLLOCAL void set(size_t size) {
+                m_size = std::min(size, m_buf.size());
+                m_data = m_buf.view(m_size, m_copy);
+            }
+        };
+
+        //! Moves text from the buffer to the string; expects that the mutex is locked; see readText()
+        DLLLOCAL TextRead takeText(QoreString& dest, const QoreEncoding* enc, size_t n, InvalidText mode) {
+            if (m_buf.empty()) {
+                return TextRead::None;
+            }
+            if (mode == InvalidText::Replace && (enc->isMultiByte() || enc == QCS_USASCII)) {
+                return takeReplacedText(dest, enc, n);
+            }
+            // the most text to return, except for a single character
+            const size_t max = std::min(n, m_buf.size());
+            // text in an encoding that is not a multi-byte encoding is not checked
+            if (!enc->isMultiByte()) {
+                m_buf.read(&dest, max);
+                return TextRead::Text;
+            }
+            // the size of the code unit that is taken for an invalid character
+            const size_t unit = std::max(enc->getMinCharWidth(), 1u);
+            TextView view(m_buf);
+            // the end of the text to return
+            size_t end = 0;
+            bool valid = true;
+            while (end < max) {
+                view.need(end);
+                const size_t limit = std::min(max, view.size());
+                qore_offset_t offset = q_get_invalid_text_offset(enc, view.data() + end, limit - end);
+                if (offset < 0) {
+                    end = limit;
+                    continue;
+                }
+                end += offset;
+                view.need(end);
+                // the length of the character with all the data that has arrived; negative if more is needed
+                qore_offset_t len = enc->getCharLen(view.data() + end, view.size() - end);
+                if (len > 0) {
+                    if (limit < max && end + len <= max) {
+                        // the character was only cut by the end of the view
+                        end += len;
+                        continue;
+                    }
+                    // the character is cut by the limit
+                    if (!end) {
+                        end = len;
+                    }
+                    break;
+                }
+                if (len < 0 && !m_ended) {
+                    // the rest of the character has not arrived yet
+                    break;
+                }
+                if (mode == InvalidText::Raise) {
+                    if (end) {
+                        // the valid text is returned first
+                        break;
+                    }
+                    // one error for all invalid bytes in the limit that follow each other
+                    size_t skip = 0;
+                    do {
+                        skip += std::min(unit, view.size() - skip);
+                        if (skip >= max) {
+                            break;
+                        }
+                        view.need(skip);
+                        len = enc->getCharLen(view.data() + skip, view.size() - skip);
+                    } while (!len || (len < 0 && m_ended));
+                    m_buf.remove(skip);
+                    return TextRead::Invalid;
+                }
+                valid = false;
+                end += std::min(unit, view.size() - end);
+            }
+            if (!end) {
+                return TextRead::None;
+            }
+            m_buf.read(&dest, end);
+            if (!valid && mode == InvalidText::Latin1) {
+                dest.setEncoding(QCS_ISO_8859_1);
+            }
+            return TextRead::Text;
+        }
+
+        //! Returns the encoding with the byte order of the text in the buffer
+        /** In an encoding without a byte order, a byte order mark at the start gives it, otherwise it is big-endian, as
+            when %Qore converts or checks such text
+        */
+        DLLLOCAL static const QoreEncoding* getByteOrderEncoding(const QoreEncoding* enc, const TextView& view) {
+            if (enc == QCS_UTF16) {
+                return view.size() >= 2 && !memcmp(view.data(), "\xff\xfe", 2) ? QCS_UTF16LE : QCS_UTF16BE;
+            }
+            if (!strcasecmp(enc->getCode(), "UTF-32")) {
+                return QEM.findCreate(view.size() >= 4 && !memcmp(view.data(), "\xff\xfe\0\0", 4)
+                    ? "UTF-32LE" : "UTF-32BE");
+            }
+            return enc;
+        }
+
+        //! Moves text from the buffer to the string with each invalid part replaced; expects that the mutex is locked
+        /** An invalid part is the longest start of a character that the bytes after it do not complete, or else one code
+            unit (the "maximal subpart" of the Unicode Standard); each one gives one U+FFFD, or a question mark in an
+            encoding without U+FFFD.  The result has at most \a n bytes, except for a single character.
+        */
+        DLLLOCAL TextRead takeReplacedText(QoreString& dest, const QoreEncoding* enc, size_t n) {
+            TextView view(m_buf);
+            const QoreEncoding* text_enc = getByteOrderEncoding(enc, view);
+            const size_t unit = std::max(text_enc->getMinCharWidth(), 1u);
+            // US-ASCII is not a multi-byte encoding, so it has no character function
+            auto get_char_len = [text_enc](const char* c, size_t len) -> qore_offset_t {
+                return text_enc == QCS_USASCII
+                    ? (static_cast<unsigned char>(*c) < 0x80 ? 1 : 0)
+                    : text_enc->getCharLen(c, len);
+            };
+            // the replacement; made when it is needed
+            QoreString replacement(text_enc);
+            // the bytes read, the start of the valid text that has not been added to the result, and the result's size
+            size_t pos = 0, start = 0, total = 0;
+            while (true) {
+                view.need(pos);
+                if (pos == view.size()) {
+                    break;
+                }
+                // only whole code units are checked, so that the result does not depend on how a code unit arrives
+                const size_t rest = view.size() - pos;
+                const size_t units = rest - rest % unit;
+                qore_offset_t len = units ? get_char_len(view.data() + pos, units) : -1;
+                if (len > 0) {
+                    if (total && total + len > n) {
+                        break;
+                    }
+                    pos += len;
+                    total += len;
+                    continue;
+                }
+                if (len < 0 && !m_ended) {
+                    // the rest of the character has not arrived yet
+                    break;
+                }
+                size_t part = rest;
+                if (!len) {
+                    part = unit;
+                    while (part < units && get_char_len(view.data() + pos, part + unit) < 0) {
+                        part += unit;
+                    }
+                }
+                if (replacement.empty()) {
+                    ExceptionSink xs;
+                    if (replacement.concatUnicode(0xfffd, &xs)) {
+                        xs.clear();
+                        replacement.clear();
+                        replacement.concatUnicode('?', &xs);
+                        xs.clear();
+                    }
+                }
+                if (total && total + replacement.size() > n) {
+                    break;
+                }
+                dest.concat(view.data() + start, pos - start);
+                dest.concat(replacement.c_str(), replacement.size());
+                total += replacement.size();
+                pos += part;
+                start = pos;
+            }
+            if (!pos) {
+                return TextRead::None;
+            }
+            dest.concat(view.data() + start, pos - start);
+            m_buf.remove(pos);
+            return TextRead::Text;
         }
 
         //! Read data from buffer in to the destination Qore string. Expects that mutex is locked.
@@ -1058,7 +1323,7 @@ private:
      */
     int m_async_write_running = 0;
 
-    //! Mutex for bg_xsink and atomic char reads
+    //! Mutex for bg_xsink
     QoreThreadLock bg_lck;
 
     //! The exceptions raised on the background I/O thread
@@ -1095,16 +1360,16 @@ private:
     //! Encoding for output strings
     const QoreEncoding* enc = QCS_DEFAULT;
 
-    //! Buffer for partial multi-byte characters
-    SimpleRefHolder<BinaryNode> charbuf = new BinaryNode;
+    //! What output that is not valid in the encoding gives in a string read
+    InvalidText encoding_errors = InvalidText::Raise;
 
     //! Counter for stream assignments
     QoreCounter stream_cnt;
 
     // mutex for process status
-    std::mutex mtx_process_status;
+    QoreThreadLock mtx_process_status;
     // cond var for exit_code and running_flag
-    std::condition_variable cond_process_status;
+    QoreCondition cond_process_status;
     // threads waiting on the process status
     unsigned int process_status_waiting = 0;
 
@@ -1318,6 +1583,22 @@ private:
     */
     DLLLOCAL int signalVerifiedLocked(int pid, int sig, int& err);
 
+    //! Kills the process group of a child started by this object if the child is its leader
+    /** While the child has not been reaped, its PID, which is the ID of the group, is not reused; must be called with
+        mtx_process_status held
+
+        @param pid the PID of the child
+    */
+    DLLLOCAL void killGroupLocked(int pid);
+
+    //! Kills the child of run() and the other processes of its process group; does not wait for their end
+    DLLLOCAL void endRunProcesses(ExceptionSink* xsink);
+
+    //! Ends the child of run() with the processes of its process group and stops the background I/O after an error
+    /** @param xsink has the exception that ended run(); those of the background I/O are added to it
+    */
+    DLLLOCAL void endRun(ExceptionSink* xsink);
+
     //! Waits until the end of the process killed by terminate() has been collected, as terminate() did before it
     //! stopped waiting; used by terminateTree()
     DLLLOCAL bool waitKilledEnd(ExceptionSink* xsink);
@@ -1401,7 +1682,25 @@ private:
         @return true if the child must still be reaped by the caller: the I/O thread no longer runs and has not
         reported its end
     */
-    DLLLOCAL bool waitForEndReport(std::unique_lock<std::mutex>& lock);
+    DLLLOCAL bool waitForEndReport(std::unique_lock<QoreThreadLock>& lock);
+
+    //! The result of a wait for the end of the process that can be cancelled
+    enum class EndReport : unsigned char {
+        Done,           //!< the end has been reported, or will not be, as the I/O thread has stopped
+        Timeout,        //!< the time has passed
+        Interrupted,    //!< the wait was cancelled or interrupted; an exception has been raised
+    };
+
+    //! Waits until the I/O thread has reported the end of the process or has stopped, as long as the thread may wait
+    /** A cancellation of the calling thread, an interrupt of its program and the limits of a sandbox end the wait at
+        once, for the waits that calling code asks for; the waits for a process that has been ended use the other
+        variant.
+
+        @param lock the lock of mtx_process_status, held; released while waiting
+        @param ms the maximum time in milliseconds; a negative value waits without a limit
+        @param xsink for the exception if the wait is interrupted
+    */
+    DLLLOCAL EndReport waitForEndReport(std::unique_lock<QoreThreadLock>& lock, int64 ms, ExceptionSink* xsink);
 
     //! Called by the I/O thread when it no longer runs the asio context
     DLLLOCAL void setIoEnded();
