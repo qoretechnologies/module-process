@@ -73,5 +73,9 @@ process (only an explicit \c "env" option passes them on).
 - \c QORE_PROCESS_TEST_REAP_LATCH: the path of a FIFO that the background thread of the object opens and reads to
   its end once the child has ended, before it collects the end; the thread waits until a writer has opened and closed
   the FIFO (a path that is not a FIFO is ignored)
+- \c QORE_PROCESS_TEST_START_HOLD: <tt>io:</tt><i>ready</i><tt>:</tt><i>go</i> or
+  <tt>stdin:</tt><i>ready</i><tt>:</tt><i>go</i>, with the paths of two FIFOs: the background thread for the output
+  or for the stdin stream of the object writes a byte to the first and waits for a byte from the second before the
+  constructor can go on
 
 */

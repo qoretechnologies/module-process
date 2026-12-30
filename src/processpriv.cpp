@@ -640,6 +640,10 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 //! Test setting: path of a FIFO signaled with '1' when the deferred reaper worker pool shrinks back to 1 idle worker
 #define TEST_REAPER_SHRINK_FIFO_ENV "QORE_PROCESS_TEST_REAPER_SHRINK_FIFO"
 
+//! Test setting: "io:ready_fifo:go_fifo" or "stdin:ready_fifo:go_fifo": the hold point of a thread before it signals
+//! its start
+#define TEST_START_HOLD_ENV "QORE_PROCESS_TEST_START_HOLD"
+
 //! The test settings, which the children started by the module do not inherit
 static const char* test_env_names[] = {
     TEST_NO_PIDFD_ENV,
@@ -650,7 +654,36 @@ static const char* test_env_names[] = {
     TEST_DEFER_FAIL_ENV,
     TEST_REAPER_ATTACH_FIFO_ENV,
     TEST_REAPER_SHRINK_FIFO_ENV,
+    TEST_START_HOLD_ENV,
 };
+
+void process_test_hold_point(const std::string& spec) {
+    if (spec.empty()) {
+        return;
+    }
+    size_t sep = spec.find(':');
+    if (sep == std::string::npos || sep == 0 || sep + 1 >= spec.size()) {
+        return;
+    }
+    std::string ready_path = spec.substr(0, sep);
+    std::string go_path = spec.substr(sep + 1);
+    int rfd = ::open(ready_path.c_str(), O_WRONLY | O_NONBLOCK);
+    if (rfd >= 0) {
+        char b = 'r';
+        ssize_t n = ::write(rfd, &b, 1);
+        (void)n;
+        ::close(rfd);
+    }
+    int gfd = ::open(go_path.c_str(), O_RDONLY);
+    if (gfd >= 0) {
+        char b = 0;
+        ssize_t n;
+        do {
+            n = ::read(gfd, &b, 1);
+        } while (n < 0 && errno == EINTR);
+        ::close(gfd);
+    }
+}
 
 ProcessPriv::ProcessPriv(pid_t pid, ExceptionSink* xsink) :
         m_asio_ctx(),
@@ -910,8 +943,6 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
     int stderrFD = optsStdout("stderr", opts, xsink);
     ON_BLOCK_EXIT(close_output_fd, stderrFD);
     if (xsink->isException()) {
-        // restore any already-unassigned streams on option error before returning
-        finalizeStreams(xsink);
         return;
     }
 
@@ -943,7 +974,6 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
     if (check_sandbox_access(effectivePath.string().c_str(), QSEC_EXECUTE, xsink)
             || (opts && opts->existsKey("cwd") && check_sandbox_read(cwd.c_str(), xsink))
             || qore_check_cancel(xsink, "Process::constructor")) {
-        finalizeStreams(xsink);
         return;
     }
 
@@ -958,9 +988,9 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
         xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
     }
 
-    // stop async I/O thread immediately before obliteration if an exception was thrown
+    // a failed start: the I/O thread does not wait for the end of the child, and the caller joins it
     if (*xsink) {
-        finalizeStreams(xsink);
+        m_asio_ctx.stop();
     }
 }
 
@@ -1510,6 +1540,35 @@ struct PreservedFds : boost::process::detail::handler, boost::process::detail::u
 };
 */
 
+namespace {
+//! The start of a background thread, for which the thread that starts the process waits
+/** That wait ends early if the calling thread is cancelled or runs into a time limit, so the state belongs to both
+    threads: the background thread can signal its start at any time after that.
+*/
+struct ThreadStart {
+    //! 1 until the background thread has signaled its start
+    QoreCounter pending{1};
+    //! Set before the signal if the background thread cannot do its work since it is not registered with Qore
+    std::atomic<bool> unregistered{false};
+};
+
+//! Waits until a background thread has signaled its start; returns 0, or -1 if an exception was raised
+/** @param start the reference of the calling thread, which gives it up: the background thread uses only its own
+    @param unregistered_err the description of the error if the background thread is not registered with Qore
+    @param xsink gets this error or that of a wait that is cancelled or runs into a time limit
+*/
+int wait_for_start(std::shared_ptr<ThreadStart> start, const char* unregistered_err, ExceptionSink* xsink) {
+    if (start->pending.waitForZero(xsink)) {
+        return -1;
+    }
+    if (start->unregistered) {
+        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", unregistered_err);
+        return -1;
+    }
+    return 0;
+}
+} // anonymous namespace
+
 void ProcessPriv::launchChild(ExceptionSink* xsink,
         boost::filesystem::path p,
         std::vector<std::string>& args,
@@ -1754,20 +1813,18 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 
     // issue #4303: to avoid a race condition in async I/O where a "dup2() failed" error is raised,
     // we wait until the I/O thread is running before continuing
-    QoreCounter started(1);
-
-    // set by the I/O thread before it signals its start if it cannot write to the output streams given
-    bool unregistered = false;
+    std::shared_ptr<ThreadStart> io_start;
 
     // launch async operations
     try {
-        m_asio_ctx_run_future = std::async(std::launch::async, [this, &started, &unregistered] {
+        io_start = std::make_shared<ThreadStart>();
+        m_asio_ctx_run_future = std::async(std::launch::async, [this, io_start] {
             // the thread that starts the process waits until this thread has started, however its start ends
             bool signaled = false;
-            auto signal_started = [&started, &signaled] () {
+            auto signal_started = [&io_start, &signaled] () {
                 if (!signaled) {
                     signaled = true;
-                    started.dec(nullptr);
+                    io_start->pending.dec(nullptr);
                 }
             };
 
@@ -1775,7 +1832,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
             // thread only copies the output to the buffers
             bool registered = q_register_foreign_thread() == QFT_OK;
             if (!registered && (m_out_buf.hasStream() || m_err_buf.hasStream())) {
-                unregistered = true;
+                io_start->unregistered = true;
                 setIoEnded();
                 signal_started();
                 stream_cnt.dec(nullptr);
@@ -1796,9 +1853,10 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
             m_err_buf.reassignThread();
 
             try {
-                // do one non-blocking poll to ensure that everything is in place
-                m_asio_ctx.poll_one();
-                // signal the parent thread that background I/O is up and running
+                testStartHold("io");
+                // signal the parent thread that background I/O is up and running; this is done before any handler
+                // runs, since a handler can call the output streams given, which run Qore code: that code can wait for
+                // the lock that the parent thread holds while it waits here (ex: to start another process)
                 signal_started();
                 // run the background I/O in blocking mode in the dedicated I/O thread
                 m_asio_ctx.run();
@@ -1846,12 +1904,10 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
         return;
     }
 
-    // wait for background I/O to be up and running before continuing
-    started.waitForZero(nullptr);
-
-    if (unregistered) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "cannot register the thread that writes the output of the "
-            "process to the output streams given with Qore");
+    // wait for background I/O to be up and running before continuing; if this fails, the start has failed, and the
+    // caller releases what has been started
+    if (wait_for_start(std::move(io_start), "cannot register the thread that writes the output of the process to the "
+            "output streams given with Qore", xsink)) {
         return;
     }
 
@@ -1863,17 +1919,17 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
             caller_pgm->depRef();
         }
         stream_cnt.inc();
-        QoreCounter stdin_started(1);
-        bool stdin_unregistered = false;
+        std::shared_ptr<ThreadStart> stdin_start;
         try {
+            stdin_start = std::make_shared<ThreadStart>();
             m_stdin_feeder_future = std::async(std::launch::async,
-                [this, feed_fd, caller_pgm, &stdin_started, &stdin_unregistered] {
+                [this, feed_fd, caller_pgm, stdin_start] {
                     int wfd = feed_fd;
                     bool signaled = false;
-                    auto signal_started = [&stdin_started, &signaled]() {
+                    auto signal_started = [&stdin_start, &signaled]() {
                         if (!signaled) {
                             signaled = true;
-                            stdin_started.dec(nullptr);
+                            stdin_start->pending.dec(nullptr);
                         }
                     };
                     // Guarantee cleanup on every exit path, including unexpected C++ exceptions.
@@ -1891,7 +1947,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
 
                     bool registered = q_register_foreign_thread() == QFT_OK;
                     if (!registered) {
-                        stdin_unregistered = true;
+                        stdin_start->unregistered = true;
                         return;
                     }
                     m_stdin_feeder_qtid.store(q_gettid(), std::memory_order_release);
@@ -1938,17 +1994,16 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                             }
                             m_stdin_feeder_tid = q_gettid();
                         }
+                        testStartHold("stdin");
                         signal_started();
 
                         auto is_stop_cancel = [this](ExceptionSink& xs) -> bool {
                             if (!m_stdin_stop.load(std::memory_order_acquire)) {
                                 return false;
                             }
-                            QoreValue err = xs.getExceptionErr();
-                            if (err.getType() == NT_STRING) {
-                                return !strcmp(err.get<const QoreStringNode>()->c_str(), "THREAD-CANCELLED");
-                            }
-                            return false;
+                            // an input stream can raise an exception with any value as its code
+                            QoreStringDataHelper err(xs.getExceptionErr());
+                            return err && !strcmp(err.c_str(), "THREAD-CANCELLED");
                         };
 
                         std::vector<char> buf(16384);
@@ -2181,11 +2236,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 "cannot start the thread that feeds the stdin InputStream to the process: %s", ex.what());
             return;
         }
-        stdin_started.waitForZero(nullptr);
-        if (stdin_unregistered) {
-            xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR",
-                "cannot register the thread that feeds the stdin InputStream with Qore");
-        }
+        wait_for_start(std::move(stdin_start), "cannot register the thread that feeds the stdin InputStream with "
+            "Qore", xsink);
     }
 }
 
@@ -2226,6 +2278,17 @@ void ProcessPriv::readTestSettings() {
     QoreString shrink_fifo;
     if (!SystemEnvironment::get(TEST_REAPER_SHRINK_FIFO_ENV, shrink_fifo) && !shrink_fifo.empty()) {
         test_reaper_shrink_fifo = shrink_fifo.c_str();
+    }
+    QoreString start_hold;
+    if (!SystemEnvironment::get(TEST_START_HOLD_ENV, start_hold) && !start_hold.empty()) {
+        test_start_hold = start_hold.c_str();
+    }
+}
+
+void ProcessPriv::testStartHold(const char* thread) const {
+    size_t len = strlen(thread);
+    if (test_start_hold.size() > len && !test_start_hold.compare(0, len, thread) && test_start_hold[len] == ':') {
+        process_test_hold_point(test_start_hold.substr(len + 1));
     }
 }
 
@@ -7084,16 +7147,27 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
         const QoreHashNode* opts, int64 timeout_ms, ExceptionSink* xsink) {
     // Create process
     ReferenceHolder<ProcessPriv> proc(new ProcessPriv(command, arguments, opts, xsink), xsink);
+    ReferenceHolder<QoreHashNode> rv(xsink);
+    if (!*xsink) {
+        rv = proc->getRunResult(timeout_ms, xsink);
+    }
     if (*xsink) {
+        // the start failed, or the child can still be running: the I/O thread does not wait for its end.  The streams
+        // given are assigned to the calling thread again, and the errors of the background threads are raised
+        proc->m_asio_ctx.stop();
+        proc->finalizeStreams(xsink);
         return nullptr;
     }
+    return rv.release();
+}
 
+QoreHashNode* ProcessPriv::getRunResult(int64 timeout_ms, ExceptionSink* xsink) {
     // Wait for completion
     bool finished;
     if (timeout_ms > 0) {
-        finished = proc->wait(timeout_ms, xsink);
+        finished = wait(timeout_ms, xsink);
     } else {
-        finished = proc->wait(xsink);
+        finished = wait(xsink);
     }
 
     if (*xsink) {
@@ -7103,7 +7177,7 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
     // Collect stdout
     SimpleRefHolder<QoreStringNode> stdout_str(new QoreStringNode);
     while (true) {
-        QoreStringNode* chunk = proc->readStdout(4096, xsink);
+        QoreStringNode* chunk = readStdout(4096, xsink);
         if (*xsink) {
             return nullptr;
         }
@@ -7117,7 +7191,7 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
     // Collect stderr
     SimpleRefHolder<QoreStringNode> stderr_str(new QoreStringNode);
     while (true) {
-        QoreStringNode* chunk = proc->readStderr(4096, xsink);
+        QoreStringNode* chunk = readStderr(4096, xsink);
         if (*xsink) {
             return nullptr;
         }
@@ -7132,18 +7206,18 @@ QoreHashNode* ProcessPriv::run(const char* command, const QoreListNode* argument
     ReferenceHolder<QoreHashNode> rv(new QoreHashNode(hashdeclProcessResult, xsink), xsink);
     rv->setKeyValue("stdout", stdout_str.release(), xsink);
     rv->setKeyValue("stderr", stderr_str.release(), xsink);
-    rv->setKeyValue("exit_code", proc->exitCode(xsink), xsink);
+    rv->setKeyValue("exit_code", exitCode(xsink), xsink);
     rv->setKeyValue("ok", finished, xsink);
 
     // If process didn't finish (timeout), terminate it
     if (!finished) {
-        proc->terminate(xsink);
+        terminate(xsink);
         if (*xsink) {
             return nullptr;
         }
         // Ensure background I/O is drained before destruction; otherwise the async thread can outlive buffers and
         // segfault during teardown.
-        proc->wait(xsink);
+        wait(xsink);
         if (*xsink) {
             return nullptr;
         }

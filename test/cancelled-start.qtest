@@ -1,0 +1,188 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%requires QUnit
+%requires Util
+%requires process
+
+%exec-class CancelledStartTest
+
+#! A start of a process that is cancelled or runs into a time limit leaves nothing behind
+/** Each case runs in a process of its own (cancelled-start-child.qr), in which the background thread of the module is
+    held before it signals its start; no case depends on the speed of the host.
+*/
+class CancelledStartTest inherits QUnit::Test {
+    private {
+        #! How long a case may run before it is taken for blocked
+        const CaseTimeout = 120s;
+    }
+
+    constructor() : Test("CancelledStartTest", "1.0") {
+        addTestCase("a cancelled start leaves nothing behind", \cancelTest());
+        addTestCase("a start that runs into a time limit leaves nothing behind", \limitTest());
+        addTestCase("a start with a very short time limit leaves nothing behind", \shortLimitTest());
+        addTestCase("a slow start is completed", \slowTest());
+        addTestCase("an output stream can start a process while its own process is started", \writeStartsTest());
+        addTestCase("a start is cancelled while its output stream starts a process", \writeStartsCancelTest());
+        addTestCase("a cancelled start with run() leaves nothing behind", \runCancelTest());
+        addTestCase("the caller can use its streams after a failed start", \failedStartStreamsTest());
+        addTestCase("the caller can use its streams after run() has failed", \failedRunStreamsTest());
+        set_return_value(main());
+    }
+
+    #! Runs a case and returns what it printed
+    /** @param mode the case
+        @param limit the first time limit in milliseconds, if not that of the case
+    */
+    private hash<auto> runCase(string mode, *int limit) {
+        hash<string, string> env = Process::getEnvironment();
+        list<string> args = ("--enable-debug", get_script_dir() + "/cancelled-start-child.qr", mode);
+        if (limit) {
+            args += limit.toString();
+        }
+        Process p(QORE_ARGV[0], args, {"env": env});
+        bool done = p.wait(CaseTimeout);
+        if (!done) {
+            p.terminateTree();
+            p.wait();
+        }
+        string out = p.readStdout(65536) ?? "";
+        string err = p.readStderr(65536) ?? "";
+        assertTrue(done, sprintf("%s: ends (stdout: %y stderr: %y)", mode, out, err));
+        assertFalse(p.signalled(), sprintf("%s: is not ended by a signal (stderr: %y)", mode, err));
+        assertEq(0, p.exitCode(), sprintf("%s: exit code (stderr: %y)", mode, err));
+        return map {$1[0]: $1[1]}, (map $1.split("="), out.split("\n"), $1.val());
+    }
+
+    private checkNothingLeft(string mode, hash<auto> h) {
+        assertEq("0", h.early, mode + ": the start waits for its threads before it returns");
+        assertEq("1", h.pid_known, mode + ": the child had been started");
+        assertEq("0", h.child_left, mode + ": no child is left");
+        assertEq("0", h.descriptors_left, mode + ": no descriptor is left");
+        assertEq("0", h.threads_left, mode + ": no thread is left");
+        assertEq("3", h.next, mode + ": the next process is started");
+    }
+
+    cancelTest() {
+        foreach string thread in ("io", "stdin") {
+            string mode = thread + "-cancel";
+            hash<auto> h = runCase(mode);
+            assertEq("THREAD-CANCELLED", h.result, mode + ": the caller gets the error");
+            checkNothingLeft(mode, h);
+        }
+    }
+
+    limitTest() {
+        foreach string thread in ("io", "stdin") {
+            string mode = thread + "-limit";
+            hash<auto> h = runCase(mode);
+            assertEq("SANDBOX-TIMEOUT", h.result, mode + ": the caller gets the error");
+            checkNothingLeft(mode, h);
+        }
+    }
+
+    #! The time limit can pass before the thread of the module is held, as on a slow host: the case repeats the start
+    shortLimitTest() {
+        foreach string thread in ("io", "stdin") {
+            string mode = thread + "-limit";
+            hash<auto> h = runCase(mode, 1);
+            assertEq("SANDBOX-TIMEOUT", h.result, mode + ", 1 ms: the caller gets the error");
+            checkNothingLeft(mode + ", 1 ms", h);
+        }
+    }
+
+    slowTest() {
+        foreach string thread in ("io", "stdin") {
+            string mode = thread + "-none";
+            hash<auto> h = runCase(mode);
+            assertEq("started", h.result, mode + ": the process is started");
+            checkNothingLeft(mode, h);
+        }
+    }
+
+    writeStartsTest() {
+        hash<auto> h = runCase("write-starts");
+        assertEq("started", h.result, "the process is started");
+        assertEq("7", h.inner, "the process of the stream ran");
+        assertEq("3", h.next, "the next process is started");
+    }
+
+    writeStartsCancelTest() {
+        hash<auto> h = runCase("write-starts-cancel");
+        assertEq("THREAD-CANCELLED", h.result, "the caller gets the error");
+        assertEq("7", h.inner, "the process of the stream ran");
+        assertEq("0", h.child_left, "no child is left");
+        assertEq("3", h.next, "the next process is started");
+    }
+
+    runCancelTest() {
+        foreach string thread in ("io", "stdin") {
+            string mode = thread + "-run-cancel";
+            hash<auto> h = runCase(mode);
+            assertEq("THREAD-CANCELLED", h.result, mode + ": the caller gets the error");
+            checkNothingLeft(mode, h);
+            if (thread == "stdin") {
+                assertEq("data", h.stream, mode + ": the caller can read from its stream");
+            }
+        }
+    }
+
+    #! The start fails before the program is launched: no background thread has had the streams
+    failedStartStreamsTest() {
+        hash<string, hash<auto>> failures = {
+            "search": {
+                "cmd": "nonexistent-program",
+                "opts": hash(),
+                "err": "PROCESS-SEARCH-PATH-ERROR",
+            },
+            "program": {
+                "cmd": "/nonexistent/program",
+                "opts": hash(),
+                "err": "PROCESS-CONSTRUCTOR-ERROR",
+            },
+            "option": {
+                "cmd": "/bin/sh",
+                "opts": {"on_success": 1},
+                "err": "PROCESS-OPTION-ERROR",
+            },
+        };
+        foreach hash<auto> i in (failures.pairIterator()) {
+            foreach string how in ("constructor", "run") {
+                code start = sub (hash<auto> opts) {
+                    if (how == "run") {
+                        Process::run(i.value.cmd, ("-c", "exit 0"), opts);
+                    } else {
+                        Process p(i.value.cmd, ("-c", "exit 0"), opts);
+                    }
+                };
+                string label = sprintf("%s, %s", how, i.key);
+
+                StringInputStream input("data");
+                assertThrows(i.value.err, start, (i.value.opts + {"stdin": input},), label + ": stdin");
+                assertEq("data", input.read(10).toString(), label + ": the caller can read from its stream");
+
+                foreach string key in ("stdout", "stderr") {
+                    BinaryOutputStream out();
+                    assertThrows(i.value.err, start, (i.value.opts + {key: out},), label + ": " + key);
+                    out.write(binary("data"));
+                    assertEq(binary("data"), out.getData(),
+                        label + ", " + key + ": the caller can write to its stream");
+                }
+            }
+        }
+    }
+
+    #! run() does not return the output if a stream gets it: the error comes while the child runs, after the time limit
+    failedRunStreamsTest() {
+        StringInputStream input("data");
+        BinaryOutputStream out();
+        assertThrows("PROCESS-STREAM-ERROR", sub () {
+            Process::run("/bin/sh", ("-c", "exec sleep 3600"), {"stdin": input, "stdout": out}, 1ms);
+        });
+        # the background thread may have read the data
+        assertTrue(input.read(10).toString() == "data" || !input.read(10), "the caller can read from its stream");
+        out.write(binary("data"));
+        assertEq(binary("data"), out.getData(), "the caller can write to its stream");
+    }
+}
