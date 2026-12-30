@@ -20,6 +20,8 @@
       the command
     - A PID, a signal number, a port or a \c nice value that does not fit in 32 bits is refused with the exception that
       the method raises for an invalid one
+    - an internal error of a background thread ends the start of a process with \c PROCESS-CONSTRUCTOR-ERROR, or is
+      raised by @ref Qore::Process::Process::wait() "Process::wait()" if it comes later
 
     @section process_v2_4 process v2.4
     - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing

@@ -77,5 +77,7 @@ process (only an explicit \c "env" option passes them on).
   <tt>stdin:</tt><i>ready</i><tt>:</tt><i>go</i>, with the paths of two FIFOs: the background thread for the output
   or for the stdin stream of the object writes a byte to the first and waits for a byte from the second before the
   constructor can go on
+- \c QORE_PROCESS_TEST_START_FAIL: \c io or \c stdin: this background thread fails with a C++ exception before it
+  signals its start; with \c -early appended, before it is registered with %Qore, and with \c -late, after the signal
 
 */

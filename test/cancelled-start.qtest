@@ -26,6 +26,8 @@ class CancelledStartTest inherits QUnit::Test {
         addTestCase("an output stream can start a process while its own process is started", \writeStartsTest());
         addTestCase("a start is cancelled while its output stream starts a process", \writeStartsCancelTest());
         addTestCase("a cancelled start with run() leaves nothing behind", \runCancelTest());
+        addTestCase("a start whose background thread fails leaves nothing behind", \failedThreadTest());
+        addTestCase("a background thread that fails later is reported", \failedThreadLaterTest());
         addTestCase("the caller can use its streams after a failed start", \failedStartStreamsTest());
         addTestCase("the caller can use its streams after run() has failed", \failedRunStreamsTest());
         set_return_value(main());
@@ -33,13 +35,14 @@ class CancelledStartTest inherits QUnit::Test {
 
     #! Runs a case and returns what it printed
     /** @param mode the case
-        @param limit the first time limit in milliseconds, if not that of the case
+        @param arg the argument of the case: the first time limit in milliseconds, if not that of the case, or the
+        place of a failure
     */
-    private hash<auto> runCase(string mode, *int limit) {
+    private hash<auto> runCase(string mode, *softstring arg) {
         hash<string, string> env = Process::getEnvironment();
         list<string> args = ("--enable-debug", get_script_dir() + "/cancelled-start-child.qr", mode);
-        if (limit) {
-            args += limit.toString();
+        if (arg) {
+            args += arg;
         }
         Process p(QORE_ARGV[0], args, {"env": env});
         bool done = p.wait(CaseTimeout);
@@ -125,6 +128,36 @@ class CancelledStartTest inherits QUnit::Test {
             if (thread == "stdin") {
                 assertEq("data", h.stream, mode + ": the caller can read from its stream");
             }
+        }
+    }
+
+    private checkFailedThread(string place, hash<auto> h) {
+        assertEq("test failure: " + place, h.text.regexExtract("(test failure: .*)$")[0], place + ": the reason");
+        assertEq("1", h.pid_known, place + ": the child had been started");
+        assertEq("0", h.child_left, place + ": no child is left");
+        assertEq("0", h.descriptors_left, place + ": no descriptor is left");
+        assertEq("0", h.threads_left, place + ": no thread is left");
+        assertEq("data", h.written, place + ": the caller can use its streams");
+        assertEq("3", h.next, place + ": the next process is started");
+    }
+
+    #! A C++ exception on a background thread before it signals its start, before and after it is registered with Qore
+    failedThreadTest() {
+        foreach string place in ("io-early", "io", "stdin-early", "stdin") {
+            hash<auto> h = runCase("fail", place);
+            assertNothing(h.start, place + ": the process is not started");
+            assertEq("PROCESS-CONSTRUCTOR-ERROR", h.result, place + ": the caller gets the error");
+            checkFailedThread(place, h);
+        }
+    }
+
+    #! A C++ exception on a background thread after it has signaled its start
+    failedThreadLaterTest() {
+        foreach string place in ("io-late", "stdin-late") {
+            hash<auto> h = runCase("fail", place);
+            assertEq("started", h.start, place + ": the process is started");
+            assertEq("PROCESS-IO-ERROR", h.result, place + ": the error is raised by wait()");
+            checkFailedThread(place, h);
         }
     }
 
