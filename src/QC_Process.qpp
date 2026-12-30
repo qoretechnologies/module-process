@@ -848,7 +848,8 @@ p.wait();
       POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command string
       is passed to \c "sh -c command".  Default is @ref Qore::False "False".
     - \c nice: an integer value to adjust the process priority (POSIX only).  Positive values decrease priority
-      (nicer), negative values increase priority (requires root).  Range is typically -20 to 19.
+      (nicer), negative values increase priority (requires root).  Range is typically -20 to 19.  A process that has
+      the lowest priority already keeps it with a value that is not negative.
     - \c kill_on_parent_exit: a boolean, default @ref Qore::False "False". On Linux, the kernel sends
       \c SIGKILL to the child when the thread that launched it exits, including abrupt termination of the
       parent process. The calling thread must therefore remain alive for the child's intended lifetime.

@@ -332,6 +332,9 @@ static int q_start_parent_exit_watcher(int parent_pipe_read, int parent_pipe_wri
 }
 #endif
 
+//! The lowest priority that nice() sets
+#define LOWEST_NICE 19
+
 struct callback_initializer {
     ResolvedCallReferenceNode* f_on_success;
     ResolvedCallReferenceNode* f_on_setup;
@@ -414,6 +417,8 @@ struct callback_initializer {
         if (killOnParentExit) {
             int err = q_start_parent_exit_watcher(parentPipeRead, parentPipeWrite);
             if (err) {
+                // the launcher reports errno to the parent process
+                errno = err;
                 return bp::error_code(err, boost::system::system_category());
             }
         }
@@ -425,7 +430,16 @@ struct callback_initializer {
             if (nice(niceValue) == -1 && errno != 0) {
                 // nice() can return -1 on success if the new priority is -1
                 // so we need to check errno
-                return bp::error_code(errno, boost::system::system_category());
+                int err = errno;
+                // a priority that is the lowest already stays as it is: Linux accepts this, but macOS, which has
+                // priorities up to 20, limits the new one to 19 in nice() and refuses to go from 20 to 19 with EPERM
+                errno = 0;
+                int prio = getpriority(PRIO_PROCESS, 0);
+                if (niceValue < 0 || errno || prio < LOWEST_NICE) {
+                    // the launcher reports errno to the parent process
+                    errno = err;
+                    return bp::error_code(err, boost::system::system_category());
+                }
             }
         }
 

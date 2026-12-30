@@ -147,3 +147,7 @@ memory limit of a control group (module-process#93).  It runs test_system_memory
 preloaded, which opens /proc/meminfo, /proc/self/cgroup and the files under /sys/fs/cgroup in a temporary directory
 that the test fills (it needs cc, and skips without it), so CI runs these cases for cgroup v1 and v2.  The case with a
 real control group needs systemd-run with a user session, and is skipped where there is none, as in CI.
+
+nice-lowest.qtest runs itself with the lowest priority ("nice -n 20") and checks the "nice" option there.  On Linux, it
+does so once more with nice-lowest-fixture.c preloaded, which makes nice() and getpriority() behave as on macOS, where
+a process can have the priority 20, but nice() limits the new one to 19 (it needs cc, and skips without it).
