@@ -14,6 +14,10 @@
 class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
     private {
         const OneMiB = 1024 * 1024;
+        #! The highest ratio of the times for four times the size that is taken for a linear cost
+        const MaxRatio = 10.0;
+        #! How often the times are measured
+        const MaxRounds = 5;
     }
 
     constructor() : Test("LargeIoAndCloseStdinTimeout", "1.0", \ARGV) {
@@ -51,6 +55,38 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         return elapsed_us;
     }
 
+    #! Checks that the time for four times the size is far from the 16 times (and more) of a quadratic cost
+    /** Other processes of the host can only make a run slower: the shortest time of each size counts, and both are
+        measured again, up to MaxRounds times, as long as the ratio is too high.
+
+        @param what what is measured
+        @param measure returns the time in microseconds for a size in MiB
+        @param small_mb the first size in MiB
+        @param large_mb the second size in MiB
+        @param check False if only the results of the calls are checked, but not the times
+    */
+    private checkLinear(string what, code<int(int)> measure, int small_mb, int large_mb, bool check) {
+        *int t_small;
+        *int t_large;
+        float ratio;
+        int round = 0;
+        do {
+            int t = measure(small_mb);
+            t_small = min(t_small ?? t, t);
+            t = measure(large_mb);
+            t_large = min(t_large ?? t, t);
+            ratio = float(t_large) / float(max(t_small, 1));
+        } while (check && ratio >= MaxRatio && ++round < MaxRounds);
+        string times = sprintf("%s: %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx", what, small_mb,
+            t_small / 1000.0, large_mb, t_large / 1000.0, ratio);
+        if (m_options.verbose > 1) {
+            print(times + "\n");
+        }
+        if (check) {
+            assertLt(MaxRatio, ratio, times + ": must be linear");
+        }
+    }
+
     linearStdinCostTest() {
         # Warm up once so process spawn / allocator cold start does not skew the small-size time
         sendToWc(4);
@@ -62,17 +98,7 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         int small_mb = under_vg ? 4 : 50;
         int large_mb = under_vg ? 16 : 200;
 
-        int t_small = sendToWc(small_mb);
-        int t_large = sendToWc(large_mb);
-        float ratio = float(t_large) / float(max(t_small, 1));
-        if (m_options.verbose > 1) {
-            printf("stdin %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
-                small_mb, t_small / 1000.0, large_mb, t_large / 1000.0, ratio);
-        }
-        if (!under_vg) {
-            assertLt(10.0, ratio, sprintf("200 MiB / 50 MiB time ratio %.2fx must be linear (< 10x; 50 MiB=%.2f ms, "
-                "200 MiB=%.2f ms)", ratio, t_small / 1000.0, t_large / 1000.0));
-        }
+        checkLinear("stdin", \sendToWc(), small_mb, large_mb, !under_vg);
     }
 
     digestIntegrityTest() {
@@ -191,29 +217,10 @@ class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
         # Warm up
         measureOutputDrain(1, False);
 
-        int t_out_small = measureOutputDrain(small_mb, False);
-        int t_out_large = measureOutputDrain(large_mb, False);
-        float out_ratio = float(t_out_large) / float(max(t_out_small, 1));
-        if (m_options.verbose > 1) {
-            printf("stdout drain %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
-                small_mb, t_out_small / 1000.0, large_mb, t_out_large / 1000.0, out_ratio);
-        }
-        if (!under_vg) {
-            assertLt(10.0, out_ratio, sprintf("stdout 64 MiB / 16 MiB drain ratio %.2fx must be linear (< 10x; "
-                "16 MiB=%.2f ms, 64 MiB=%.2f ms)", out_ratio, t_out_small / 1000.0, t_out_large / 1000.0));
-        }
-
-        int t_err_small = measureOutputDrain(small_mb, True);
-        int t_err_large = measureOutputDrain(large_mb, True);
-        float err_ratio = float(t_err_large) / float(max(t_err_small, 1));
-        if (m_options.verbose > 1) {
-            printf("stderr drain %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
-                small_mb, t_err_small / 1000.0, large_mb, t_err_large / 1000.0, err_ratio);
-        }
-        if (!under_vg) {
-            assertLt(10.0, err_ratio, sprintf("stderr 64 MiB / 16 MiB drain ratio %.2fx must be linear (< 10x; "
-                "16 MiB=%.2f ms, 64 MiB=%.2f ms)", err_ratio, t_err_small / 1000.0, t_err_large / 1000.0));
-        }
+        checkLinear("stdout drain", int sub (int mb) { return measureOutputDrain(mb, False); }, small_mb, large_mb,
+            !under_vg);
+        checkLinear("stderr drain", int sub (int mb) { return measureOutputDrain(mb, True); }, small_mb, large_mb,
+            !under_vg);
     }
 
     closeStdinTimeoutTest() {
