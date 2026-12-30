@@ -68,7 +68,9 @@ class OtherUserInfoTest inherits QUnit::Test {
         assertEq(owner, info.uid, "uid: the owner of the process, not the user of the test");
         assertTrue(info.name.size() > 0, "name");
         assertTrue(info.state =~ /^[RSDTIZ]$/, "state " + info.state);
-        assertTrue(info.start_time > 0, "start_time");
+        # the first process can have been started in the first clock tick after the start of the system (Linux: 0)
+        assertEq(Type::Int, info.start_time.type(), "start_time");
+        assertTrue(info.start_time >= 0, "start_time is not negative");
         assertEq(info.start_time, Process::getStartTime(1), "getStartTime()");
         assertEq(0, Process::getParentPid(1), "getParentPid()");
         assertEq(info.name, Process::getName(1), "getName()");

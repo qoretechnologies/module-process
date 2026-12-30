@@ -29,6 +29,7 @@
 #include <qore/Qore.h>
 #include <qore/InputStream.h>
 #include <qore/OutputStream.h>
+#include "ProcessStreamCall.h"
 
 DLLLOCAL extern QoreClass* QC_PROCESSINPUTSTREAM;
 DLLLOCAL extern QoreClass* QC_PROCESSOUTPUTSTREAM;
@@ -89,9 +90,14 @@ private:
     int fd = -1;
     int peeked = -1;
     bool eof = false;
+    std::atomic<bool> in_use{false};
 
     //! Consumes the buffered peek byte and appends any immediately available bytes without blocking
     DLLLOCAL int64 readPeeked(void* ptr, int64 limit);
+    //! The work of read(), for a call that has marked the stream as in use
+    DLLLOCAL int64 readIntern(void* ptr, int64 limit, ExceptionSink* xsink);
+    //! The work of readNonBlock(), for a call that has marked the stream as in use
+    DLLLOCAL int64 readNonBlockIntern(void* ptr, int64 limit, ExceptionSink* xsink);
 };
 
 //! Private data for Qore::Process::ProcessOutputStream
@@ -126,15 +132,22 @@ public:
     }
 
     DLLLOCAL int getPollableDescriptor() const override {
-        return closed ? -1 : fd;
+        return closed ? -1 : fd.load();
     }
 
     DLLLOCAL int64 writeNonBlock(const void* ptr, int64 count, ExceptionSink* xsink) override;
     DLLLOCAL int64 writeWithTimeout(const void* ptr, int64 count, int64 timeout_ms, ExceptionSink* xsink) override;
 
 private:
-    int fd = -1;
-    bool closed = false;
+    // atomic, as isClosed() and getPollableDescriptor() do not mark the stream as in use
+    std::atomic<int> fd{-1};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> in_use{false};
+
+    //! The work of write(), for a call that has marked the stream as in use
+    DLLLOCAL void writeIntern(const void* ptr, int64 count, ExceptionSink* xsink);
+    //! The work of writeNonBlock(), for a call that has marked the stream as in use
+    DLLLOCAL int64 writeNonBlockIntern(const void* ptr, int64 count, ExceptionSink* xsink);
 
     DLLLOCAL void raiseClosedReader(ExceptionSink* xsink) const;
 };

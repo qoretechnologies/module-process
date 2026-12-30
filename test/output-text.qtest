@@ -79,6 +79,7 @@ class OutputTextTest inherits QUnit::Test {
         addTestCase("invalid bytes: replace, other encodings", \replaceEncodingTest());
         addTestCase("character cut by the end of the output", \endTest());
         addTestCase("the end of a block", \blockTest());
+        addTestCase("output in several blocks", \severalBlocksTest());
         addTestCase("other encodings", \encodingTest());
         addTestCase("threads", \threadTest());
         addTestCase("option values", \optionErrorTest());
@@ -454,6 +455,90 @@ class OutputTextTest inherits QUnit::Test {
                 }
             }
         }
+    }
+
+    #! Output that waits in several blocks: characters and invalid parts lie over the ends of the blocks
+    severalBlocksTest() {
+        # the length of the pattern is odd, so that each end of a block cuts it at another place
+        const binary Part = <61c3a4e382b9f09f98807a>;
+        const binary Bad = <61c3a4ffe382b9f09f987ae282>;
+        const binary Fixed = <61c3a4efbfbde382b9efbfbd7aefbfbd>;
+        int count = 25000;
+        binary good = binary(strmul(Part.toString("UTF-8"), count));
+        # each invalid part is followed by a character that does not complete it
+        binary bad;
+        binary fixed;
+        for (int i = 0; i < 1000; ++i) {
+            bad += Part + Part + Bad;
+            fixed += Part + Part + Fixed;
+        }
+        while (bad.size() < 200000) {
+            bad += bad;
+            fixed += fixed;
+        }
+        foreach string mode in ("raise", "latin1", "keep", "replace") {
+            # the first bytes are read apart, so that the first block starts within its data
+            foreach int size in ((5, 1000, 4096, 65535, 65536, 65537, 10000000)) {
+                if (size < 1000 && mode != "replace") {
+                    continue;
+                }
+                string info = sprintf("%s %d", mode, size);
+                foreach binary data in ((good, bad)) {
+                    bool valid = data.size() == good.size() && data == good;
+                    if (!valid && mode == "raise") {
+                        continue;
+                    }
+                    Process p = start("cat", {"encoding_errors": mode});
+                    p.write(data);
+                    p.closeStdin();
+                    # all the output is in the buffer
+                    assertTrue(p.wait(), info);
+                    assertEq("a", p.readStdout(1), info);
+                    binary all = <61>;
+                    while (*string str = p.readStdout(size)) {
+                        if (str.size() > max(size, 4)) {
+                            fail(sprintf("%s: %d bytes", info, str.size()));
+                        }
+                        if (mode == "replace" || (valid && mode != "latin1")) {
+                            # each piece has only complete characters
+                            if (!str.encoding().equalPartial("UTF-8") || str.length() > str.size()) {
+                                fail(info);
+                            }
+                        }
+                        all += binary(str);
+                    }
+                    assertEq(!valid && mode == "replace" ? fixed.toMD5() : data.toMD5(), all.toMD5(), info);
+                }
+            }
+        }
+
+        # with "raise", each group of invalid bytes gives one error, and all the text around it is returned
+        Process p = start("cat");
+        binary text;
+        for (int i = 0; i < 20000; ++i) {
+            text += <61c3a4c3b67affff>;
+        }
+        p.write(text);
+        p.closeStdin();
+        assertTrue(p.wait());
+        int errors = 0;
+        string all = "";
+        while (True) {
+            try {
+                *string str = p.readStdout(10000000);
+                if (!str) {
+                    break;
+                }
+                all += str;
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err != "INVALID-ENCODING") {
+                    rethrow;
+                }
+                ++errors;
+            }
+        }
+        assertEq(20000, errors);
+        assertEq(strmul("aäöz", 20000).toMD5(), all.toMD5());
     }
 
     encodingTest() {

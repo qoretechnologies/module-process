@@ -318,8 +318,9 @@ string sub do_run(string code, *timeout ms) {
         assertEq(0, mkfifo(path));
         string child = childCode(path);
         foreach string code in (child, "(" + child + ") | cat", "(" + child + ") & wait") {
-            # a child that has not started in the time gets more
-            for (timeout ms = 500; True; ms *= 2) {
+            # a child that has not started in the time gets more; one that never writes is an error
+            bool done;
+            for (timeout ms = 500; ms <= 32000; ms *= 2) {
                 File f();
                 f.open2(path, O_RDONLY | O_NONBLOCK);
                 hash<ProcessResult> h = Process::run("sh", ("-c", code), NOTHING, ms);
@@ -332,8 +333,10 @@ string sub do_run(string code, *timeout ms) {
                 assertEq("x\n", str, code);
                 assertTrue(f.isDataAvailable(Bound), code + ": the processes have ended");
                 assertNothing(f.read(1), code + ": the processes have ended");
+                done = True;
                 break;
             }
+            assertTrue(done, code + ": the child has started");
         }
     }
 

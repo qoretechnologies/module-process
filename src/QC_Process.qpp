@@ -171,6 +171,31 @@ public:
     ConstructorSerializerHelper& operator=(const ConstructorSerializerHelper&) = delete;
 };
 
+// starts a process for a new Process object; if the start fails, also if it is cancelled or runs into a time limit,
+// the background threads have ended and the child has been ended and collected when the call returns
+static void start_process(QoreObject* self, const char* command, const QoreListNode* arguments,
+        const QoreHashNode* options, ExceptionSink* xsink) {
+    ReferenceHolder<ProcessPriv> priv(xsink);
+    try {
+        {
+            ConstructorSerializerHelper csh;
+            priv = new ProcessPriv(command, arguments, options, xsink);
+        }
+        if (*xsink) {
+            // constructor_serializer is not held while the threads are joined: an output stream given can be starting
+            // a process in the I/O thread
+            priv->finalizeStreams(xsink);
+            ConstructorSerializerHelper csh;
+            priv->releaseProcess();
+            return;
+        }
+    } catch (const std::exception& ex) {
+        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
+        return;
+    }
+    self->setPrivate(CID_PROCESS, priv.release());
+}
+
 // the child fork handler of constructor_serializer (see QoreForkHandler.h): the lock is held while the launch
 // callbacks (user code) run and during releaseProcess(), so fork() does not wait for
 // it (QFR_MODULE_RESET); the child initializes it again, unlocked, and takes it again as often as the forking thread
@@ -236,37 +261,6 @@ void notify_reaper_shrink_fifo(const char* path, size_t remaining) noexcept {
         ssize_t n = ::write(fd, &b, 1);
         (void)n;
         ::close(fd);
-    }
-}
-
-// Test-only hold point ("ready_fifo:go_fifo"): writes 1 byte non-blockingly to ready_fifo and blocks reading
-// 1 byte from go_fifo so tests can deterministically verify that defer_process_priv_destroy() does not return
-// before the reaper has registered and attached to QoreProgram (qore#8900 fu5).
-void wait_reaper_attach_hold_point(const std::string& spec) {
-    if (spec.empty()) {
-        return;
-    }
-    size_t sep = spec.find(':');
-    if (sep == std::string::npos || sep == 0 || sep + 1 >= spec.size()) {
-        return;
-    }
-    std::string ready_path = spec.substr(0, sep);
-    std::string go_path = spec.substr(sep + 1);
-    int rfd = ::open(ready_path.c_str(), O_WRONLY | O_NONBLOCK);
-    if (rfd >= 0) {
-        char b = 'r';
-        ssize_t n = ::write(rfd, &b, 1);
-        (void)n;
-        ::close(rfd);
-    }
-    int gfd = ::open(go_path.c_str(), O_RDONLY);
-    if (gfd >= 0) {
-        char b = 0;
-        ssize_t n;
-        do {
-            n = ::read(gfd, &b, 1);
-        } while (n < 0 && errno == EINTR);
-        ::close(gfd);
     }
 }
 
@@ -374,7 +368,7 @@ void deferred_reaper_worker(DeferredReaperState* st) noexcept {
                 is_reg = true;
             }
 
-            wait_reaper_attach_hold_point(item->priv->getTestReaperAttachFifo());
+            process_test_hold_point(item->priv->getTestReaperAttachFifo());
 
             {
                 ExceptionSink pgm_xs;
@@ -661,7 +655,9 @@ hashdecl Qore::Process::SystemMemoryInfo {
     int total;
     //! the memory in bytes available to new allocations without swapping
     /** On systems where the current process runs under a memory limit, such as a Linux control group limit set
-        for a container or a macOS jetsam limit, the memory remaining under the limit is returned if it is less
+        for a container or a macOS jetsam limit, the memory remaining under the limit is returned if it is less.
+        The inactive file cache of a Linux control group does not count as used, as the kernel frees it when the
+        memory is needed; see @ref Qore::Process::Process::getSystemMemoryInfo() "Process::getSystemMemoryInfo()"
     */
     int available;
     //! the memory limit in bytes that applies to the current process, if any
@@ -837,7 +833,7 @@ p.wait();
       output, use a single-byte encoding like \c "ASCII", which is not checked, or the binary read methods instead.
     - \c encoding_errors: a string that says what output that is not valid in a multi-byte \c encoding gives in
       @ref readStdout() and @ref readStderr(), as for the other @ref encoding_errors "readers of text".  Available since
-      process 2.3.
+      process 2.5.
       - \c "raise" (the default): the valid text before the invalid bytes is returned first; the next read raises an
         \c INVALID-ENCODING exception once and skips them, and the read after it returns the output that follows; the
         number of exceptions depends on how the output arrives, as invalid bytes that arrive together give one
@@ -945,6 +941,11 @@ on_success: {name: "on_success", exe: "/opt/local/libexec/gnubin/true", pid: 493
       @ref Qore::fork() "fork()", its methods raise \c PROCESS-FORK-ERROR, since its child process and the thread
       that reads its output belong to the parent, and deleting it there neither waits for that thread nor stops the
       parent's child process.  New Process objects can be made in the child.
+    - If the thread that starts a process is cancelled or runs into a time limit of its sandbox before the constructor
+      returns, the constructor raises that error, and the child process, if it had been started, is killed.  The
+      constructor returns after an output stream call that is running in the I/O thread has returned.  For this reason,
+      a start that fails in a launch callback of another process waits for itself if its own output stream is starting a
+      process at that time, since processes are started one after the other.
  */
 qclass Process [dom=EXTERNAL_PROCESS; arg=ProcessPriv* priv; ns=Qore::Process];
 
@@ -983,12 +984,7 @@ Process::constructor(int pid) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command) [flags=NAMED_ARGS] {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), 0, 0, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), nullptr, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1004,12 +1000,7 @@ Process::constructor(string command) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command, hash<auto> options) {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), 0, options, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), nullptr, options, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1024,12 +1015,7 @@ Process::constructor(string command, hash<auto> options) {
     \c boost::process
  */
 Process::constructor(string command, softlist<softstring> arguments) {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), arguments, 0, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), arguments, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1049,12 +1035,7 @@ Process::constructor(string command, softlist<softstring> arguments) {
     \c boost::process
 */
 Process::constructor(string command, softlist<softstring> arguments, hash<auto> options) [flags=NAMED_ARGS] {
-    ConstructorSerializerHelper csh;
-    try {
-        self->setPrivate(CID_PROCESS, new ProcessPriv(command->c_str(), arguments, options, xsink));
-    } catch (const std::exception& ex) {
-        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", ex.what());
-    }
+    start_process(self, command->c_str(), arguments, options, xsink);
 }
 
 //! Copy method - instance of this class cannot be copied.
@@ -1669,6 +1650,11 @@ nothing Process::write(number data) [flags=NAMED_ARGS] {
 /** This method closes the stdin pipe to the child process, signaling end-of-file
     to programs that read from stdin until EOF.
 
+    @param timeout_ms optional maximum time to wait for pending asynchronous writes to complete before closing stdin;
+    omitted, @ref nothing, or a negative value waits without a time limit.  If the limit expires while writes are
+    still pending, \c PROCESS-CLOSESTDIN-TIMEOUT is thrown, stdin remains open, and the process remains usable (a
+    subsequent call can wait again).
+
     @par Example:
     @code{.py}
 Process p("sort");
@@ -1681,11 +1667,15 @@ string sorted = p.readStdout(1000);
     @throw PROCESS-CHECK-ERROR in case child handle was not properly initialized
     @throw PROCESS-CLOSESTDIN-ERROR in case of an error closing the stdin pipe, or if called from this
     process's own background I/O thread while an async write is pending
+    @throw PROCESS-CLOSESTDIN-TIMEOUT if \a timeout_ms expired while pending stdin writes had not yet completed
 
     @note This method waits for any pending write operations to complete before closing stdin
+
+    @since process 2.4 added the optional \a timeout_ms parameter
  */
-nothing Process::closeStdin() {
-    priv->closeStdin(xsink);
+nothing Process::closeStdin(*timeout timeout_ms) [flags=NAMED_ARGS] {
+    bool has_timeout = args && !args->retrieveEntry(0).isNothing();
+    priv->closeStdin(has_timeout, timeout_ms, xsink);
 }
 
 //! Returns a @ref ProcessInputStream reading directly from the child process's standard output pipe
@@ -2035,6 +2025,8 @@ static *string Process::searchPath(string command, hash<auto> options) [flags=NA
       \c PROCESS-GETMEMORYINFO-UNSUPPORTED-ERROR exception is thrown
     - on MacOS the memory of another process cannot be read unless the calling process has root privileges or the
       process has the \c "com.apple.system-task-ports" entitlement
+    - On Linux, a sandbox must allow <tt>/proc/PID/statm</tt> and <tt>/proc/PID/smaps_rollup</tt> to be read by name;
+      see @ref process_proc_files
 
     @see HAVE_PROCESS_GETMEMORYINFO
 */
@@ -2059,6 +2051,8 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo() {
     - on MacOS the memory of another process cannot be read unless the calling process has root privileges or the
       process has the \c "com.apple.system-task-ports" entitlement
     - a zombie has no memory: every value is 0
+    - On Linux, a sandbox must allow <tt>/proc/PID/statm</tt> and <tt>/proc/PID/smaps_rollup</tt> to be read by name;
+      see @ref process_proc_files
 
     @see HAVE_PROCESS_GETMEMORYINFO
 */
@@ -2081,8 +2075,10 @@ static hash<MemorySummaryInfo> Process::getMemorySummaryInfo(int pid) [flags=NAM
     @throw PROCESS-CHECKPID-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for this method
     on the current platform
 
-    @note this method has been implemented for Unix and Unix-like systems only; on all other platforms a
-    \c PROCESS-CHECKPID-UNSUPPORTED-ERROR exception is thrown
+    @note
+    - this method has been implemented for Unix and Unix-like systems only; on all other platforms a
+      \c PROCESS-CHECKPID-UNSUPPORTED-ERROR exception is thrown
+    - On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_CHECKPID
@@ -2134,6 +2130,8 @@ static nothing Process::terminate(int pid) [flags=NAMED_ARGS] {
     @throw PROCESS-WAITFORTERMINATION-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
 
+    @note On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
+
     @see
     - @ref HAVE_PROCESS_WAITFORTERMINATION
     - @ref Process::terminate()
@@ -2183,6 +2181,8 @@ static list<float> Process::getLoadAvg() [flags=RET_VALUE_ONLY] {
     this method on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process's descriptors cannot be read in the current sandbox
 
+    @note On Linux, a sandbox must allow <tt>/proc/PID/fd</tt> to be read by name; see @ref process_proc_files
+
     @see
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
 */
@@ -2199,6 +2199,8 @@ static int Process::getDescriptorCount(int pid) [flags=RET_VALUE_ONLY,NAMED_ARGS
     @throw PROCESS-GETDESCRIPTORCOUNT-ERROR an error occurred getting the descriptor count
     @throw PROCESS-GETDESCRIPTORCOUNT-UNSUPPORTED-ERROR this exception is thrown if there is no implementation for
     this method on the current platform
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID/fd</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETDESCRIPTORCOUNT
@@ -2336,7 +2338,9 @@ printf("CPU time: user=%.2f sys=%.2f\n", usage.user_time, usage.system_time);
     @throw PROCESS-GETRESOURCEUSAGE-UNSUPPORTED-ERROR if getting resource usage for arbitrary PIDs
         is not supported on this platform (only supported on Linux)
 
-    @note On Linux, this reads from /proc/PID/stat.  Not all fields are available.
+    @note
+    - On Linux, this reads from /proc/PID/stat.  Not all fields are available.
+    - On Linux, a sandbox must allow <tt>/proc/PID/stat</tt> to be read by name; see @ref process_proc_files
 */
 static hash<ResourceUsageInfo> Process::getResourceUsage(int pid) [flags=NAMED_ARGS] {
     if (check_int_range("PROCESS-GETRESOURCEUSAGE-ERROR", "PID", pid, xsink)) {
@@ -2359,8 +2363,10 @@ printf("Child processes: %y\n", children);
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
 
-    @note On Linux, this reads the children of every thread of the process (/proc/PID/task/TID/children) if
-    available, otherwise scans /proc
+    @note
+    - On Linux, this reads the children of every thread of the process (/proc/PID/task/TID/children) if
+      available, otherwise scans /proc
+    - On Linux, a sandbox must allow <tt>/proc/PID/task</tt> to be read by name; see @ref process_proc_files
 */
 list<int> Process::getChildPids() {
     return priv->getChildPids(xsink);
@@ -2381,6 +2387,8 @@ printf("My child processes: %y\n", children);
     @throw PROCESS-GETCHILDPIDS-ERROR in case of error getting child PIDs
     @throw PROCESS-GETCHILDPIDS-UNSUPPORTED-ERROR if getting child PIDs is not supported on this platform
     @throw FILESYSTEM-ACCESS-DENIED \c /proc cannot be read in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID/task</tt> to be read by name; see @ref process_proc_files
 */
 static list<int> Process::getChildPids(int pid) [flags=NAMED_ARGS] {
     if (check_int_range("PROCESS-GETCHILDPIDS-ERROR", "PID", pid, xsink)) {
@@ -2429,6 +2437,8 @@ p.terminateTree();  # kills bash and both sleep processes
     @throw PROCESS-TERMINATE-ERROR in case of error terminating the process, or if the processes of the system
     cannot be listed
     @throw FILESYSTEM-ACCESS-DENIED \c /proc cannot be read in the current sandbox (Linux)
+
+    @note On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 */
 bool Process::terminateTree() {
     return priv->terminateTree(xsink);
@@ -2585,8 +2595,10 @@ bool same = Process::checkPid(pid) && Process::getStartTime(pid) == start;
     @throw PROCESS-GETSTARTTIME-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
 
-    @note unlike a wall-clock start time derived from the boot time (as <tt>ps -o lstart</tt> shows it on Linux), the
-    value does not move when the system clock is adjusted
+    @note
+    - unlike a wall-clock start time derived from the boot time (as <tt>ps -o lstart</tt> shows it on Linux), the
+      value does not move when the system clock is adjusted
+    - On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETSTARTTIME
 
@@ -2621,6 +2633,7 @@ printf("%s (pid %d) was started by pid %d\n", info.name, info.pid, info.ppid);
       \c Z and the parent, group, user and start time that it had; on macOS its name is its short name (at most 16
       bytes), as the kernel keeps no other for it; the same applies on macOS to a process of another user, unless the
       caller is root
+    - On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETINFO
 
@@ -2644,6 +2657,8 @@ hash<ProcessInfo> me = Process::getInfo();
     @throw PROCESS-GETINFO-ERROR the process cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
 
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
+
     @see HAVE_PROCESS_GETINFO
 
     @since process 2.2
@@ -2665,6 +2680,8 @@ int parent = Process::getParentPid(pid);
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETINFO
@@ -2693,6 +2710,8 @@ bool codex = Process::getName(pid) == "codex";
     @throw PROCESS-GETINFO-ERROR the PID is not positive, or the process does not exist or cannot be inspected
     @throw PROCESS-GETINFO-UNSUPPORTED-ERROR this method is not available on the current platform
     @throw FILESYSTEM-ACCESS-DENIED the process cannot be inspected in the current sandbox
+
+    @note On Linux, a sandbox must allow <tt>/proc/PID</tt> to be read by name; see @ref process_proc_files
 
     @see
     - @ref HAVE_PROCESS_GETINFO
@@ -2728,6 +2747,7 @@ printf("Current process: %s\n", cmdline);
     - On all platforms, returns the full command line with arguments separated by spaces
     - On macOS, may require elevated privileges to read command lines of other users' processes
     - On FreeBSD/DragonFly/NetBSD/OpenBSD, requires the kvm library
+    - On Linux, a sandbox must allow <tt>/proc/PID/cmdline</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETCOMMANDLINE
 
@@ -2807,8 +2827,16 @@ int workers = info.available / (2 * 1024 * 1024 * 1024);
     - Supported on Linux and macOS
     - On Linux, a memory limit of the control group of the current process (cgroup v1 or v2), such as the limit of
       a container, is returned in \c limit, and the memory remaining under it limits \c available
+    - The memory remaining under the limit of a control group is the limit less the usage of the group without its
+      inactive file cache (\c inactive_file in \c memory.stat, \c total_inactive_file with cgroup v1), which the
+      kernel frees without swapping when the memory is needed.  Shared memory and files in a \c tmpfs file system
+      count as used, as the kernel cannot free them without swapping.  The active file cache and kernel memory
+      deliberately count as used too, although some of them can be freed: \c available is a value on the safe side.  If the group has no
+      readable \c memory.stat, the whole file cache counts as used
     - On macOS, a memory limit of the current process (a jetsam limit, as set by \c launchd, for example) is
       returned in \c limit, and the memory remaining under it limits \c available
+    - On Linux, a sandbox must allow <tt>/proc/meminfo</tt> and <tt>/proc/self/cgroup</tt> to be read by name; see
+      @ref process_proc_files
 
     @see HAVE_PROCESS_GETSYSTEMMEMORYINFO
 
@@ -2875,6 +2903,7 @@ if (pids) {
       listening sockets; only LISTEN-state sockets are matched
     - On FreeBSD/DragonFly, this uses sysctl KERN_PROC_FILEDESC to enumerate file descriptors
     - May require elevated privileges to see sockets of other users' processes
+    - On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETPIDSFORPORT
 
@@ -2910,6 +2939,7 @@ if (pids) {
     - On macOS, this uses native libproc APIs to enumerate process file descriptors and match Unix socket paths
     - On FreeBSD/DragonFly, this uses sysctl KERN_PROC_FILEDESC to enumerate file descriptors
     - May require elevated privileges to see sockets of other users' processes
+    - On Linux, a sandbox must allow <tt>/proc</tt> to be read by name; see @ref process_proc_files
 
     @see HAVE_PROCESS_GETPIDSFORUNIXSOCKET
 

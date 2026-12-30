@@ -1,0 +1,354 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires process
+
+%exec-class LargeIoAndCloseStdinTimeoutTest
+
+class LargeIoAndCloseStdinTimeoutTest inherits QUnit::Test {
+    private {
+        const OneMiB = 1024 * 1024;
+    }
+
+    constructor() : Test("LargeIoAndCloseStdinTimeout", "1.0", \ARGV) {
+        addTestCase("linear stdin cost up to 200 MB (ratio of two sizes)", \linearStdinCostTest());
+        addTestCase("digest integrity across 64 KiB block boundaries (stdin + stdout + stderr)", \digestIntegrityTest());
+        addTestCase("linear output buffer draining in small chunks (stdout + stderr)", \linearOutputDrainTest());
+        addTestCase("closeStdin with timeout when child does not read, then succeeds", \closeStdinTimeoutTest());
+        addTestCase("closeStdin without timeout, NOTHING, and negative timeout", \closeStdinDefaultVariantsTest());
+        addTestCase("early child exit frees queued stdin blocks while Process stays alive", \earlyExitFreesQueuedInputTest());
+        set_return_value(main());
+    }
+
+    #! Sends \a mb MiB in a single write() to `wc -c` and returns elapsed microseconds
+    private int sendToWc(int mb) {
+        int expected = mb * OneMiB;
+        binary payload = binary(strmul("a", expected));
+        Process p("wc", ("-c",));
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+                p.wait();
+            }
+        }
+        int t0 = clock_get_monotonic_us();
+        p.write(payload);
+        p.closeStdin();
+        p.wait();
+        int elapsed_us = clock_get_monotonic_us() - t0;
+        assertEq(0, p.exitCode(), sprintf("wc -c exited cleanly for %d MiB", mb));
+        string out = "";
+        while (*string s = p.readStdout(4096)) {
+            out += s;
+        }
+        assertEq(expected.toString(), trim(out), sprintf("wc -c counted all %d bytes", expected));
+        return elapsed_us;
+    }
+
+    linearStdinCostTest() {
+        # Warm up once so process spawn / allocator cold start does not skew the small-size time
+        sendToWc(4);
+
+        # 50 MiB vs 200 MiB (4x size): quadratic O(N^2) scales ~16x (observed ~25x before fix); linear O(N) scales ~4x.
+        # Under Valgrind, use smaller sizes (4 MiB vs 16 MiB) so the test finishes well within CI timeouts while
+        # still exercising > 64 blocks and verifying exact byte counts.
+        bool under_vg = (ENV.LD_PRELOAD ?? "") =~ /vgpreload/ || (ENV.VALGRIND_LIB ?? "") != "";
+        int small_mb = under_vg ? 4 : 50;
+        int large_mb = under_vg ? 16 : 200;
+
+        int t_small = sendToWc(small_mb);
+        int t_large = sendToWc(large_mb);
+        float ratio = float(t_large) / float(max(t_small, 1));
+        if (m_options.verbose > 1) {
+            printf("stdin %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
+                small_mb, t_small / 1000.0, large_mb, t_large / 1000.0, ratio);
+        }
+        if (!under_vg) {
+            assertLt(10.0, ratio, sprintf("200 MiB / 50 MiB time ratio %.2fx must be linear (< 10x; 50 MiB=%.2f ms, "
+                "200 MiB=%.2f ms)", ratio, t_small / 1000.0, t_large / 1000.0));
+        }
+    }
+
+    digestIntegrityTest() {
+        # Build a non-uniform payload spanning many 64 KiB blocks (including unaligned tail bytes)
+        binary block = get_random_bytes(65537);
+        binary payload = binary();
+        for (int i = 0; i < 48; ++i) {
+            payload += block;
+        }
+        # ~3.15 MiB with non-power-of-two block alignment
+        string expected_sha = SHA256(payload).toHex();
+
+        # Round-trip through `cat` in mixed write sizes (small + > 64 KiB + unaligned)
+        Process p("cat");
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+                p.wait();
+            }
+        }
+        # Write in varied slice sizes that cross 64 KiB block boundaries
+        int pos = 0;
+        list<int> sizes = (1, 17, 4095, 65536, 70000, 131072, 33333, 500000);
+        int si = 0;
+        while (pos < payload.size()) {
+            int n = min(sizes[si % sizes.size()], payload.size() - pos);
+            p.write(payload.substr(pos, n));
+            pos += n;
+            ++si;
+        }
+        p.closeStdin();
+
+        # Read stdout in varied chunk sizes (both binary and timeout variants)
+        binary got = binary();
+        int ri = 0;
+        list<int> read_sizes = (7, 513, 4096, 65536, 100000);
+        while (True) {
+            int rsz = read_sizes[ri % read_sizes.size()];
+            ++ri;
+            *binary chunk = (ri % 2 == 0) ? p.readStdoutBinary(rsz, 5s) : p.readStdoutBinary(rsz);
+            if (chunk.val()) {
+                got += chunk;
+            } else if (!p.running()) {
+                break;
+            }
+        }
+        p.wait();
+        # Drain any remaining buffered bytes after wait() guarantees all output has arrived
+        while (*binary tail = p.readStdoutBinary(65536)) {
+            got += tail;
+        }
+        assertEq(0, p.exitCode(), "cat exited cleanly");
+        assertEq(payload.size(), got.size(), "all bytes echoed back");
+        assertEq(expected_sha, SHA256(got).toHex(), "SHA-256 digest matches across stdin and stdout");
+
+        # Also verify stderr binary integrity
+        Process pe("sh", ("-c", "cat >&2"));
+        on_exit {
+            if (pe.running()) {
+                pe.terminate();
+                pe.wait();
+            }
+        }
+        pe.write(payload);
+        pe.closeStdin();
+        binary err_got = binary();
+        while (True) {
+            *binary chunk = pe.readStderrBinary(12345, 5s);
+            if (chunk.val()) {
+                err_got += chunk;
+            } else if (!pe.running()) {
+                break;
+            }
+        }
+        pe.wait();
+        while (*binary tail = pe.readStderrBinary(65536)) {
+            err_got += tail;
+        }
+        assertEq(0, pe.exitCode(), "cat >&2 exited cleanly");
+        assertEq(expected_sha, SHA256(err_got).toHex(), "SHA-256 digest matches across stdin and stderr");
+    }
+
+    #! Accumulates \a mb MiB in OutputBuffer (stdout or stderr), then drains in 4 KiB chunks; returns drain us
+    private int measureOutputDrain(int mb, bool use_stderr) {
+        int expected = mb * OneMiB;
+        # Generate exact byte count via dd from /dev/zero -> tr / head or dd directly
+        string cmd = use_stderr
+            ? sprintf("{ dd if=/dev/zero bs=65536 count=%d 2>/dev/null; } >&2", mb * 16)
+            : sprintf("dd if=/dev/zero bs=65536 count=%d 2>/dev/null", mb * 16);
+        Process p("sh", ("-c", cmd));
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+                p.wait();
+            }
+        }
+        # Wait for the child to exit so the entire output is buffered in OutputBuffer before draining
+        p.wait();
+        assertEq(0, p.exitCode(), sprintf("dd %d MiB exited cleanly", mb));
+
+        int t0 = clock_get_monotonic_us();
+        int total = 0;
+        while (*binary chunk = use_stderr ? p.readStderrBinary(4096) : p.readStdoutBinary(4096)) {
+            total += chunk.size();
+        }
+        int drain_us = clock_get_monotonic_us() - t0;
+        assertEq(expected, total, sprintf("drained all %d bytes from %s", expected, use_stderr ? "stderr" : "stdout"));
+        return drain_us;
+    }
+
+    linearOutputDrainTest() {
+        bool under_vg = (ENV.LD_PRELOAD ?? "") =~ /vgpreload/ || (ENV.VALGRIND_LIB ?? "") != "";
+        int small_mb = under_vg ? 2 : 16;
+        int large_mb = under_vg ? 8 : 64;
+
+        # Warm up
+        measureOutputDrain(1, False);
+
+        int t_out_small = measureOutputDrain(small_mb, False);
+        int t_out_large = measureOutputDrain(large_mb, False);
+        float out_ratio = float(t_out_large) / float(max(t_out_small, 1));
+        if (m_options.verbose > 1) {
+            printf("stdout drain %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
+                small_mb, t_out_small / 1000.0, large_mb, t_out_large / 1000.0, out_ratio);
+        }
+        if (!under_vg) {
+            assertLt(10.0, out_ratio, sprintf("stdout 64 MiB / 16 MiB drain ratio %.2fx must be linear (< 10x; "
+                "16 MiB=%.2f ms, 64 MiB=%.2f ms)", out_ratio, t_out_small / 1000.0, t_out_large / 1000.0));
+        }
+
+        int t_err_small = measureOutputDrain(small_mb, True);
+        int t_err_large = measureOutputDrain(large_mb, True);
+        float err_ratio = float(t_err_large) / float(max(t_err_small, 1));
+        if (m_options.verbose > 1) {
+            printf("stderr drain %d MiB: %.2f ms, %d MiB: %.2f ms, ratio: %.2fx\n",
+                small_mb, t_err_small / 1000.0, large_mb, t_err_large / 1000.0, err_ratio);
+        }
+        if (!under_vg) {
+            assertLt(10.0, err_ratio, sprintf("stderr 64 MiB / 16 MiB drain ratio %.2fx must be linear (< 10x; "
+                "16 MiB=%.2f ms, 64 MiB=%.2f ms)", err_ratio, t_err_small / 1000.0, t_err_large / 1000.0));
+        }
+    }
+
+    closeStdinTimeoutTest() {
+        TmpDir td("process-closestdin-");
+        string gate = td.path + "/gate.fifo";
+        assertEq(0, mkfifo(gate, 0600), "created gate FIFO");
+        on_exit unlink(gate);
+
+        # Child blocks opening/reading the gate FIFO before reading stdin
+        Process p("sh", ("-c", "read go < \"$1\"; wc -c", "_", gate));
+        on_exit {
+            if (p.running()) {
+                p.terminate();
+                p.wait();
+            }
+        }
+
+        # Write 2 MiB (> OS pipe buffer) so the async stdin write stays pending while child is blocked on gate
+        int payload_size = 2 * OneMiB;
+        binary payload = binary(strmul("z", payload_size));
+        p.write(payload);
+
+        # Timed closeStdin must fail with PROCESS-CLOSESTDIN-TIMEOUT and leave stdin open and process usable
+        int t0 = clock_get_monotonic_us();
+        assertThrows("PROCESS-CLOSESTDIN-TIMEOUT", \p.closeStdin(), (50ms,));
+        int elapsed_ms = (clock_get_monotonic_us() - t0) / 1000;
+        assertGe(40, elapsed_ms, "waited at least ~50 ms before timing out");
+        assertLt(5000, elapsed_ms, "did not block indefinitely");
+
+        # Zero timeout must also fail immediately when writes are pending
+        assertThrows("PROCESS-CLOSESTDIN-TIMEOUT", \p.closeStdin(), (0ms,));
+        assertTrue(p.running(), "process is still running and usable after closeStdin timeout");
+
+        # Now release the gate from a background thread while closeStdin(MAXINT) waits — verifies a very large
+        # timeout does not overflow steady_clock and fail immediately
+        Counter waiter_started(1);
+        background sub () {
+            waiter_started.dec();
+            File f();
+            f.open2(gate, O_WRONLY);
+            f.write("go\n");
+            f.close();
+        }();
+        waiter_started.waitForZero();
+
+        # A second closeStdin() call with MAXINT waits cleanly, completes, and signals EOF to the child
+        p.closeStdin(MAXINT);
+        p.wait();
+        assertEq(0, p.exitCode(), "child exited cleanly after second closeStdin()");
+        string out = "";
+        while (*string s = p.readStdout(4096)) {
+            out += s;
+        }
+        assertEq(payload_size.toString(), trim(out), "child received all bytes after closeStdin timeout recovery");
+    }
+
+    closeStdinDefaultVariantsTest() {
+        foreach auto arg in (NOTHING, -1) {
+            Process p("wc", ("-c",));
+            on_exit {
+                if (p.running()) {
+                    p.terminate();
+                    p.wait();
+                }
+            }
+            p.write("hello world");
+            if (exists arg) {
+                p.closeStdin(arg);
+            } else {
+                p.closeStdin(NOTHING);
+            }
+            p.wait();
+            assertEq(0, p.exitCode());
+            assertEq("11", trim(p.readStdout(1024) ?? ""));
+        }
+
+        # closeStdin(0ms) with no pending writes succeeds immediately
+        Process p2("wc", ("-c",));
+        on_exit {
+            if (p2.running()) {
+                p2.terminate();
+                p2.wait();
+            }
+        }
+        p2.closeStdin(0ms);
+        p2.wait();
+        assertEq(0, p2.exitCode());
+        assertEq("0", trim(p2.readStdout(1024) ?? ""));
+
+        # readStdoutBinary with MAXINT timeout must not overflow steady_clock and return prematurely
+        Process p3("sh", ("-c", "printf ok"));
+        on_exit {
+            if (p3.running()) {
+                p3.terminate();
+                p3.wait();
+            }
+        }
+        *binary out3 = p3.readStdoutBinary(64, MAXINT);
+        p3.wait();
+        assertEq(binary("ok"), out3, "readStdoutBinary(MAXINT) waits cleanly without deadline overflow");
+    }
+
+    earlyExitFreesQueuedInputTest() {
+        bool under_vg = (ENV.LD_PRELOAD ?? "") =~ /vgpreload/ || (ENV.VALGRIND_LIB ?? "") != "";
+        int chunk_mb = under_vg ? 2 : 64;
+        int rounds = 4;
+        binary payload = binary(strmul("q", chunk_mb * OneMiB));
+
+        int rss_before = Process::getMemorySummaryInfo(getpid()).rss;
+        list<Process> procs = ();
+        on_exit {
+            foreach Process p in (procs) {
+                if (p.running()) {
+                    p.terminate();
+                    p.wait();
+                }
+            }
+        }
+        for (int i = 0; i < rounds; ++i) {
+            # Child exits immediately without reading stdin, triggering EPIPE on the async write
+            Process p("sh", ("-c", "exit 0"));
+            p.write(payload);
+            p.closeStdin(10s);
+            p.wait();
+            assertEq(0, p.exitCode(), sprintf("early-exit child %d exited cleanly", i));
+            procs += p;
+        }
+        int rss_after = Process::getMemorySummaryInfo(getpid()).rss;
+        int growth = rss_after - rss_before;
+        if (!under_vg) {
+            # 4 x 64 MiB = 256 MiB written to 4 retained Process objects; with m_in_buf.clear() on write error,
+            # freed blocks are reused instead of retaining 256 MiB across the 4 live Process handles
+            assertLt(160 * OneMiB, growth, sprintf("RSS growth %.1f MiB across %d x %d MiB early-exit writes "
+                "must stay bounded (blocks freed on write error)", growth / float(OneMiB), rounds, chunk_mb));
+        }
+        assertEq(rounds, procs.size(), "all Process handles remained valid");
+    }
+}

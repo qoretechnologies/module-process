@@ -4,7 +4,7 @@
 
     @tableofcontents
 
-    @section process_v2_3 process v2.3
+    @section process_v2_5 process v2.5
     - @ref Qore::Process::Process::readStdout() "Process::readStdout()" and
       @ref Qore::Process::Process::readStderr() "Process::readStderr()" handle output that is not valid in its encoding as
       the other @ref encoding_errors "readers of text" do, set with the new \c encoding_errors
@@ -18,6 +18,38 @@
       @ref Qore::Process::Process::pipeline() "Process::pipeline()" end their processes then
     - @ref Qore::Process::Process::run() "Process::run()" with a timeout also ends the processes that a shell started for
       the command
+    - A PID, a signal number, a port or a \c nice value that does not fit in 32 bits is refused with the exception that
+      the method raises for an invalid one
+
+    @section process_v2_4 process v2.4
+    - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing
+      from the front of a contiguous buffer, making large writes to stdin and reads from stdout/stderr linear in
+      size and releasing memory as blocks are drained; each \c Process now allocates 64 KiB read buffers for stdout
+      and stderr (128 KiB total instead of 8 KiB), and \c OutputStream callbacks receive pieces of up to 64 KiB
+      (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
+    - @ref Qore::Process::Process::closeStdin() "Process::closeStdin()" now accepts an optional \a timeout_ms
+      parameter, raising \c PROCESS-CLOSESTDIN-TIMEOUT while leaving stdin open and the process usable if pending
+      writes do not complete within the limit
+      (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
+    - data written after @ref Qore::Process::Process::detach() "Process::detach()" is not sent any more, as documented;
+      the first piece of it, at most 4096 bytes, still arrived before
+      (<a href="https://github.com/qoretechnologies/qore/issues/10357">issue 10357</a>)
+    - @ref Qore::Process::ProcessInputStream "ProcessInputStream" and
+      @ref Qore::Process::ProcessOutputStream "ProcessOutputStream" refuse a second call while one is running with
+      \c STREAM-IN-USE-ERROR; this includes @ref Qore::Process::ProcessOutputStream::close() "close()" while a write
+      waits for the process
+    - documented the files of the \c proc file system that a sandbox must allow by name on Linux, and what each method
+      does without them; see @ref process_proc_files
+    - a cancelled start of a process leaves nothing behind: @ref Qore::Process::Process::constructor() raises the error
+      of the cancellation or the time limit, and the child, its pipes and the background threads are gone; an output
+      stream can also start a process while its own process is started
+
+    @section process_v2_3 process v2.3
+    - On Linux, \c available in the return value of
+      @ref Qore::Process::Process::getSystemMemoryInfo() "Process::getSystemMemoryInfo()" no longer counts the inactive
+      file cache of a control group with a memory limit, such as a container, as used; a sandbox that restricts file
+      access must also allow the \c memory.stat file of the group to be read
+      (<a href="https://github.com/qoretechnologies/module-process/issues/93">issue 93</a>)
     - On macOS, @ref Qore::Process::Process::wait() "Process::wait()" now watches for the end of a detached
       process or one attached by PID with a kqueue when available, avoiding checks every 10 ms
       (<a href="https://github.com/qoretechnologies/qore/issues/8982">issue 8982</a>).
@@ -28,8 +60,6 @@
       A leading <tt>NAME=value</tt> token is now the command name, not an environment assignment, so
       <tt>("FOO=bar", "cmd")</tt> fails; use <tt>("env", "FOO=bar", "cmd")</tt> to set an environment variable for a
       command
-    - A PID, a signal number, a port or a \c nice value that does not fit in 32 bits is refused with the exception that
-      the method raises for an invalid one
 
     @section process_v2_2 process v2.2
     - Added libqore streaming API support for child process standard I/O

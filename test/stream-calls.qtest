@@ -1,0 +1,394 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*
+    Qore process module: tests of calls of a stream while another one runs
+    Copyright (C) 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+
+%modern
+
+%requires FsUtil
+%requires QUnit
+%requires Util
+%requires process
+
+%exec-class StreamCallsTest
+
+#! Tests that a stream refuses a second call while one is running
+/** Two calls that have to wait for the other process are started. The one that comes second is refused at once; from
+    then on, the first one is known to wait.
+*/
+public class StreamCallsTest inherits QUnit::Test {
+    private {
+        TmpDir tmp("process-stream-");
+        string root;
+        string gate;
+
+        #! In milliseconds: the calls end at once; the limit only makes the test fail instead of hanging
+        const Bound = 60000;
+    }
+
+    constructor() : Test("StreamCallsTest", "1.0") {
+        root = tmp.path;
+        if (ENV.STREAM_CALLS_GATE) {
+            gate = ENV.STREAM_CALLS_GATE;
+            addTestCase("what a socket receives is refused while the stream is written", \receiveTest());
+            set_return_value(main());
+            return;
+        }
+        addTestCase("a second call of a stream that is read is refused", \readTest());
+        addTestCase("a second call is refused while peek() waits", \peekTest());
+        addTestCase("a second call is refused while a call with a time limit waits", \timeoutTest());
+        addTestCase("a second call of a stream that is written is refused", \writeTest());
+        addTestCase("what a socket receives while another call runs", \fixtureTest());
+        addTestCase("a stream can be deleted while it is written", \deleteTest());
+        addTestCase("a call that is cancelled gives the stream back", \cancelTest());
+        addTestCase("calls one after the other are accepted", \sequenceTest());
+        set_return_value(main());
+    }
+
+    #! Runs two calls in threads
+    /** @return the queue that gets the result of each call when it has ended
+    */
+    private static Queue race(code first, code second) {
+        Queue results();
+        foreach code call in (first, second) {
+            background sub (code call) {
+                try {
+                    results.push(call());
+                } catch (hash<ExceptionInfo> ex) {
+                    results.push(ex.err);
+                }
+            }(call);
+        }
+        return results;
+    }
+
+    #! Checks that each call that reads from the stream is refused
+    private checkReads(ProcessInputStream stream) {
+        string text = "another call of this ProcessInputStream object is running";
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.read(), 1);
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.peek());
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.readNonBlock(), 1);
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.readWithTimeout(), (1, -1));
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.readWithTimeout(), (1, 0));
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.readWithTimeout(), (1, 3600000));
+        assertGe(0, stream.getPollableDescriptor());
+    }
+
+    readTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream stream = p.getStdoutStream();
+        # objects that read from the stream do not use its methods
+        code call = auto sub () { return (new StreamReader(stream)).readBinary(1); };
+        Queue results = race(call, call);
+        assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        checkReads(stream);
+        sin.write(binary("abc"));
+        assertEq(binary("a"), results.get(Bound));
+        assertEq(binary("bc"), readAll(stream, 2));
+        sin.close();
+        assertNothing(stream.read(1));
+        assertTrue(p.wait());
+    }
+
+    peekTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream stream = p.getStdoutStream();
+        stream.unassignThread();
+        code reader = auto sub () { return (new StreamReader(stream)).readBinary(1); };
+        code peeker = auto sub () {
+            stream.reassignThread();
+            on_exit stream.unassignThread();
+            return stream.peek();
+        };
+        Queue results = race(peeker, reader);
+        assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        sin.write(binary("a"));
+        auto first = results.get(Bound);
+        # the byte that peek() has seen is still there
+        stream.reassignThread();
+        if (first == 97) {
+            assertEq(binary("a"), stream.read(1));
+        } else {
+            assertEq(binary("a"), first);
+        }
+        sin.close();
+        assertNothing(stream.read(1));
+        assertTrue(p.wait());
+    }
+
+    timeoutTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream stream = p.getStdoutStream();
+        stream.unassignThread();
+        code timed = auto sub () {
+            stream.reassignThread();
+            on_exit stream.unassignThread();
+            return stream.readWithTimeout(1, 3600000);
+        };
+        code reader = auto sub () { return (new StreamReader(stream)).readBinary(1); };
+        Queue results = race(timed, reader);
+        assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        sin.write(binary("a"));
+        assertEq(binary("a"), results.get(Bound));
+        stream.reassignThread();
+        sin.close();
+        assertNothing(stream.read(1));
+        assertTrue(p.wait());
+    }
+
+    #! Starts a process that reads its input only after go() was called, and fills its input
+    /** @return the process, its input stream and the number of bytes that are in the pipe
+    */
+    private hash<auto> filled() {
+        if (PlatformOS != "Linux" || !Process::commandExists("python3")) {
+            testSkip("filling the pipe needs Linux and python3");
+        }
+        string path = root + "/" + get_random_string();
+        assertEq(0, mkfifo(path));
+        Process p("sh", ("-c", "cat \"$0\"; exec cat", path), {"stream": True});
+        ProcessOutputStream stream = p.getStdinStream();
+        int size = fill(stream);
+        return {"process": p, "stream": stream, "size": size, "go": path};
+    }
+
+    #! Fills the pipe of the stream through another descriptor, which does not wait
+    /** @return the number of bytes written
+    */
+    private int fill(ProcessOutputStream stream) {
+        hash<ProcessResult> res = Process::run("python3", ("-I", "-B", "-W", "error", "-c", "import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+size = 0
+try:
+    while True:
+        size += os.write(fd, b'x' * 4096)
+except BlockingIOError:
+    print(size)
+", sprintf("/proc/%d/fd/%d", getpid(), stream.getPollableDescriptor())));
+        assertEq(0, res.exit_code, res.stderr);
+        return res.stdout.toInt();
+    }
+
+    #! Lets the process read its input
+    private static go(string path) {
+        File f();
+        f.open2(path, O_WRONLY);
+        f.close();
+    }
+
+    #! Reads the given number of bytes
+    private static binary readAll(InputStream stream, int size) {
+        binary rv = binary();
+        while (rv.size() < size) {
+            *binary data = stream.read(size - rv.size());
+            if (!data) {
+                break;
+            }
+            rv += data;
+        }
+        return rv;
+    }
+
+    #! Writes "yyyy" in base64 format to the stream, without a method of the stream
+    private static code writer(ProcessOutputStream stream) {
+        return auto sub () {
+            TransformOutputStream out(stream, get_base64_encoder());
+            out.write(binary("yyy"));
+            out.close();
+            return "written";
+        };
+    }
+
+    writeTest() {
+        hash<auto> h = filled();
+        ProcessOutputStream stream = h.stream;
+        Queue results = race(writer(stream), writer(stream));
+        assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        string text = "another call of this ProcessOutputStream object is running";
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.write(), binary("z"));
+        assertThrows("STREAM-IN-USE-ERROR", text, \stream.close());
+        assertGe(0, stream.getPollableDescriptor());
+        go(h.go);
+        ProcessInputStream sout = h.process.getStdoutStream();
+        binary data = readAll(sout, h.size + 4);
+        assertEq("written", results.get(Bound));
+        assertEq(binary("eXl5"), data.substr(h.size), "nothing was added by the calls that were refused");
+        stream.write(binary("end"));
+        stream.close();
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \stream.write(), binary("z"));
+        assertThrows("OUTPUT-STREAM-CLOSED-ERROR", \stream.close());
+        assertEq(binary("end"), readAll(sout, 100));
+        assertTrue(h.process.wait());
+    }
+
+    #! Runs this script with the fixture, by the interpreter and with the options that run this one
+    fixtureTest() {
+        if (PlatformOS != "Linux" || !Process::commandExists("cc")) {
+            testSkip("the fixture needs Linux and a C compiler");
+        }
+        string dir = get_script_dir();
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -shared -fPIC '%s/stream-calls-fixture.c' "
+            "-o '%s/fixture.so' -ldl && mkfifo '%s/in' '%s/out'", dir, root, root, root)), "the fixture is built");
+        # what stands before the script in the arguments of the process
+        string qore = foldl $1 + " " + $2, (map "'" + replace($1, "'", "'\\''") + "'",
+            QORE_ARGV[0..QORE_ARGV.size() - ARGV.size() - 2]);
+        assertEq(0, system(sprintf("STREAM_CALLS_GATE='%s' LD_PRELOAD='%s/fixture.so' %s '%s/%s'", root, root, qore,
+            dir, get_script_name())), "the test with the fixture succeeds");
+    }
+
+    #! What Qore receives from a socket is refused while the stream is written, also if the pipe has room
+    /** Qore asks the pipe for room before it writes such data, and then writes without waiting.  So the write() that
+        runs must not fill the pipe: the fixture stops it.
+    */
+    receiveTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream stream = p.getStdinStream();
+        # both ends of each FIFO are open here, so no open waits for the other side
+        File here();
+        here.open2(gate + "/in", O_RDWR);
+        File go_on();
+        go_on.open2(gate + "/out", O_RDWR);
+        {
+            File f();
+            f.open2(gate + "/armed", O_CREAT | O_WRONLY);
+            f.write(string(stream.getPollableDescriptor()));
+        }
+        Queue results();
+        code call = writer(stream);
+        background sub () {
+            try {
+                results.push(call());
+            } catch (hash<ExceptionInfo> ex) {
+                results.push(ex.err);
+            }
+        }();
+        {
+            # the call must end in any case
+            on_exit {
+                unlink(gate + "/armed");
+                go_on.write("x");
+            }
+            # it raises an exception if the call does not come
+            here.readBinary(1, Bound);
+
+            Socket server();
+            server.bindINET("127.0.0.1", "0", True);
+            server.listen();
+            int port = server.getSocketInfo().port;
+            Queue served();
+            background sub () {
+                try {
+                    Socket s = server.accept(Bound);
+                    s.send("body", Bound);
+                    s.close();
+                    s = server.accept(Bound);
+                    s.readHTTPHeader(Bound);
+                    s.send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody", Bound);
+                    s.close();
+                    served.push("served");
+                } catch (hash<ExceptionInfo> ex) {
+                    served.push(ex.err);
+                }
+            }();
+            string text = "another call of this ProcessOutputStream object is running";
+            Socket sock();
+            sock.connect("127.0.0.1:" + port, Bound);
+            assertThrows("STREAM-IN-USE-ERROR", text, \sock.recvToOutputStream(), (stream, 4, Bound));
+            HTTPClient client({"url": "http://127.0.0.1:" + port});
+            client.setTimeout(Bound);
+            assertThrows("STREAM-IN-USE-ERROR", text, \client.send(), (stream, NOTHING, "GET", "/"));
+            assertEq("served", served.get(Bound));
+        }
+        assertEq("written", results.get(Bound));
+        stream.close();
+        assertEq(binary("eXl5"), readAll(p.getStdoutStream(), 100), "nothing of the two bodies was added");
+        assertTrue(p.wait());
+    }
+
+    deleteTest() {
+        hash<auto> h = filled();
+        ProcessOutputStream stream = remove h.stream;
+        Queue results = race(writer(stream), writer(stream));
+        assertEq("STREAM-IN-USE-ERROR", results.get(Bound));
+        delete stream;
+        go(h.go);
+        ProcessInputStream sout = h.process.getStdoutStream();
+        assertEq(binary("eXl5"), readAll(sout, h.size + 4).substr(h.size));
+        assertEq("written", results.get(Bound));
+        # the last use of the stream has closed it
+        assertNothing(sout.read(1));
+        assertTrue(h.process.wait());
+    }
+
+    cancelTest() {
+        hash<auto> h = filled();
+        ProcessOutputStream stream = h.stream;
+        stream.unassignThread();
+        Queue done();
+        int tid = background sub () {
+            stream.reassignThread();
+            on_exit stream.unassignThread();
+            try {
+                stream.write(binary("never"));
+                done.push("written");
+            } catch (hash<ExceptionInfo> ex) {
+                done.push(ex.err);
+            }
+        }();
+        cancel_thread(tid, "stream test");
+        assertEq("THREAD-CANCELLED", done.get(Bound));
+        go(h.go);
+        code call = writer(stream);
+        assertEq("written", call());
+        ProcessInputStream sout = h.process.getStdoutStream();
+        assertEq(binary("eXl5"), readAll(sout, h.size + 4).substr(h.size));
+        h.process.terminate();
+        h.process.wait();
+    }
+
+    sequenceTest() {
+        Process p("cat", NOTHING, {"stream": True});
+        ProcessOutputStream sin = p.getStdinStream();
+        ProcessInputStream stream = p.getStdoutStream();
+        sin.write(binary("abcdef"));
+        assertEq(97, stream.peek());
+        assertEq(97, stream.peek());
+        assertEq(binary("ab"), readAll(stream, 2));
+        assertEq(binary("c"), stream.readWithTimeout(1, 3600000));
+        assertEq(binary("d"), stream.readWithTimeout(1, -1));
+        assertEq(binary("e"), stream.readWithTimeout(1, 0));
+        assertEq(binary("f"), stream.readNonBlock(1));
+        assertNothing(stream.readNonBlock(1));
+        # a call that raises an exception gives the stream back, too
+        assertThrows("INPUT-STREAM-ERROR", \stream.read(), -1);
+        assertThrows("INPUT-STREAM-ERROR", \stream.read(), -1);
+        sin.close();
+        assertNothing(stream.read(1));
+        assertEq(-1, stream.peek());
+        assertTrue(p.wait());
+    }
+}
