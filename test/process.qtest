@@ -137,6 +137,7 @@ public class Main inherits QUnit::Test {
         addTestCase("Constructor test", \constructorTest());
         addTestCase("Named argument calls", \namedArgumentTest());
         addTestCase("Simple test", \simpleTest());
+        addTestCase("a sandbox checks the start of a program, not its network access", \sandboxStartTest());
         addTestCase("Single test negative", \simpleTestNegative());
         addTestCase("IO test", \ioTest());
         addTestCase("Dead process IO test", \deadProcessIOTest());
@@ -457,6 +458,24 @@ public class Main inherits QUnit::Test {
         list<int> child_pids = Process::getChildPids(pid: getpid());
         list<int> port_pids = Process::getPidsForPort(port: 80);
         list<int> socket_pids = Process::getPidsForUnixSocket(path: "/tmp/test.sock");
+    }
+
+    sandboxStartTest() {
+        # the program that runs this test is on every platform
+        string exe = Process::getExecutablePath();
+        code start = int sub (bool fs) {
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(fs);
+            # the network and binds are denied by default
+            assertTrue(sm.networkRestricts());
+            Program p(PO_NEW_STYLE);
+            p.loadModule("process");
+            p.setSandboxManager(sm);
+            p.parse("int sub t(string exe) { Process p(exe, (\"--version\",)); p.wait(); return p.exitCode(); }", "t");
+            return p.callFunction("t", exe);
+        };
+        assertEq(0, start(True), "the network policy does not refuse the start");
+        assertThrows("FILESYSTEM-ACCESS-DENIED", start, False);
     }
 
     simpleTest() {
