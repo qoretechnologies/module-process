@@ -154,6 +154,9 @@ public:
     */
     DLLLOCAL ProcessPriv(const char* command, const QoreListNode* arguments, const QoreHashNode* opts, ExceptionSink* xsink);
 
+    //! Checks that a command or argument string contains no embedded NUL byte
+    DLLLOCAL static bool checkNoNul(const QoreString& str, const char* err, const char* what, ExceptionSink* xsink);
+
     //! Joins the background I/O and stdin-feeder threads and rethrows any pending background exceptions
     DLLLOCAL void finalizeStreams(ExceptionSink* xsink);
 
@@ -381,7 +384,7 @@ private:
     DLLLOCAL bool processWriteStdinCheck(ExceptionSink* xsink);
 
     //! Process exe arguments passed through constructor.
-    DLLLOCAL void processArgs(const QoreListNode* arguments, std::vector<std::string>& out);
+    DLLLOCAL bool processArgs(const QoreListNode* arguments, std::vector<std::string>& out, ExceptionSink* xsink);
 
     //! Prepare stdin ASIO buffer for use in async_write operation; returns the number of bytes extracted.
     DLLLOCAL size_t prepareStdinBuffer();

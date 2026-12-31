@@ -997,10 +997,16 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
         shellCommand = p.string();
         if (arguments) {
             ConstListIterator li(arguments);
+            size_t idx = 0;
             while (li.next()) {
-                shellCommand += " ";
                 QoreStringValueHelper str(li.getValue());
-                shellCommand += str->c_str();
+                std::string what = "argument " + std::to_string(idx);
+                if (!checkNoNul(**str, "PROCESS-CONSTRUCTOR-ERROR", what.c_str(), xsink)) {
+                    return;
+                }
+                shellCommand += " ";
+                shellCommand.append(str->c_str(), str->size());
+                ++idx;
             }
         }
         // Use shell as the executable
@@ -1008,7 +1014,9 @@ ProcessPriv::ProcessPriv(const char* command, const QoreListNode* arguments, con
         exeArgs.push_back("-c");
         exeArgs.push_back(shellCommand);
     } else {
-        processArgs(arguments, exeArgs);
+        if (!processArgs(arguments, exeArgs, xsink)) {
+            return;
+        }
     }
 
     // the program must be executable and the working directory readable in any sandbox, and the process is not
@@ -1488,16 +1496,26 @@ bool ProcessPriv::processWriteStdinCheck(ExceptionSink* xsink) {
     return true;
 }
 
-void ProcessPriv::processArgs(const QoreListNode* arguments, std::vector<std::string>& out) {
+bool ProcessPriv::checkNoNul(const QoreString& str, const char* err, const char* what, ExceptionSink* xsink) {
+    if (memchr(str.c_str(), '\0', str.size())) {
+        xsink->raiseException(err, "%s contains an embedded NUL byte", what);
+        return false;
+    }
+    return true;
+}
+
+bool ProcessPriv::processArgs(const QoreListNode* arguments, std::vector<std::string>& out, ExceptionSink* xsink) {
     if (arguments) {
         for (qore_size_t i = 0; i < arguments->size(); i++) {
             QoreStringNodeValueHelper s(arguments->retrieveEntry(i));
-            // ignore empty args; causes an assert on RHEL 8 in boost arg processing
-            if (!s->empty()) {
-                out.push_back(s->c_str());
+            std::string what = "argument " + std::to_string(static_cast<size_t>(i));
+            if (!checkNoNul(**s, "PROCESS-CONSTRUCTOR-ERROR", what.c_str(), xsink)) {
+                return false;
             }
+            out.push_back(std::string(s->c_str(), s->size()));
         }
     }
+    return true;
 }
 
 size_t ProcessPriv::prepareStdinBuffer() {

@@ -177,6 +177,7 @@ public class Main inherits QUnit::Test {
         addTestCase("Terminate tree test", \terminateTreeTest());
         addTestCase("Pipeline test", \pipelineTest());
         addTestCase("Pipeline argument quoting test", \pipelineQuotingTest());
+        addTestCase("Empty arguments and embedded NUL bytes", \emptyAndNulArgsTest());
         addTestCase("Resource limits test", \resourceLimitsTest());
         addTestCase("getCommandLine test", \getCommandLineTest());
         addTestCase("getStartTime test", \getStartTimeTest());
@@ -3557,6 +3558,116 @@ sub run(OutputStream stream) {
             assertEq("", out.buf ?? "", sprintf("SIG%s ends the child before it prints", sig));
             assertNeq(0, p.exitCode(), sprintf("SIG%s: the child does not report success", sig));
         }
+    }
+
+    emptyAndNulArgsTest() {
+        # Verify built module reports version 2.5.2
+        assertEq("2.5.2", get_module_hash().process.version, "built process module version");
+
+        string printf_cmd = Process::searchPath("printf") ?? "/usr/bin/printf";
+
+        # Helper to run printf via each launch path and return stdout
+        list<hash<auto>> cases = (
+            {"label": "empty first", "args": ("[%s]", "", "a", "b"), "expected": "[][a][b]"},
+            {"label": "empty middle", "args": ("[%s]", "a", "", "b"), "expected": "[a][][b]"},
+            {"label": "empty last", "args": ("[%s]", "a", "b", ""), "expected": "[a][b][]"},
+            {"label": "empty middle and last", "args": ("[%s]", "a", "", "b", ""), "expected": "[a][][b][]"},
+            {"label": "only empty", "args": ("[%s]", ""), "expected": "[]"},
+            {"label": "multiple empty", "args": ("[%s]", "", "", ""), "expected": "[][][]"},
+            {"label": "numbers and empty", "args": ("[%s]", 0, 42, ""), "expected": "[0][42][]"},
+        );
+
+        foreach hash<auto> tc in (cases) {
+            # 1. Process::constructor(cmd, args)
+            {
+                Process p(printf_cmd, tc.args);
+                p.wait();
+                assertEq(0, p.exitCode(), tc.label + " (2-arg ctor exit)");
+                assertEq(tc.expected, p.readStdout(4096) ?? "", tc.label + " (2-arg ctor stdout)");
+            }
+            # 2. Process::constructor(cmd, args, opts)
+            {
+                Process p(printf_cmd, tc.args, {"env": ENV});
+                p.wait();
+                assertEq(0, p.exitCode(), tc.label + " (3-arg ctor exit)");
+                assertEq(tc.expected, p.readStdout(4096) ?? "", tc.label + " (3-arg ctor stdout)");
+            }
+            # 3. Process::run(cmd, args)
+            {
+                hash<ProcessResult> r = Process::run(printf_cmd, tc.args);
+                assertTrue(r.ok, tc.label + " (run 2-arg ok)");
+                assertEq(tc.expected, r.stdout, tc.label + " (run 2-arg stdout)");
+            }
+            # 4. Process::run(cmd, args, opts)
+            {
+                hash<ProcessResult> r = Process::run(printf_cmd, tc.args, {"env": ENV});
+                assertTrue(r.ok, tc.label + " (run 3-arg ok)");
+                assertEq(tc.expected, r.stdout, tc.label + " (run 3-arg stdout)");
+            }
+            # 5. Process::pipeline() single command
+            {
+                hash<ProcessResult> r = Process::pipeline(((printf_cmd,) + tc.args,));
+                assertTrue(r.ok, tc.label + " (pipeline 1-cmd ok)");
+                assertEq(tc.expected, r.stdout, tc.label + " (pipeline 1-cmd stdout)");
+            }
+            # 6. Process::pipeline() multi-command
+            {
+                hash<ProcessResult> r = Process::pipeline(((printf_cmd,) + tc.args, ("cat",)));
+                assertTrue(r.ok, tc.label + " (pipeline 2-cmd ok)");
+                assertEq(tc.expected, r.stdout, tc.label + " (pipeline 2-cmd stdout)");
+            }
+        }
+
+        # NOTHING in softlist<softstring> is refused by Qore overload resolution
+        assertThrows("RUNTIME-OVERLOAD-ERROR", sub () {
+            new Process(printf_cmd, ("[%s]", NOTHING));
+        });
+        assertThrows("RUNTIME-OVERLOAD-ERROR", sub () {
+            Process::run(printf_cmd, ("[%s]", NOTHING));
+        });
+
+        # Embedded NUL byte checks: refused with position, without argument text
+        string nul_cmd = "secretcmd" + chr(0) + "tailcmd";
+        string nul_arg = "secretarg" + chr(0) + "tailarg";
+        auto check_nul_err = sub (string expected_err, string expected_pos, code fn, string label) {
+            bool threw = False;
+            try {
+                fn();
+            } catch (hash<ExceptionInfo> ex) {
+                threw = True;
+                assertEq(expected_err, ex.err, label + " err");
+                assertTrue(ex.desc.find(expected_pos) >= 0,
+                    sprintf("%s desc should name %y: %y", label, expected_pos, ex.desc));
+                assertEq(-1, ex.desc.find("secret"),
+                    sprintf("%s desc must not leak text: %y", label, ex.desc));
+                assertEq(-1, ex.desc.find("tail"),
+                    sprintf("%s desc must not leak tail: %y", label, ex.desc));
+            }
+            assertTrue(threw, label + " must throw");
+        };
+
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "command",
+            sub () { new Process(nul_cmd); }, "1-arg ctor NUL command");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "command",
+            sub () { new Process(nul_cmd, {"env": ENV}); }, "2-arg opts ctor NUL command");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "argument 1",
+            sub () { new Process(printf_cmd, ("[%s]", nul_arg)); }, "2-arg ctor NUL arg");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "argument 1",
+            sub () { new Process(printf_cmd, ("[%s]", nul_arg), {"env": ENV}); }, "3-arg ctor NUL arg");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "argument 1",
+            sub () { new Process(printf_cmd, ("ok", nul_arg), {"shell": True}); }, "shell:True NUL arg");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "command",
+            sub () { Process::run(nul_cmd); }, "run NUL command");
+        check_nul_err("PROCESS-CONSTRUCTOR-ERROR", "argument 1",
+            sub () { Process::run(printf_cmd, ("[%s]", nul_arg)); }, "run NUL arg");
+        check_nul_err("PROCESS-PIPELINE-ERROR", "command 0",
+            sub () { Process::pipeline(((nul_cmd,),)); }, "pipeline 1-cmd NUL command");
+        check_nul_err("PROCESS-PIPELINE-ERROR", "command 0 argument 1",
+            sub () { Process::pipeline(((printf_cmd, "[%s]", nul_arg),)); }, "pipeline 1-cmd NUL arg");
+        check_nul_err("PROCESS-PIPELINE-ERROR", "command 1",
+            sub () { Process::pipeline(((printf_cmd, "ok"), (nul_cmd,))); }, "pipeline 2-cmd NUL command");
+        check_nul_err("PROCESS-PIPELINE-ERROR", "command 1 argument 0",
+            sub () { Process::pipeline(((printf_cmd, "ok"), ("cat", nul_arg))); }, "pipeline 2-cmd NUL arg");
     }
 
     getPidsForUnixSocketTest() {
