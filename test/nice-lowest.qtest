@@ -1,0 +1,113 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires process
+
+%exec-class NiceLowestTest
+
+#! The "nice" option in a process that has the lowest priority already
+/** The script runs itself with that priority; on Linux once more with nice-lowest-fixture.c, which makes nice() and
+    getpriority() behave as on macOS.
+*/
+class NiceLowestTest inherits QUnit::Test {
+    private {
+        TmpDir dir("nice-lowest-");
+        #! The environment variable with the part of the test that the started script runs
+        const PartEnv = "NICE_LOWEST_PART";
+        #! The shell command that prints the priority of the shell; "nice" of macOS needs arguments
+        const PriorityCommand = PlatformOS == "Darwin" ? "ps -o ni= -p $$" : "nice";
+    }
+
+    constructor() : Test("NiceLowestTest", "1.0") {
+        switch (ENV{PartEnv}) {
+            case "lowest":
+                addTestCase("a process with the lowest priority", \lowestTest());
+                break;
+            case "refused":
+                addTestCase("nice() is refused with another priority", \refusedTest());
+                break;
+            default:
+                addTestCase("the lowest priority", \startLowestTest());
+                addTestCase("the lowest priority with the rules of macOS", \fixtureTest());
+        }
+        set_return_value(main());
+    }
+
+    #! Runs a part of the test in a process of its own, by the interpreter and with the options that run this one
+    private runPart(string part, string how, hash<string, string> env, string prefix = "") {
+        # what stands before the script in the arguments of the process
+        string qore = foldl $1 + " " + $2, (map "'" + replace($1, "'", "'\\''") + "'",
+            QORE_ARGV[0..QORE_ARGV.size() - ARGV.size() - 2]);
+        Process p("/bin/sh", ("-c", sprintf("exec %s%s '%s/%s' -v 2>&1", prefix, qore, get_script_dir(),
+            get_script_name())), {"env": Process::getEnvironment() + env + {PartEnv: part}});
+        string out = "";
+        while (*string str = p.readStdout(65536, 120s)) {
+            out += str;
+        }
+        bool done = p.wait(120s);
+        if (!done) {
+            p.terminate();
+            p.wait();
+        }
+        assertTrue(done, how + ": ends: " + out);
+        assertEq(0, p.exitCode(), how + ": succeeds: " + out);
+    }
+
+    startLowestTest() {
+        runPart("lowest", "the system's own nice()", {}, "nice -n 20 ");
+    }
+
+    fixtureTest() {
+        if (PlatformOS != "Linux" || !Process::commandExists("cc")) {
+            testSkip("the fixture needs Linux and a C compiler");
+        }
+        string lib = dir.path + "/fixture.so";
+        assertEq(0, system(sprintf("cc -std=c11 -Wall -Wextra -Werror -shared -fPIC '%s/nice-lowest-fixture.c' "
+            "-o '%s' -ldl", get_script_dir(), lib)), "the fixture is built");
+        runPart("lowest", "the lowest priority", {"LD_PRELOAD": lib}, "nice -n 20 ");
+        if (getOwnPriority() < 19) {
+            runPart("refused", "another priority", {"LD_PRELOAD": lib, "NICE_LOWEST_REFUSE": "1"});
+        }
+    }
+
+    #! Returns the priority with which this process runs
+    private int getOwnPriority() {
+        return trim(backquote(PriorityCommand)).toInt();
+    }
+
+    #! Returns the priority that a child has which is started with the option
+    private int getChildPriority(int nice) {
+        Process p("/bin/sh", ("-c", PriorityCommand), {"nice": nice});
+        p.wait();
+        assertEq(0, p.exitCode(), sprintf("nice %d: exit code", nice));
+        return trim(p.readStdout(100)).toInt();
+    }
+
+    lowestTest() {
+        int own = getOwnPriority();
+        assertTrue(own >= 19, sprintf("the test runs with the lowest priority: %d", own));
+        # nice() of macOS sets at most 19, and the superuser may go there from 20
+        int expected = (PlatformOS == "Darwin" && !geteuid()) ? 19 : own;
+        foreach int nice in (0, 1, 10, 19) {
+            assertEq(expected, getChildPriority(nice), sprintf("nice %d: the lowest priority", nice));
+        }
+        if (ENV.LD_PRELOAD) {
+            # the fixture does not allow the priority to be raised; without it, this depends on the limits of the user
+            assertThrows("PROCESS-CONSTRUCTOR-ERROR", sub () {
+                Process p("/bin/sh", ("-c", "nice"), {"nice": -1});
+            });
+        }
+    }
+
+    refusedTest() {
+        foreach int nice in (0, 10) {
+            assertThrows("PROCESS-CONSTRUCTOR-ERROR", sub () {
+                Process p("/bin/sh", ("-c", "nice"), {"nice": nice});
+            });
+        }
+    }
+}

@@ -1270,6 +1270,12 @@ private:
     */
     std::unique_ptr<QoreSandboxCapture> m_sandbox;
 
+    //! Set if the background I/O thread failed after its start and could not raise the exception, as it was not
+    //! registered with Qore; written by this thread, and read under @ref m_finalize_mtx after it has been joined
+    bool m_io_failed = false;
+    //! The description of this error
+    std::string m_io_error;
+
     //! Async context future required for running the context in new thread.
     std::future<void> m_asio_ctx_run_future;
 
@@ -1517,6 +1523,19 @@ private:
 
     //! Test hook: holds the calling thread at @ref test_start_hold if it is set for the given thread ("io", "stdin")
     DLLLOCAL void testStartHold(const char* thread) const;
+
+    //! The place where @ref testStartFail() throws; read once at construction from QORE_PROCESS_TEST_START_FAIL, for
+    //! tests only
+    std::string test_start_fail;
+
+    //! Test hook: throws a C++ exception if @ref test_start_fail has the given place
+    /** @param place "io" or "stdin" for the thread; with "-early", before it is registered with Qore, and with "-late",
+        after it has signaled its start
+    */
+    DLLLOCAL void testStartFail(const char* place) const;
+
+    //! Joins a background thread; an error that left it is raised with those of the background threads
+    DLLLOCAL void joinThread(std::future<void>& thread);
 
     //! Reads the test settings above from the environment
     DLLLOCAL void readTestSettings();

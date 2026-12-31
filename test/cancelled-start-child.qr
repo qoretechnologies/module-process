@@ -4,7 +4,7 @@
 
 # Used by cancelled-start.qtest: starts a process whose start is cancelled, or runs into a time limit, while a
 # background thread of the module is held before it signals its start (QORE_PROCESS_TEST_START_HOLD), and prints what is
-# left as lines of the form "name=value"
+# left as lines of the form "name=value"; with "fail", a background thread fails instead (QORE_PROCESS_TEST_START_FAIL)
 
 %requires FsUtil
 %requires process
@@ -63,8 +63,9 @@ class CancelledStartChild {
 
     constructor() {
         string mode = shift ARGV;
-        if (*string start_limit = shift ARGV) {
-            limit = start_limit.toInt();
+        *string arg = shift ARGV;
+        if (arg && mode != "fail") {
+            limit = arg.toInt();
         }
         # the module's own state (ex: threads and descriptors made once) exists before anything is counted
         run("exit 0");
@@ -88,6 +89,7 @@ class CancelledStartChild {
             case "stdin-none": heldStart("stdin", "none"); break;
             case "io-run-cancel": heldStart("io", "run-cancel"); break;
             case "stdin-run-cancel": heldStart("stdin", "run-cancel"); break;
+            case "fail": failedStart(arg ?? ""); break;
             case "write-starts": writeStarts(); break;
             case "write-starts-cancel": writeStartsCancel(); break;
             default: throw "MODE-ERROR", mode;
@@ -231,6 +233,44 @@ class CancelledStartChild {
         noHold();
         report("pid_known", pid > 0);
         report("child_left", Process::checkPid(pid));
+    }
+
+    #! A background thread of the module fails at the given place
+    private failedStart(string place) {
+        int threads = num_threads();
+        int fds = descriptors();
+        StringInputStream input("data");
+        BinaryOutputStream out();
+        hash<auto> opts = getOptions("io");
+        # a thread that is not registered with Qore cannot serve an output stream
+        if (place != "io-unregistered") {
+            opts.stdout = out;
+        }
+        if (place =~ /^stdin/) {
+            opts.stdin = input;
+        }
+        {
+            setenv("QORE_PROCESS_TEST_START_FAIL", place);
+            on_exit unsetenv("QORE_PROCESS_TEST_START_FAIL");
+            try {
+                Process p("/bin/sh", ("-c", "exec sleep 3600"), opts);
+                report("start", "started");
+                p.terminate();
+                p.wait();
+                report("result", "no error");
+            } catch (hash<ExceptionInfo> ex) {
+                report("result", ex.err);
+                report("text", ex.desc);
+            }
+        }
+        report("threads_left", num_threads() - threads);
+        report("descriptors_left", descriptors() - fds);
+        report("pid_known", pid > 0);
+        report("child_left", Process::checkPid(pid));
+        # the streams belong to this thread again
+        input.read(10);
+        out.write(binary("data"));
+        report("written", out.getData().toString());
     }
 
     #! A process whose first output arrives before the I/O thread runs is started; the output stream starts a process

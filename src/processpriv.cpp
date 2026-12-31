@@ -332,6 +332,9 @@ static int q_start_parent_exit_watcher(int parent_pipe_read, int parent_pipe_wri
 }
 #endif
 
+//! The lowest priority that nice() sets
+#define LOWEST_NICE 19
+
 struct callback_initializer {
     ResolvedCallReferenceNode* f_on_success;
     ResolvedCallReferenceNode* f_on_setup;
@@ -414,6 +417,8 @@ struct callback_initializer {
         if (killOnParentExit) {
             int err = q_start_parent_exit_watcher(parentPipeRead, parentPipeWrite);
             if (err) {
+                // the launcher reports errno to the parent process
+                errno = err;
                 return bp::error_code(err, boost::system::system_category());
             }
         }
@@ -425,7 +430,16 @@ struct callback_initializer {
             if (nice(niceValue) == -1 && errno != 0) {
                 // nice() can return -1 on success if the new priority is -1
                 // so we need to check errno
-                return bp::error_code(errno, boost::system::system_category());
+                int err = errno;
+                // a priority that is the lowest already stays as it is: Linux accepts this, but macOS, which has
+                // priorities up to 20, limits the new one to 19 in nice() and refuses to go from 20 to 19 with EPERM
+                errno = 0;
+                int prio = getpriority(PRIO_PROCESS, 0);
+                if (niceValue < 0 || errno || prio < LOWEST_NICE) {
+                    // the launcher reports errno to the parent process
+                    errno = err;
+                    return bp::error_code(err, boost::system::system_category());
+                }
             }
         }
 
@@ -643,6 +657,8 @@ static process_tree_read process_tree_read_proc(pid_t pid, pid_t& ppid, process_
 //! Test setting: "io:ready_fifo:go_fifo" or "stdin:ready_fifo:go_fifo": the hold point of a thread before it signals
 //! its start
 #define TEST_START_HOLD_ENV "QORE_PROCESS_TEST_START_HOLD"
+//! Test setting: the place in the start of a background thread where a C++ exception is thrown; see testStartFail()
+#define TEST_START_FAIL_ENV "QORE_PROCESS_TEST_START_FAIL"
 
 //! The test settings, which the children started by the module do not inherit
 static const char* test_env_names[] = {
@@ -655,6 +671,7 @@ static const char* test_env_names[] = {
     TEST_REAPER_ATTACH_FIFO_ENV,
     TEST_REAPER_SHRINK_FIFO_ENV,
     TEST_START_HOLD_ENV,
+    TEST_START_FAIL_ENV,
 };
 
 void process_test_hold_point(const std::string& spec) {
@@ -1575,19 +1592,40 @@ struct ThreadStart {
     QoreCounter pending{1};
     //! Set before the signal if the background thread cannot do its work since it is not registered with Qore
     std::atomic<bool> unregistered{false};
+    //! Set before the signal if the background thread has failed before it could do its work
+    std::atomic<bool> failed{false};
+    //! The description of this failure, written before @ref failed is set
+    std::string error;
+
+    //! Stores the failure of the background thread; called on this thread before it signals its start
+    DLLLOCAL void setFailed(const char* what) {
+        try {
+            error = what;
+        } catch (...) {
+            // without memory for the text, the start fails without it
+            error.clear();
+        }
+        failed = true;
+    }
 };
 
 //! Waits until a background thread has signaled its start; returns 0, or -1 if an exception was raised
 /** @param start the reference of the calling thread, which gives it up: the background thread uses only its own
     @param unregistered_err the description of the error if the background thread is not registered with Qore
-    @param xsink gets this error or that of a wait that is cancelled or runs into a time limit
+    @param failed_err the description of the error if the background thread has failed before it signaled its start
+    @param xsink gets one of these errors or that of a wait that is cancelled or runs into a time limit
 */
-int wait_for_start(std::shared_ptr<ThreadStart> start, const char* unregistered_err, ExceptionSink* xsink) {
+int wait_for_start(std::shared_ptr<ThreadStart> start, const char* unregistered_err, const char* failed_err,
+        ExceptionSink* xsink) {
     if (start->pending.waitForZero(xsink)) {
         return -1;
     }
     if (start->unregistered) {
         xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s", unregistered_err);
+        return -1;
+    }
+    if (start->failed) {
+        xsink->raiseException("PROCESS-CONSTRUCTOR-ERROR", "%s: %s", failed_err, start->error.c_str());
         return -1;
     }
     return 0;
@@ -1844,7 +1882,6 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     try {
         io_start = std::make_shared<ThreadStart>();
         m_asio_ctx_run_future = std::async(std::launch::async, [this, io_start] {
-            // the thread that starts the process waits until this thread has started, however its start ends
             bool signaled = false;
             auto signal_started = [&io_start, &signaled] () {
                 if (!signaled) {
@@ -1852,47 +1889,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                     io_start->pending.dec(nullptr);
                 }
             };
-
-            // the output streams run Qore code, which needs a thread registered with Qore; without them, the
-            // thread only copies the output to the buffers
-            bool registered = q_register_foreign_thread() == QFT_OK;
-            if (!registered && (m_out_buf.hasStream() || m_err_buf.hasStream())) {
-                io_start->unregistered = true;
-                setIoEnded();
-                signal_started();
-                stream_cnt.dec(nullptr);
-                return;
-            }
-            if (registered) {
-                m_asio_qtid.store(q_gettid(), std::memory_order_release);
-            }
-            ON_BLOCK_EXIT([this, registered] () {
-                if (registered) {
-                    m_asio_qtid.store(-1, std::memory_order_release);
-                    q_deregister_foreign_thread();
-                }
-            });
-            QoreSandboxCaptureHelper sch(*m_sandbox);
-
-            m_out_buf.reassignThread();
-            m_err_buf.reassignThread();
-
-            try {
-                testStartHold("io");
-                // signal the parent thread that background I/O is up and running; this is done before any handler
-                // runs, since a handler can call the output streams given, which run Qore code: that code can wait for
-                // the lock that the parent thread holds while it waits here (ex: to start another process)
-                signal_started();
-                // run the background I/O in blocking mode in the dedicated I/O thread
-                m_asio_ctx.run();
-            } catch (const std::exception& ex) {
-                printd(0, "exception in m_asio_ctx.run() in m_asio_ctx_run_future: %s", ex.what());
-                if (registered) {
-                    ExceptionSink xs;
-                    xs.raiseException("PROCESS-IO-ERROR", "the output of the process can no longer be read: %s",
-                        ex.what());
-                    bg_xsink.take(xs);
-                }
+            // an error before the start is signaled is that of the start; a later one is raised by wait()
+            auto failed = [this, &io_start, &signaled] (const char* what, bool registered) {
                 // the output is no longer read: the child gets an error when it writes instead of waiting for a
                 // reader, and readers waiting for more output return
                 boost::system::error_code ec;
@@ -1900,25 +1898,90 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 m_err_pipe.close(ec);
                 m_out_buf.setEnded();
                 m_err_buf.setEnded();
-            }
-            // wake any closeStdin() waiter if the I/O thread ended with a pending async write, and release
-            // any unsent queued stdin data that can no longer be written
-            {
-                AutoLocker al(m_async_write_lck);
-                m_async_write_stopped = true;
-                m_in_buf.clear();
-                std::vector<char>().swap(m_in_vec);
-                m_async_write_cond.broadcast();
-            }
-            // the child is no longer waited for here
-            setIoEnded();
-            signal_started();
+                if (!signaled) {
+                    io_start->setFailed(what);
+                } else if (registered) {
+                    ExceptionSink xs;
+                    xs.raiseException("PROCESS-IO-ERROR", "the output of the process can no longer be read: %s", what);
+                    bg_xsink.take(xs);
+                } else {
+                    // a thread that is not registered with Qore cannot raise the exception
+                    try {
+                        m_io_error = what;
+                    } catch (...) {
+                        // without memory for the text, the exception is raised without it
+                        m_io_error.clear();
+                    }
+                    m_io_failed = true;
+                }
+            };
+            // the threads that wait for this one go on however it ends: the one that starts the process, those that
+            // wait for the end of the child, and those that finish the streams
+            ON_BLOCK_EXIT([this, &signal_started] () {
+                // wake any closeStdin() waiter if the I/O thread ended with a pending async write, and release
+                // any unsent queued stdin data that can no longer be written
+                {
+                    AutoLocker al(m_async_write_lck);
+                    m_async_write_stopped = true;
+                    m_in_buf.clear();
+                    std::vector<char>().swap(m_in_vec);
+                    m_async_write_cond.broadcast();
+                }
+                // the child is no longer waited for here
+                setIoEnded();
+                signal_started();
+                // signal that the I/O thread has terminated
+                stream_cnt.dec(nullptr);
+            });
 
-            m_out_buf.unassignThread();
-            m_err_buf.unassignThread();
+            try {
+                testStartFail("io-early");
+                // the output streams run Qore code, which needs a thread registered with Qore; without them, the
+                // thread only copies the output to the buffers
+                bool registered = test_start_fail != "io-unregistered" && q_register_foreign_thread() == QFT_OK;
+                if (!registered && (m_out_buf.hasStream() || m_err_buf.hasStream())) {
+                    io_start->unregistered = true;
+                    return;
+                }
+                if (registered) {
+                    m_asio_qtid.store(q_gettid(), std::memory_order_release);
+                }
+                ON_BLOCK_EXIT([this, registered] () {
+                    if (registered) {
+                        m_asio_qtid.store(-1, std::memory_order_release);
+                        q_deregister_foreign_thread();
+                    }
+                });
+                QoreSandboxCaptureHelper sch(*m_sandbox);
+                // also streams that the thread has only got in part
+                ON_BLOCK_EXIT([this] () {
+                    m_out_buf.unassignThread();
+                    m_err_buf.unassignThread();
+                });
 
-            // signal that the I/O thread has terminated
-            stream_cnt.dec(nullptr);
+                try {
+                    m_out_buf.reassignThread();
+                    m_err_buf.reassignThread();
+                    testStartHold("io");
+                    testStartFail("io");
+                    // signal the parent thread that background I/O is up and running; this is done before any handler
+                    // runs, since a handler can call the output streams given, which run Qore code: that code can wait
+                    // for the lock that the parent thread holds while it waits here (ex: to start another process)
+                    signal_started();
+                    testStartFail("io-late");
+                    testStartFail("io-unregistered");
+                    // run the background I/O in blocking mode in the dedicated I/O thread
+                    m_asio_ctx.run();
+                } catch (const std::exception& ex) {
+                    failed(ex.what(), registered);
+                } catch (...) {
+                    failed("unknown error", registered);
+                }
+            } catch (const std::exception& ex) {
+                failed(ex.what(), false);
+            } catch (...) {
+                failed("unknown error", false);
+            }
         });
     } catch (const std::exception& ex) {
         // the thread was not started: nothing waits for it
@@ -1932,7 +1995,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
     // wait for background I/O to be up and running before continuing; if this fails, the start has failed, and the
     // caller releases what has been started
     if (wait_for_start(std::move(io_start), "cannot register the thread that writes the output of the process to the "
-            "output streams given with Qore", xsink)) {
+            "output streams given with Qore", "the thread that reads the output of the process has failed", xsink)) {
         return;
     }
 
@@ -1970,7 +2033,17 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         stream_cnt.dec(nullptr);
                     });
 
-                    bool registered = q_register_foreign_thread() == QFT_OK;
+                    bool registered;
+                    try {
+                        testStartFail("stdin-early");
+                        registered = q_register_foreign_thread() == QFT_OK;
+                    } catch (const std::exception& ex) {
+                        stdin_start->setFailed(ex.what());
+                        return;
+                    } catch (...) {
+                        stdin_start->setFailed("unknown error");
+                        return;
+                    }
                     if (!registered) {
                         stdin_start->unregistered = true;
                         return;
@@ -1989,6 +2062,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         if (caller_pgm) {
                             pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, caller_pgm));
                             if (pgm_xs) {
+                                QoreStringDataHelper desc(pgm_xs.getExceptionDesc());
+                                stdin_start->setFailed(desc.c_str());
                                 pgm_xs.clear();
                                 return;
                             }
@@ -2020,7 +2095,9 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                             m_stdin_feeder_tid = q_gettid();
                         }
                         testStartHold("stdin");
+                        testStartFail("stdin");
                         signal_started();
+                        testStartFail("stdin-late");
 
                         auto is_stop_cancel = [this](ExceptionSink& xs) -> bool {
                             if (!m_stdin_stop.load(std::memory_order_acquire)) {
@@ -2238,11 +2315,19 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                             wfd = -1;
                         }
                     } catch (const std::exception& ex) {
+                        if (!signaled) {
+                            stdin_start->setFailed(ex.what());
+                            return;
+                        }
                         ExceptionSink exs;
                         exs.raiseException("PROCESS-IO-ERROR",
                             "unexpected error in stdin InputStream feeder: %s", ex.what());
                         bg_xsink.take(exs);
                     } catch (...) {
+                        if (!signaled) {
+                            stdin_start->setFailed("unknown error");
+                            return;
+                        }
                         ExceptionSink exs;
                         exs.raiseException("PROCESS-IO-ERROR",
                             "unexpected unknown error in stdin InputStream feeder");
@@ -2262,7 +2347,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
             return;
         }
         wait_for_start(std::move(stdin_start), "cannot register the thread that feeds the stdin InputStream with "
-            "Qore", xsink);
+            "Qore", "the thread that feeds the stdin InputStream to the process has failed", xsink);
     }
 }
 
@@ -2307,6 +2392,16 @@ void ProcessPriv::readTestSettings() {
     QoreString start_hold;
     if (!SystemEnvironment::get(TEST_START_HOLD_ENV, start_hold) && !start_hold.empty()) {
         test_start_hold = start_hold.c_str();
+    }
+    QoreString start_fail;
+    if (!SystemEnvironment::get(TEST_START_FAIL_ENV, start_fail) && !start_fail.empty()) {
+        test_start_fail = start_fail.c_str();
+    }
+}
+
+void ProcessPriv::testStartFail(const char* place) const {
+    if (test_start_fail == place) {
+        throw std::runtime_error(std::string("test failure: ") + place);
     }
 }
 
@@ -3131,6 +3226,24 @@ void ProcessPriv::stopStdinFeeder() {
     }
 }
 
+void ProcessPriv::joinThread(std::future<void>& thread) {
+    if (!thread.valid()) {
+        return;
+    }
+    // an error that left the thread must not keep the caller from giving back the streams
+    try {
+        thread.get();
+    } catch (const std::exception& ex) {
+        ExceptionSink xs;
+        xs.raiseException("PROCESS-IO-ERROR", "a background thread of the process has failed: %s", ex.what());
+        bg_xsink.take(xs);
+    } catch (...) {
+        ExceptionSink xs;
+        xs.raiseException("PROCESS-IO-ERROR", "a background thread of the process has failed");
+        bg_xsink.take(xs);
+    }
+}
+
 void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
     assert(!isOnBackgroundThread());
     {
@@ -3151,11 +3264,18 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
         notifyTestFinalizeEnter();
 
         // wait for futures
-        if (m_stdin_feeder_future.valid()) {
-            m_stdin_feeder_future.get();
+        joinThread(m_stdin_feeder_future);
+        if (!m_out_vec.empty()) {
+            joinThread(m_asio_ctx_run_future);
         }
-        if (!m_out_vec.empty() && m_asio_ctx_run_future.valid()) {
-            m_asio_ctx_run_future.get();
+
+        // the I/O thread has ended here, so its error can be read without a lock
+        if (!m_asio_ctx_run_future.valid() && m_io_failed) {
+            m_io_failed = false;
+            ExceptionSink xs;
+            xs.raiseException("PROCESS-IO-ERROR", "the output of the process can no longer be read: %s",
+                m_io_error.c_str());
+            bg_xsink.take(xs);
         }
     }
 
@@ -4649,26 +4769,45 @@ QoreHashNode* ProcessPriv::getMemorySummaryInfo(int pid, ExceptionSink* xsink) {
 #if defined(__linux__)
 #include <cstdio>
 
+//! Returns true if the process is a child of this one that has ended, or if no process has the PID any more
+/** Used where /proc/<pid>/stat cannot be read; the end of the child is not collected here
+*/
+static bool is_ended_child(int pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    int rc;
+    while ((rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT)) == -1
+        && errno == EINTR) {
+    }
+    if (rc) {
+        // not a child, or another thread has collected its end since the caller found the PID
+        return !pid_exists(pid);
+    }
+    return info.si_pid == pid;
+}
+
 //! Check if a process has exited by reading /proc/<pid>/stat
 /** @return true for a zombie, dead task, or PID that disappeared during inspection;
-    false if its state cannot be established (including if /proc is unavailable)
+    false if its state cannot be established (if /proc is unavailable or may not be read, only the state of a child of
+    this process is known)
 */
 static bool hasExited(int pid) {
     char path[32];
     snprintf(path, sizeof(path), "/proc/%d/stat", pid);
 
-    // a process that a sandbox does not allow to be inspected is not reported as a zombie
+    // a process that a sandbox does not allow to be inspected is not reported as a zombie unless it is a child of this
+    // process, whose end this process is told without the file
     if (!sandbox_allows_read(path)) {
-        return false;
+        return is_ended_child(pid);
     }
     FILE* f = fopen(path, "r");
     if (!f) {
-        if (errno == ENOENT || errno == ESRCH) {
+        if ((errno == ENOENT || errno == ESRCH) && kill(pid, 0) == -1 && errno == ESRCH) {
             // Another waiter can claim the zombie before unhashing its PID.
             // Recheck the PID: a missing /proc mount alone does not prove exit.
-            return kill(pid, 0) == -1 && errno == ESRCH;
+            return true;
         }
-        return false;
+        return is_ended_child(pid);
     }
 
     char buf[512];
@@ -6445,6 +6584,11 @@ QoreListNode* ProcessPriv::getPidsForPort(int port, ExceptionSink* xsink) {
         return nullptr;
     }
 
+    // checked first: an empty list means that no process has the port
+    if (check_sandbox_read("/proc", xsink)) {
+        return nullptr;
+    }
+
     char hex_port[16];
     snprintf(hex_port, sizeof(hex_port), "%04X", port);
 
@@ -6560,9 +6704,6 @@ QoreListNode* ProcessPriv::getPidsForPort(int port, ExceptionSink* xsink) {
     }
 
     // Scan /proc/<pid>/fd to find PIDs with matching socket inodes
-    if (check_sandbox_read("/proc", xsink)) {
-        return nullptr;
-    }
     DIR* procdir = opendir("/proc");
     if (!procdir) {
         xsink->raiseErrnoException("PROCESS-GETPIDSFORPORT-ERROR", errno, "cannot open /proc");
@@ -6838,6 +6979,11 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
         return nullptr;
     }
 
+    // checked first: an empty list means that no process has the socket
+    if (check_sandbox_read("/proc", xsink)) {
+        return nullptr;
+    }
+
     // Parse /proc/net/unix to find inode(s) for the target socket path
     std::unordered_map<std::string, bool> target_inodes;
 
@@ -6927,9 +7073,6 @@ QoreListNode* ProcessPriv::getPidsForUnixSocket(const char* path, ExceptionSink*
     }
 
     // Scan /proc/<pid>/fd to find PIDs with matching socket inodes
-    if (check_sandbox_read("/proc", xsink)) {
-        return nullptr;
-    }
     DIR* procdir = opendir("/proc");
     if (!procdir) {
         xsink->raiseErrnoException("PROCESS-GETPIDSFORUNIXSOCKET-ERROR", errno, "cannot open /proc");

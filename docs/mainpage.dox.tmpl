@@ -28,6 +28,14 @@ The %process module provides an API to manage system processes. It can be used t
     - @anchor process_license @subpage process_licenseguide
     - @anchor process_relnotes @subpage process_relnotesguide
 
+    @section process_sandbox_policies Sandboxes and Started Programs
+
+A @ref sandboxing "sandbox" checks the start of a program: its code needs the \c EXTERNAL_PROCESS functional domain, and
+the filesystem policy must allow the program file to be executed.  The program that is started is a process of its own:
+a program that may be started isn't bound by the network policy of the sandbox, nor by its filesystem policy.  A host
+that lets a sandbox start programs allows only the ones that it trusts with this access.  With the \c shell option, the
+program file that is checked is \c /bin/sh: a host that allows it allows every program, since the shell can start them.
+
     @section process_proc_files Sandboxes and the proc File System
 
 On Linux, the following methods of @ref Qore::Process::Process "Process" read files of the \c proc file system.  The
@@ -50,12 +58,11 @@ sm.addFilesystemAllowedPath("/proc/self/cgroup", QSEC_READ);
 |terminateTree()|\c /proc|\c FILESYSTEM-ACCESS-DENIED
 |getMemorySummaryInfo()|\c /proc/PID/statm, \c /proc/PID/smaps_rollup|\c PROCESS-GETMEMORYINFO-ERROR
 |getResourceUsage() of another process|\c /proc/PID/stat|\c PROCESS-GETRESOURCEUSAGE-ERROR
-|getPidsForPort(), getPidsForUnixSocket()|\c /proc|an empty list, as if no process had the socket
-|checkPid(), waitForTermination()|\c /proc/PID/stat|a zombie is taken for a running process
+|getPidsForPort(), getPidsForUnixSocket()|\c /proc|\c FILESYSTEM-ACCESS-DENIED
+|checkPid(), waitForTermination()|\c /proc/PID/stat|a zombie of another parent is taken for a running process
 
 Kernels without \c smaps_rollup or the \c children files in \c /proc/PID/task need \c /proc/PID/smaps or \c /proc
-instead.  With only \c /proc/net allowed, getPidsForPort() and getPidsForUnixSocket() throw
-\c FILESYSTEM-ACCESS-DENIED for a socket that exists.
+instead.
 
 With a memory limit, getSystemMemoryInfo() also reads files of the control group in \c /sys/fs/cgroup, which are not
 files of the \c proc file system.  getExecutablePath() needs read access to the program file only.
@@ -77,5 +84,8 @@ process (only an explicit \c "env" option passes them on).
   <tt>stdin:</tt><i>ready</i><tt>:</tt><i>go</i>, with the paths of two FIFOs: the background thread for the output
   or for the stdin stream of the object writes a byte to the first and waits for a byte from the second before the
   constructor can go on
+- \c QORE_PROCESS_TEST_START_FAIL: \c io or \c stdin: this background thread fails with a C++ exception before it
+  signals its start; with \c -early appended, before it is registered with %Qore, and with \c -late, after the
+  signal; \c io-unregistered: the thread for the output is not registered with %Qore, and fails after the signal
 
 */
