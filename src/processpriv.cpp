@@ -4769,7 +4769,7 @@ QoreHashNode* ProcessPriv::getMemorySummaryInfo(int pid, ExceptionSink* xsink) {
 #if defined(__linux__)
 #include <cstdio>
 
-//! Returns true if the process is a child of this one that has ended and whose end has not been collected
+//! Returns true if the process is a child of this one that has ended, or if no process has the PID any more
 /** Used where /proc/<pid>/stat cannot be read; the end of the child is not collected here
 */
 static bool is_ended_child(int pid) {
@@ -4779,7 +4779,11 @@ static bool is_ended_child(int pid) {
     while ((rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT)) == -1
         && errno == EINTR) {
     }
-    return !rc && info.si_pid == pid;
+    if (rc) {
+        // not a child, or another thread has collected its end since the caller found the PID
+        return !pid_exists(pid);
+    }
+    return info.si_pid == pid;
 }
 
 //! Check if a process has exited by reading /proc/<pid>/stat
