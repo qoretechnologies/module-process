@@ -25,6 +25,8 @@
     - on Linux, getPidsForPort() and getPidsForUnixSocket() raise \c FILESYSTEM-ACCESS-DENIED in a sandbox that does
       not allow \c /proc to be read, and checkPid() and waitForTermination() know an ended child without it
     - with the \c nice option, a process that has the lowest priority already can be started on macOS, as on Linux
+    - @ref Qore::Process::Process::pipeline() "Process::pipeline()" checks the type of each command, also of a single one,
+      and raises \c PROCESS-PIPELINE-ERROR if it is not a list
 
     @section process_v2_4 process v2.4
     - Buffered child I/O in @ref Qore::Process::Process "Process" now uses 64 KiB block queues instead of removing

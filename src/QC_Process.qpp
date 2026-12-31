@@ -2466,7 +2466,7 @@ printf("Output: %s\n", result.stdout);
     @return a @ref ProcessResult hash with the final stdout, combined stderr from all processes,
         the exit code of the last process, and ok=True if all processes succeeded
 
-    @throw PROCESS-PIPELINE-ERROR if the pipeline is empty or invalid
+    @throw PROCESS-PIPELINE-ERROR if the pipeline is empty, or a command is not a list or is an empty list
     @throw PROCESS-CONSTRUCTOR-ERROR if any process fails to start
     @throw THREAD-CANCELLED the calling thread has been cancelled
     @throw PROGRAM-INTERRUPTED the program has been interrupted
@@ -2493,7 +2493,14 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
 
     // For a single command, just use run()
     if (numCommands == 1) {
-        const QoreListNode* cmd = commands->retrieveEntry(0).get<QoreListNode>();
+        QoreValue cmdVal = commands->retrieveEntry(0);
+        if (cmdVal.getType() != NT_LIST) {
+            xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a list, got %s",
+                cmdVal.getTypeName());
+            return QoreValue();
+        }
+
+        const QoreListNode* cmd = cmdVal.get<const QoreListNode>();
         if (!cmd || !cmd->size()) {
             xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a non-empty list");
             return QoreValue();

@@ -2539,6 +2539,16 @@ public class Main inherits QUnit::Test {
                 Process::pipeline(());
             });
         }
+
+        # Test commands without a name, alone and in a pipeline
+        {
+            assertThrows("PROCESS-PIPELINE-ERROR", "non-empty list", sub () {
+                Process::pipeline(((),));
+            });
+            assertThrows("PROCESS-PIPELINE-ERROR", "non-empty list", sub () {
+                Process::pipeline((("echo", "hello"), ()));
+            });
+        }
     }
 
     pipelineQuotingTest() {
