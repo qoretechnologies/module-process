@@ -173,13 +173,16 @@ public:
 
 // starts a process for a new Process object; if the start fails, also if it is cancelled or runs into a time limit,
 // the background threads have ended and the child has been ended and collected when the call returns
-static void start_process(QoreObject* self, const char* command, const QoreListNode* arguments,
+static void start_process(QoreObject* self, const QoreStringNode* command, const QoreListNode* arguments,
         const QoreHashNode* options, ExceptionSink* xsink) {
+    if (!ProcessPriv::checkNoNul(*command, "PROCESS-CONSTRUCTOR-ERROR", "command", xsink)) {
+        return;
+    }
     ReferenceHolder<ProcessPriv> priv(xsink);
     try {
         {
             ConstructorSerializerHelper csh;
-            priv = new ProcessPriv(command, arguments, options, xsink);
+            priv = new ProcessPriv(command->c_str(), arguments, options, xsink);
         }
         if (*xsink) {
             // constructor_serializer is not held while the threads are joined: an output stream given can be starting
@@ -845,8 +848,10 @@ p.wait();
         string read is always valid, does not depend on how the output arrives, and no exception is raised, so this is the
         value for logs and messages.  It also applies to bytes that are not \c "ASCII" in this encoding.
     - \c shell: if @ref Qore::True "True", the command will be executed through the system shell (\c /bin/sh on
-      POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command string
-      is passed to \c "sh -c command".  Default is @ref Qore::False "False".
+      POSIX systems), allowing shell features like globbing, variable expansion, and piping.  The command and any
+      arguments are concatenated with spaces without quoting and passed to \c "sh -c command", so the caller is
+      responsible for quoting arguments as needed.  Command and argument strings are passed in their existing Qore
+      string encoding without conversion to the system encoding.  Default is @ref Qore::False "False".
     - \c nice: an integer value to adjust the process priority (POSIX only).  Positive values decrease priority
       (nicer), negative values increase priority (requires root).  Range is typically -20 to 19.  A process that has
       the lowest priority already keeps it with a value that is not negative.
@@ -985,7 +990,7 @@ Process::constructor(int pid) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command) [flags=NAMED_ARGS] {
-    start_process(self, command->c_str(), nullptr, nullptr, xsink);
+    start_process(self, command, nullptr, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1001,7 +1006,7 @@ Process::constructor(string command) [flags=NAMED_ARGS] {
     \c boost::process
  */
 Process::constructor(string command, hash<auto> options) {
-    start_process(self, command->c_str(), nullptr, options, xsink);
+    start_process(self, command, nullptr, options, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1016,7 +1021,7 @@ Process::constructor(string command, hash<auto> options) {
     \c boost::process
  */
 Process::constructor(string command, softlist<softstring> arguments) {
-    start_process(self, command->c_str(), arguments, nullptr, xsink);
+    start_process(self, command, arguments, nullptr, xsink);
 }
 
 //! Construct a child process from the given arguments and launch it.
@@ -1036,7 +1041,7 @@ Process::constructor(string command, softlist<softstring> arguments) {
     \c boost::process
 */
 Process::constructor(string command, softlist<softstring> arguments, hash<auto> options) [flags=NAMED_ARGS] {
-    start_process(self, command->c_str(), arguments, options, xsink);
+    start_process(self, command, arguments, options, xsink);
 }
 
 //! Copy method - instance of this class cannot be copied.
@@ -2239,13 +2244,16 @@ if (!result.ok) {
 
     @return a @ref ProcessResult hash with stdout, stderr, exit_code, and ok fields
 
-    @throw PROCESS-CONSTRUCTOR-ERROR in case of error starting the process
+    @throw PROCESS-CONSTRUCTOR-ERROR in case of error starting the process, including an embedded NUL byte in the
+        command or an argument
     @throw PROCESS-SEARCH-PATH-ERROR in case the command is not found in PATH
     @throw THREAD-CANCELLED the calling thread has been cancelled
     @throw PROGRAM-INTERRUPTED the program has been interrupted
     @throw SANDBOX-TIMEOUT a time limit of the sandbox has been reached
 
     @note
+    - Command and argument strings are passed in their existing Qore string encoding without conversion to the system
+      encoding
     - If the process times out, it is killed with the other processes of its process group, such as those that a shell
       started, and the \c ok field is @ref Qore::False "False"
     - If the call ends with an exception, such as those of an interrupted wait, the process and the other processes of
@@ -2256,6 +2264,9 @@ if (!result.ok) {
 */
 static hash<ProcessResult> Process::run(string command, *softlist<softstring> arguments, *hash<auto> options,
         timeout timeout = 0) [flags=NAMED_ARGS] {
+    if (!ProcessPriv::checkNoNul(*command, "PROCESS-CONSTRUCTOR-ERROR", "command", xsink)) {
+        return QoreValue();
+    }
     return ProcessPriv::run(command->c_str(), arguments, options, timeout, xsink);
 }
 
@@ -2506,13 +2517,20 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
             return QoreValue();
         }
         QoreStringValueHelper cmdStr(cmd->retrieveEntry(0));
+        if (!ProcessPriv::checkNoNul(**cmdStr, "PROCESS-PIPELINE-ERROR", "command 0", xsink)) {
+            return QoreValue();
+        }
         ReferenceHolder<QoreListNode> args(new QoreListNode(stringTypeInfo), xsink);
         for (size_t i = 1; i < cmd->size(); i++) {
             if (!(i % 100) && qore_check_cancel(xsink, "Process::pipeline")) {
                 return QoreValue();
             }
             QoreStringValueHelper argStr(cmd->retrieveEntry(i));
-            args->push(new QoreStringNode(argStr->c_str()), xsink);
+            std::string what = "command 0 argument " + std::to_string(i - 1);
+            if (!ProcessPriv::checkNoNul(**argStr, "PROCESS-PIPELINE-ERROR", what.c_str(), xsink)) {
+                return QoreValue();
+            }
+            args->push(new QoreStringNode(argStr->c_str(), argStr->size(), argStr->getEncoding()), xsink);
         }
         return ProcessPriv::run(cmdStr->c_str(), *args, nullptr, 0, xsink);
     }
@@ -2557,6 +2575,12 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
             }
 
             QoreStringValueHelper argStr(cmd->retrieveEntry(i));
+            std::string what = i == 0
+                ? ("command " + std::to_string(cmd_i - 1))
+                : ("command " + std::to_string(cmd_i - 1) + " argument " + std::to_string(i - 1));
+            if (!ProcessPriv::checkNoNul(**argStr, "PROCESS-PIPELINE-ERROR", what.c_str(), xsink)) {
+                return QoreValue();
+            }
             const char* arg = argStr->c_str();
 
             // Always single-quote, escaping any embedded single quotes as '\''

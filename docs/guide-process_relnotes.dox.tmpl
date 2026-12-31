@@ -4,6 +4,10 @@
 
     @tableofcontents
 
+    @section process_v2_5_2 process v2.5.2
+    - empty arguments are passed to the child process
+    - a command or argument with a zero byte is refused with \c PROCESS-CONSTRUCTOR-ERROR or \c PROCESS-PIPELINE-ERROR
+
     @section process_v2_5_1 process v2.5.1
     - @ref Qore::Process::Process::pipeline() "Process::pipeline()" checks the type of each command, also of a single one,
       and raises \c PROCESS-PIPELINE-ERROR if it is not a list
