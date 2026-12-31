@@ -784,7 +784,7 @@ p.wait();
       otherwise.  Without this option, the child gets a copy of the current environment of this process, including
       the changes made with @ref Qore::setenv() "setenv()" and @ref Qore::unsetenv() "unsetenv()".  To give the child
       the current environment with changes, use @ref Qore::Process::Process::getEnvironment()
-      "Process::getEnvironment()": @code{.py} "env": Process::getEnvironment() + {"FOO": "bar"} @endcode
+      "Process::getEnvironment()": @code{.py} hash<auto> options = {"env": Process::getEnvironment() + {"FOO": "bar"}}; @endcode
       The \c ENV hash is not suitable for this: it is a copy of the environment made when %Qore started, which does
       not contain the changes made since
     - \c cwd: a string with initial "current working directory",
@@ -920,7 +920,7 @@ int ret = p.exitCode();
 
 output of the script will be:
 
-    @code
+    @code{.txt}
 on_setup: {name: "on_setup", exe: "/opt/local/libexec/gnubin/true", pid: -1, exit: 127, error_code: 0, error_message: "Undefined error: 0", error_category: "system"}
 on_success: {name: "on_success", exe: "/opt/local/libexec/gnubin/true", pid: 49313, exit: 127, error_code: 0, error_message: "Undefined error: 0", error_category: "system"}
     @endcode
@@ -1394,13 +1394,13 @@ nothing Process::terminate() {
 switch (p.terminateVerified()) {
     case ProcessSignalResult::Sent:
         if (!p.wait(5s)) {
-            log("process %d has not ended 5 seconds after SIGKILL", p.id());
+            stderr.printf("process %d has not ended 5 seconds after SIGKILL\n", p.id());
         }
         break;
     case ProcessSignalResult::Ended:
         break;
     case ProcessSignalResult::Unverifiable:
-        log("process %d cannot be killed safely", p.id());
+        stderr.printf("process %d cannot be killed safely\n", p.id());
         break;
 }
     @endcode
@@ -2466,7 +2466,7 @@ printf("Output: %s\n", result.stdout);
     @return a @ref ProcessResult hash with the final stdout, combined stderr from all processes,
         the exit code of the last process, and ok=True if all processes succeeded
 
-    @throw PROCESS-PIPELINE-ERROR if the pipeline is empty or invalid
+    @throw PROCESS-PIPELINE-ERROR if the pipeline is empty, or a command is not a list or is an empty list
     @throw PROCESS-CONSTRUCTOR-ERROR if any process fails to start
     @throw THREAD-CANCELLED the calling thread has been cancelled
     @throw PROGRAM-INTERRUPTED the program has been interrupted
@@ -2493,7 +2493,14 @@ static hash<ProcessResult> Process::pipeline(softlist<softlist<softstring>> comm
 
     // For a single command, just use run()
     if (numCommands == 1) {
-        const QoreListNode* cmd = commands->retrieveEntry(0).get<QoreListNode>();
+        QoreValue cmdVal = commands->retrieveEntry(0);
+        if (cmdVal.getType() != NT_LIST) {
+            xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a list, got %s",
+                cmdVal.getTypeName());
+            return QoreValue();
+        }
+
+        const QoreListNode* cmd = cmdVal.get<const QoreListNode>();
         if (!cmd || !cmd->size()) {
             xsink->raiseException("PROCESS-PIPELINE-ERROR", "each command must be a non-empty list");
             return QoreValue();

@@ -12,10 +12,10 @@ default:
 variables:
   REPO_NAME: module-process
 
-# A develop commit whose tree already passed CI (a merged pull request that was up to date with develop) is not tested
-# again: tree-already-tested.sh finds the pipeline that passed the tree, and every job sources tree-tested-skip.sh
-# first, which then ends the job with success.  Without such a pipeline, or when the pipelines cannot be read, the
-# whole pipeline runs.  The same job runs in qore's pipelines.
+# Only a push (merge) to develop reuses an earlier passing pipeline for the same Git tree: pipelines started by
+# another pipeline (for example, a new Qore test image), a schedule, or manually run every job in full.
+# When tree-already-tested runs and finds a passing pipeline, tree-tested-skip.sh ends the platform jobs with
+# success; when it does not run, the optional need is omitted and tree-tested-skip.sh runs the job in full.
 tree-already-tested:
   stage: .pre
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
@@ -24,7 +24,7 @@ tree-already-tested:
   variables:
     GIT_DEPTH: "3"
   rules:
-    - if: $CI_COMMIT_BRANCH == "develop"
+    - if: $CI_COMMIT_BRANCH == "develop" && $MODULE_PARENT_SOURCE == "push"
   script:
     - python3 -B -W error test/docker_test/test_squash_head.py
     - CI_PIPELINE_SOURCE="$MODULE_PARENT_SOURCE" sh test/docker_test/tree-already-tested.sh

@@ -4,6 +4,10 @@
 
     @tableofcontents
 
+    @section process_v2_5_1 process v2.5.1
+    - @ref Qore::Process::Process::pipeline() "Process::pipeline()" checks the type of each command, also of a single one,
+      and raises \c PROCESS-PIPELINE-ERROR if it is not a list
+
     @section process_v2_5 process v2.5
     - @ref Qore::Process::Process::readStdout() "Process::readStdout()" and
       @ref Qore::Process::Process::readStderr() "Process::readStderr()" handle output that is not valid in its encoding as
