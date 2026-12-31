@@ -18,6 +18,8 @@ class NiceLowestTest inherits QUnit::Test {
         TmpDir dir("nice-lowest-");
         #! The environment variable with the part of the test that the started script runs
         const PartEnv = "NICE_LOWEST_PART";
+        #! The shell command that prints the priority of the shell; "nice" of macOS needs arguments
+        const PriorityCommand = PlatformOS == "Darwin" ? "ps -o ni= -p $$" : "nice";
     }
 
     constructor() : Test("NiceLowestTest", "1.0") {
@@ -74,15 +76,15 @@ class NiceLowestTest inherits QUnit::Test {
 
     #! Returns the priority with which this process runs
     private int getOwnPriority() {
-        return backquote("nice").toInt();
+        return trim(backquote(PriorityCommand)).toInt();
     }
 
     #! Returns the priority that a child has which is started with the option
     private int getChildPriority(int nice) {
-        Process p("/bin/sh", ("-c", "nice"), {"nice": nice});
+        Process p("/bin/sh", ("-c", PriorityCommand), {"nice": nice});
         p.wait();
         assertEq(0, p.exitCode(), sprintf("nice %d: exit code", nice));
-        return p.readStdout(100).toInt();
+        return trim(p.readStdout(100)).toInt();
     }
 
     lowestTest() {
