@@ -632,7 +632,7 @@ hashdecl Qore::Process::ProcessInfo {
     *int uid;
     //! the name of the process as the kernel records it (on Linux at most 15 bytes, on macOS up to 32, and at most 16 for a zombie, a process that is exiting or, unless the caller is root, a process of another user)
     string name;
-    //! the state: \c R running, \c S sleeping, \c T stopped, \c Z zombie, \c I being created (macOS); on Linux also \c D (uninterruptible wait) and the other letters of <tt>/proc/<pid>/stat</tt>; \c ? if unknown
+    //! the state: \c R running, \c S sleeping, \c T stopped, \c Z zombie, \c I being created (macOS); on Linux also \c D (uninterruptible wait) and the other letters of <tt>/proc/&lt;pid&gt;/stat</tt>; \c ? if unknown
     string state;
     //! the start time, as @ref Qore::Process::Process::getStartTime() "Process::getStartTime()" returns it: compare it only with values for the same PID on the same host since the same boot
     int start_time;
@@ -2620,7 +2620,7 @@ bool same = Process::checkPid(pid) && Process::getStartTime(pid) == start;
 
     @return a value that stays the same for the whole life of the process and is different for a later process with
     the same PID; compare it only with values for the same PID on the same host since the same boot: on Linux it is
-    the start time in clock ticks since boot (field 22 of <tt>/proc/<pid>/stat</tt>), on macOS the start time in
+    the start time in clock ticks since boot (field 22 of <tt>/proc/&lt;pid&gt;/stat</tt>), on macOS the start time in
     microseconds since the epoch
 
     @throw PROCESS-GETSTARTTIME-ERROR the PID is not positive, or the process does not exist or cannot be inspected
