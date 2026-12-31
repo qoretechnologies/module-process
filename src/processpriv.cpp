@@ -1904,6 +1904,15 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                     ExceptionSink xs;
                     xs.raiseException("PROCESS-IO-ERROR", "the output of the process can no longer be read: %s", what);
                     bg_xsink.take(xs);
+                } else {
+                    // a thread that is not registered with Qore cannot raise the exception
+                    try {
+                        m_io_error = what;
+                    } catch (...) {
+                        // without memory for the text, the exception is raised without it
+                        m_io_error.clear();
+                    }
+                    m_io_failed = true;
                 }
             };
             // the threads that wait for this one go on however it ends: the one that starts the process, those that
@@ -1929,7 +1938,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                 testStartFail("io-early");
                 // the output streams run Qore code, which needs a thread registered with Qore; without them, the
                 // thread only copies the output to the buffers
-                bool registered = q_register_foreign_thread() == QFT_OK;
+                bool registered = test_start_fail != "io-unregistered" && q_register_foreign_thread() == QFT_OK;
                 if (!registered && (m_out_buf.hasStream() || m_err_buf.hasStream())) {
                     io_start->unregistered = true;
                     return;
@@ -1960,6 +1969,7 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                     // for the lock that the parent thread holds while it waits here (ex: to start another process)
                     signal_started();
                     testStartFail("io-late");
+                    testStartFail("io-unregistered");
                     // run the background I/O in blocking mode in the dedicated I/O thread
                     m_asio_ctx.run();
                 } catch (const std::exception& ex) {
@@ -2052,6 +2062,8 @@ void ProcessPriv::launchChild(ExceptionSink* xsink,
                         if (caller_pgm) {
                             pch.reset(new QoreExternalProgramContextHelper(&pgm_xs, caller_pgm));
                             if (pgm_xs) {
+                                QoreStringDataHelper desc(pgm_xs.getExceptionDesc());
+                                stdin_start->setFailed(desc.c_str());
                                 pgm_xs.clear();
                                 return;
                             }
@@ -3255,6 +3267,15 @@ void ProcessPriv::finalizeStreams(ExceptionSink* xsink) {
         joinThread(m_stdin_feeder_future);
         if (!m_out_vec.empty()) {
             joinThread(m_asio_ctx_run_future);
+        }
+
+        // the I/O thread has ended here, so its error can be read without a lock
+        if (!m_asio_ctx_run_future.valid() && m_io_failed) {
+            m_io_failed = false;
+            ExceptionSink xs;
+            xs.raiseException("PROCESS-IO-ERROR", "the output of the process can no longer be read: %s",
+                m_io_error.c_str());
+            bg_xsink.take(xs);
         }
     }
 

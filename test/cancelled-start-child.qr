@@ -241,7 +241,11 @@ class CancelledStartChild {
         int fds = descriptors();
         StringInputStream input("data");
         BinaryOutputStream out();
-        hash<auto> opts = getOptions("io") + {"stdout": out};
+        hash<auto> opts = getOptions("io");
+        # a thread that is not registered with Qore cannot serve an output stream
+        if (place != "io-unregistered") {
+            opts.stdout = out;
+        }
         if (place =~ /^stdin/) {
             opts.stdin = input;
         }

@@ -33,7 +33,8 @@ The %process module provides an API to manage system processes. It can be used t
 A @ref sandboxing "sandbox" checks the start of a program: its code needs the \c EXTERNAL_PROCESS functional domain, and
 the filesystem policy must allow the program file to be executed.  The program that is started is a process of its own:
 a program that may be started isn't bound by the network policy of the sandbox, nor by its filesystem policy.  A host
-that lets a sandbox start programs allows only the ones that it trusts with this access.
+that lets a sandbox start programs allows only the ones that it trusts with this access.  With the \c shell option, the
+program file that is checked is \c /bin/sh: a host that allows it allows every program, since the shell can start them.
 
     @section process_proc_files Sandboxes and the proc File System
 
@@ -84,6 +85,7 @@ process (only an explicit \c "env" option passes them on).
   or for the stdin stream of the object writes a byte to the first and waits for a byte from the second before the
   constructor can go on
 - \c QORE_PROCESS_TEST_START_FAIL: \c io or \c stdin: this background thread fails with a C++ exception before it
-  signals its start; with \c -early appended, before it is registered with %Qore, and with \c -late, after the signal
+  signals its start; with \c -early appended, before it is registered with %Qore, and with \c -late, after the signal; \c io-unregistered:
+  the thread for the output is not registered with %Qore, and fails after the signal
 
 */

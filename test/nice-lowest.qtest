@@ -88,8 +88,10 @@ class NiceLowestTest inherits QUnit::Test {
     lowestTest() {
         int own = getOwnPriority();
         assertTrue(own >= 19, sprintf("the test runs with the lowest priority: %d", own));
+        # nice() of macOS sets at most 19, and the superuser may go there from 20
+        int expected = (PlatformOS == "Darwin" && !geteuid()) ? 19 : own;
         foreach int nice in (0, 1, 10, 19) {
-            assertEq(own, getChildPriority(nice), sprintf("nice %d: the priority stays", nice));
+            assertEq(expected, getChildPriority(nice), sprintf("nice %d: the lowest priority", nice));
         }
         if (ENV.LD_PRELOAD) {
             # the fixture does not allow the priority to be raised; without it, this depends on the limits of the user
